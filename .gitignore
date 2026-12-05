@@ -17,3 +17,7 @@ runtime/NFS Carbon.app/
 runtime/gen/
 runtime/boot.pconly*
 /.runs/
+
+# Packaged Setup/installer build output (tools/installer); test_release_artifact and test_prebuilt_install read build/installer/dmg
+/build/
+/dist/

@@ -215,12 +215,13 @@ def gpu(d, material):
     helper = material[material.index('#define CAR_PAINT_POW_MSL'):material.index('\n\nstatic const char car_paint_msl')]
     body = material[material.index('static const char car_paint_msl'):material.index('\n// BOOT_DIAG_CARPAINT_AB=1')]
     emit = d / 'emit.c'
-    emit.write_text('#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include "../host/shaders/sm_coverage.h"\n' +
+    emit.write_text('#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include "../host/shaders/sm_coverage.h"\n'
+                    '#include "night_lamps.h"\n#include "lighting_colour.h"\n#include "daynight.h"\n' +
                     '#define CAR_SHADOW_OFF16 ""\n#define PCS_CAR_SHADOW_FLOOR "0.2"\n' +
                     lits.text(None, 'port car normals fixture') + '\n' + helper + '\n' + body +
-                    '\nstatic int car_locallight_enabled(void){return 1;}\n' +
-                    material[material.index('static const char car_local_math'):material.index('static char *car_local_shader')] +
-                    '\n'.join(function(material, n) for n in ('dup_replace', 'edit', 'car_local_shader')) +
+                    '\nstatic int car_lamp_reflections_on;\nstatic int car_locallight_enabled(void){return 1;}\n' +
+                    material[material.index('static const char car_local_math'):material.index('static int car_lamp_radiance_shader')] +
+                    '\n'.join(function(material, n) for n in ('dup_replace', 'edit', 'car_lamp_radiance_shader', 'car_local_shader')) +
                     '\nint main(void){char *s=car_local_shader(strdup(car_paint_msl),0,0);if(!s)return 1;fputs(s,stdout);free(s);}\n')
     run(['clang', '-I', RT, emit, '-o', d / 'emit'])
     shader = d / 'paint.metal'

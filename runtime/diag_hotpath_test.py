@@ -57,6 +57,7 @@ def main():
 #include <string.h>
 #include <stdarg.h>
 static unsigned events, rings, failures, checks, env_calls;
+static int boot_com_timing;
 static uint64_t race_frame, key_frame;
 static char *counted_getenv(const char *name) { ++env_calls; return getenv(name); }
 static void diag_event(const char *fmt, ...) { (void)fmt; ++events; }

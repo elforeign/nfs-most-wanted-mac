@@ -130,6 +130,25 @@ static unsigned envcube_max_difference(const uint8_t *a, const uint8_t *b, NSUIn
 static int envcube_sharp, envcube_broken, envcube_blitmips;
 static float envcube_test_phase=-1;
 #if NFS_GAME == NFS_GAME_MW
+#include "x360_internal.h"
+static int envcube_one_face;
+
+void f_006DA350_orig(Cpu *c);
+static void envcube_update_cameras(Cpu *c) {
+    if (envcube_one_face && M32(GAMEFLOW_STATE) == 6) {
+        // Mode 1 cycles through the six faces. Scope it to camera selection so
+        // allocation, rendering and the saved video setting keep their mode.
+        const uint32_t mode = M32(0x009017B8u);
+        if (mode == 2 || mode == 3) {
+            M32(0x009017B8u) = 1;
+            f_006DA350_orig(c);
+            M32(0x009017B8u) = mode;
+            return;
+        }
+    }
+    f_006DA350_orig(c);
+}
+
 static int envcube_ab_state;
 static char envcube_ab_path[512];
 typedef struct {
@@ -199,6 +218,10 @@ static void envcube_configure(void) {
     const char *phase=diag_on ? getenv("NFS_TEST_CUBEMIPS_PHASE"):NULL;
     envcube_test_phase=phase ? strtof(phase,NULL):-1;
 #if NFS_GAME == NFS_GAME_MW
+    const char *one_face = getenv("NFS_CUBE_ONE_FACE");
+    envcube_one_face = !one_face || (strcmp(one_face, "0") && strcasecmp(one_face, "off"));
+#endif
+#if NFS_GAME == NFS_GAME_MW
     // Re-entrant (live_picture.c): the retail edge is kept the first time it is replaced and put back for Standard.
     static uint32_t retail_edge; static int retail_saved;
     if (envcube_sharp) {
@@ -230,7 +253,7 @@ static void envcube_created(Obj *t, uint32_t caller, uint32_t output) {
 static void envcube_flush(EnvCubeState *d) {
     if (!envcube_sharp || !d || !d->pending) return;
     Obj *t = obj(d->guest); if (!t || t->levels < 2) return;
-    end_pass(); ensure_cmd();
+    end_encoder(); ensure_cmd();
     RenderTex *g = gpu_tex(t); if (!g || !g->tex) return;
     int native=envcube_blitmips ^ (envcube_ab_state==2);
     if (envcube_ab_state==2 && d->held) envcube_copy_base(cmd,d->held,g->tex);

@@ -72,20 +72,57 @@ static float real(const void *bytes) {
     return value;
 }
 
+static double spline_value(const CarPerformanceSpline *curve, double input) {
+    const float *bounds=curve->bounds;
+    double x=fmin(1,fmax(0,(input-bounds[0])/(bounds[1]-bounds[0])));
+    unsigned hi=1;
+    while (hi<curve->count-1 && curve->x[hi]<=x) ++hi;
+    unsigned lo=hi-1;
+    double width=(double)curve->x[hi]-curve->x[lo];
+    double b=(x-curve->x[lo])/width, a=1-b;
+    double y=a*curve->y[lo]+b*curve->y[hi]+
+        ((a*a*a-a)*curve->second[lo]+(b*b*b-b)*curve->second[hi])*width*width/6;
+    return bounds[2]+((double)bounds[3]-bounds[2])*y;
+}
+
+static const uint32_t *read_spline(const uint32_t *p,const uint32_t *end,
+                                  CarPerformanceSpline *curve) {
+    if (end-p<5) return NULL;
+    unsigned n=p[4];
+    if (n<2 || n>CAR_PERFORMANCE_TORQUE_KNOTS || end-p<5+3*n) return NULL;
+    for (unsigned i=0;i<4;++i) {
+        curve->bounds[i]=real(p+i);
+        if (!isfinite(curve->bounds[i])) return NULL;
+    }
+    if (!(real(p)<real(p+1)) || real(p+2)>real(p+3)) return NULL;
+    p+=5;
+    for (unsigned i=0;i<n;++i) {
+        float x=real(p+i), y=real(p+n+i), second=real(p+2*n+i);
+        if (!isfinite(x) || !isfinite(y) || !isfinite(second) ||
+            (i && x<=real(p+i-1))) return NULL;
+        curve->x[i]=x;
+        curve->y[i]=y;
+        curve->second[i]=second;
+    }
+    if (curve->x[0]<0 || curve->x[n-1]>1) return NULL;
+    curve->count=n;
+    return p+3*n;
+}
+
+static double brake_value(const CarPerformanceSpline *curve,double mph) {
+    return fmin(curve->bounds[3],fmax(curve->bounds[2],spline_value(curve,mph)));
+}
+
 int car_performance_read(int fd,uint32_t car,uint32_t donor,CarPerformance *out) {
     static const struct { char magic[5]; unsigned size; } formats[] = {
         {"CPF1", 312}, {"CPF2", 320}, {"CPF3", CAR_PERFORMANCE_BYTES}
     };
-    uint32_t words[(332 + 12 * CAR_PERFORMANCE_TORQUE_KNOTS) / 4];
+    uint32_t words[(312 + 3 * (20 + 12 * CAR_PERFORMANCE_TORQUE_KNOTS)) / 4];
     struct stat st;
     memset(out,0,sizeof *out);
     if (fstat(fd,&st) || !S_ISREG(st.st_mode)) return -1;
-    unsigned format=0;
-    while (format<sizeof formats/sizeof formats[0] && st.st_size!=formats[format].size) ++format;
-    int spline=format==sizeof formats/sizeof formats[0];
-    if (spline && (st.st_size<356 || st.st_size>(off_t)sizeof words || (st.st_size-332)%12)) return -1;
-    size_t size=spline ? (size_t)st.st_size : formats[format].size;
-    unsigned version=format+1;
+    if (st.st_size<312 || st.st_size>(off_t)sizeof words || st.st_size%4) return -1;
+    size_t size=(size_t)st.st_size;
     size_t read_bytes=0;
     while (read_bytes<size) {
         ssize_t got=pread(fd,(char *)words+read_bytes,size-read_bytes,(off_t)read_bytes);
@@ -93,8 +130,14 @@ int car_performance_read(int fd,uint32_t car,uint32_t donor,CarPerformance *out)
         if (got<=0) return -1;
         read_bytes+=(size_t)got;
     }
-    if (!car || !donor || memcmp(words,spline ? "CPF4" : formats[format].magic,4) || words[1]!=size ||
-        words[2]!=car || words[3]!=donor) return -1;
+    if (!car || !donor || words[1]!=size || words[2]!=car || words[3]!=donor) return -1;
+    unsigned version=0;
+    for (unsigned i=0;i<sizeof formats/sizeof formats[0];++i)
+        if (size==formats[i].size && !memcmp(words,formats[i].magic,4)) version=i+1;
+    if (!memcmp(words,"CPF4",4)) version=4;
+    if (!memcmp(words,"CPF5",4)) version=5;
+    if (!version) return -1;
+    size_t base_size=version>=4 ? 312 : size;
     const uint32_t *p=words+4;
     for (unsigned b=0;b<=CAR_PERFORMANCE_LINKS;++b) {
         Block block=performance_block(b,version);
@@ -109,29 +152,23 @@ int car_performance_read(int fd,uint32_t car,uint32_t donor,CarPerformance *out)
             }
         }
     }
-    if (p!=words+(spline ? 312 : size)/sizeof words[0] || real(words+4)<=0) return -1;
-    if (spline) {
-        unsigned n=p[4];
-        if (n<2 || n>CAR_PERFORMANCE_TORQUE_KNOTS || size!=332+12*n) return -1;
-        for (unsigned i=0;i<4;++i) {
-            if (!isfinite(real(p+i))) return -1;
-            out->torque.bounds[i]=real(p+i);
-        }
-        if (!(real(p)<real(p+1)) || real(p+2)>real(p+3)) return -1;
-        p+=5;
-        for (unsigned i=0;i<n;++i) {
-            float x=real(p+i), y=real(p+n+i), second=real(p+2*n+i);
-            if (!isfinite(x) || !isfinite(y) || !isfinite(second) ||
-                (i && x<=real(p+i-1))) return -1;
-            out->torque.x[i]=x;
-            out->torque.y[i]=y;
-            out->torque.second[i]=second;
-        }
-        if (real(p)!=0 || real(p+n-1)!=1 || real(words+32)<=0 ||
+    if (p!=words+base_size/sizeof words[0] || real(words+4)<=0) return -1;
+    const uint32_t *end=words+size/sizeof words[0];
+    if (version>=4) {
+        p=read_spline(p,end,&out->torque);
+        if (!p || out->torque.x[0]!=0 || out->torque.x[out->torque.count-1]!=1 || real(words+32)<=0 ||
             real(words+30)<=real(words+32)) return -1; /* Idle and maximum RPM. */
-        out->torque.count=n;
     }
-    memcpy(out->values,words+4,(spline ? 312 : size)-16);
+    if (version==5) {
+        for (unsigned axle=0;axle<2;++axle) {
+            CarPerformanceSpline *curve=&out->brakes[axle];
+            p=read_spline(p,end,curve);
+            if (!p || curve->bounds[2]<0 || curve->bounds[3]>400000 ||
+                !(brake_value(curve,0)>0)) return -1;
+        }
+    }
+    if (p!=end) return -1;
+    memcpy(out->values,words+4,base_size-16);
     out->version=version;
     return 0;
 }
@@ -145,7 +182,7 @@ static unsigned length(const unsigned char *array,unsigned maximum) {
 int car_performance_torque(const CarPerformance *record,const void *engine_layout,
                           float rpm,float *torque) {
     unsigned n=record->torque.count;
-    if (record->version!=4 || n<2) return 0;
+    if ((record->version!=4 && record->version!=5) || n<2) return 0;
     const unsigned char *engine_layout_bytes=engine_layout;
     double idle=real(engine_layout_bytes+0x5c), maximum=real(engine_layout_bytes+0x54);
     if (!isfinite(rpm) || !(idle<maximum) || length(engine_layout_bytes,9)!=9) return 0;
@@ -153,15 +190,7 @@ int car_performance_torque(const CarPerformance *record,const void *engine_layou
     double position=(rpm-idle)/(maximum-idle);
     double source_rpm=real(stock+20)+position*(real(stock+18)-real(stock+20));
     const float *bounds=record->torque.bounds;
-    double x=fmin(1,fmax(0,(source_rpm-bounds[0])/(bounds[1]-bounds[0])));
-    unsigned hi=1;
-    while (hi<n-1 && record->torque.x[hi]<=x) ++hi;
-    unsigned lo=hi-1;
-    double width=(double)record->torque.x[hi]-record->torque.x[lo];
-    double b=(x-record->torque.x[lo])/width, a=1-b;
-    double normalized=a*record->torque.y[lo]+b*record->torque.y[hi]+
-        ((a*a*a-a)*record->torque.second[lo]+(b*b*b-b)*record->torque.second[hi])*width*width/6;
-    double value=bounds[2]+((double)bounds[3]-bounds[2])*normalized;
+    double value=spline_value(&record->torque,source_rpm);
     if (source_rpm<bounds[0] && bounds[0]>0) value*=source_rpm/bounds[0];
     /* Retain the donor kit's sample deltas and RPM envelope. At stock every
      * delta is exactly zero; between samples the source curvature survives. */
@@ -171,6 +200,19 @@ int car_performance_torque(const CarPerformance *record,const void *engine_layou
     double d0=(double)real(engine_layout_bytes+8+4*left)-real(stock+1+left);
     double d1=(double)real(engine_layout_bytes+8+4*right)-real(stock+1+right);
     *torque=(float)(value+d0+(d1-d0)*t);
+    return 1;
+}
+
+int car_performance_brakes(const CarPerformance *record,float mph,const float live[2],float out[2]) {
+    if (record->version!=5 || record->source!=CAR_PERFORMANCE_UNDERCOVER || !isfinite(mph)) return 0;
+    for (unsigned axle=0;axle<2;++axle) {
+        const CarPerformanceSpline *curve=&record->brakes[axle];
+        if (curve->count<2) return 0;
+        double zero=brake_value(curve,0);
+        if (!(zero>0)) return 0;
+        out[axle]=(float)(live[axle]*(brake_value(curve,mph)/zero));
+        if (!isfinite(out[axle])) return 0;
+    }
     return 1;
 }
 

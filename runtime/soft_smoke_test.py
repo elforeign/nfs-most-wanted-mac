@@ -6,6 +6,8 @@ Retail source digest is pinned at e09a0440 with the optional coverage epilogue
 normalized. The actual draw gate submits 1,000 Off draws with zero variant
 lookups/snapshots; a draw whose stage 0 is the car ground shadow (CARSHADOW) is never
 selected (render.m before that exclusion: exit 13). Six particle variants and four depth/copy shaders compile.
+Late zero-alpha rejection: 0/7 failures; the startup reference shader misses
+both rejection cases (2/7). The held reference also bypasses the rejection.
 Native scene-light/phase tests live in particles_physical_test.py.
 
 --validate checks identical raw command inputs and fixed road/car contact ROIs;
@@ -166,6 +168,35 @@ def function(text, name):
     return text[start:end]
 
 
+def zero_alpha_failures(shader, tmp, name, cases):
+    # Compile the statements between the shadow-coordinate setup and taps.
+    projection = '    float2 uv = pi.texcoord1.xy / pi.texcoord1.w; float z = pi.texcoord1.z / pi.texcoord1.w;\n'
+    reject = shader.split(projection, 1)[1].split('    Out o;', 1)[0]
+    source = tmp / f'{name}.c'
+    source.write_text('''
+typedef float float4 __attribute__((ext_vector_type(4)));
+int killed(float tex_alpha, float vertex_alpha, float alpha_blend, float tint,
+           float rain, float held_reference) {
+    const float4 tex = {0, 0, 0, tex_alpha};
+    const float4 v0 = {0, 0, 0, vertex_alpha};
+    const struct { float4 k[4]; } m = {
+        {{0, tint, rain, 0}, {0}, {0, alpha_blend, 0, 0}, {0, 0, held_reference, 0}}
+    };
+#define discard_fragment() return 1
+''' + reject + '    return 0;\n}\n')
+    lib = source.with_suffix('.dylib')
+    run(['clang', '-dynamiclib', '-O1', source, '-o', lib])
+    killed = ctypes.CDLL(str(lib)).killed
+    killed.argtypes = [ctypes.c_float] * 6
+    killed.restype = ctypes.c_int
+    return sum(killed(*inputs) != expected for inputs, expected in cases)
+
+
+def zero_alpha_case(*, tex_alpha=1, vertex_alpha=1, alpha_blend=1, tint=0,
+                    rain=0, held_reference=0, rejected=False):
+    return (tex_alpha, vertex_alpha, alpha_blend, tint, rain, held_reference), rejected
+
+
 def cstring(text, name):
     return re.search(r'static const char ' + name + r'\[\] =.*?;\n', text, re.S)[0]
 
@@ -283,7 +314,8 @@ def main():
         tmp = Path(tmp)
         # Execute the real production shader patcher, rather than a Python copy.
         src = ('#include <stdint.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\n'
-               '#include "roots.h"\n#include "../host/shaders/sm_coverage.h"\n#include "gen/pc_shader_lits.inc"\ntypedef struct { int unused; } SmResult;\n')
+               '#include "roots.h"\n#include "../host/shaders/sm_coverage.h"\n#include "gen/pc_shader_lits.inc"\ntypedef struct { int unused; } SmResult;\n'
+               'static const int diag_on = 1;\n')
         src += cstring(materials, 'particles_msl') + cstring(materials, 'soft_smoke_math')
         src += function(materials, 'edit') + '\n'
         src += 'char *mat_replace(const uint32_t *t,uint32_t n,const SmResult *r,int *id) { *id=1; return strdup(particles_msl); }\n'
@@ -301,7 +333,27 @@ def main():
         run(['clang', '-I', RT, tmp / 'dump.c', '-o', tmp / 'dump'])
         shader = run([tmp / 'dump'])
         resolved_shader = run([tmp / 'dump', 'resolved'])
-        late_shader=run([tmp/'dump','late'])
+        late_env = os.environ.copy()
+        late_env.pop('BOOT_DIAG_SOFT_SMOKE_HALF_AB', None)
+        late_env.pop('BOOT_DIAG_LOOK_AB', None)
+        late_shader = run([tmp / 'dump', 'late'], env=late_env)
+        cases = [
+            zero_alpha_case(tex_alpha=0, rejected=True),
+            zero_alpha_case(vertex_alpha=0, rejected=True),
+            zero_alpha_case(tex_alpha=.0001),
+            zero_alpha_case(),
+            zero_alpha_case(tex_alpha=0, alpha_blend=0),
+            zero_alpha_case(tex_alpha=0, tint=1),
+            zero_alpha_case(tex_alpha=0, rain=1),
+        ]
+        reference = run([tmp / 'dump', 'late'], env={**late_env, 'BOOT_DIAG_SOFT_SMOKE_HALF_AB': 'reference'})
+        held = run([tmp / 'dump', 'late'], env={**late_env, 'BOOT_DIAG_LOOK_AB': 'smokehalf,smokeref'})
+        failures = zero_alpha_failures(late_shader, tmp, 'late', cases)
+        misses = zero_alpha_failures(reference, tmp, 'reference', cases)
+        print(f'late zero-alpha rejection: {failures}/{len(cases)} failures, startup reference {misses}/{len(cases)}')
+        assert failures == 0 and misses == 2
+        held_cases = cases + [zero_alpha_case(tex_alpha=0, held_reference=1)]
+        assert zero_alpha_failures(held, tmp, 'held', held_cases) == 0
         # Actual scalar MSL functions compiled as C, including the near-camera rule.
         math = shader[shader.index('inline float smoke_view_z'):shader.index('struct ParticleLamps')]
         math = math.replace('inline float', 'float')

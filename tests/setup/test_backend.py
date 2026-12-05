@@ -7,6 +7,9 @@ separate work/cache/data/destination volumes each refuse shortages (4/4).
 
 Setup input bounds: 0/7 tests pass on 972909b3 (13 failed assertions);
 7/7 pass with preflight checks for PC/Xbox/Carbon ZIPs, speed.exe, hard links and .7z listings.
+User folders: 4/4 odd-name diagnostics failed before the fix; 5/5 folder and
+archive tests now pass. The naive copy control accepts both late links and
+matches the validated digest, which fails the refusal assertion.
 
 Carbon PC disc CLI control: base de6085c1 fails 1/1; wired Setup passes 1/1
 (CarbonSetupDiscTests.test_disc_cli_check_build_resume). Six synthetic disc
@@ -42,8 +45,8 @@ Per-volume checks preserve unknown sizes and refuse either full volume.
 Effective TMPDIR log: original code fails 1/1; fixed code passes 1/1, with
 two real child commands sharing one log entry independent of the caller TMPDIR.
 
-Release-version proof: bundle test passes 1/1 with PUBLIC_VERSION 4.12.0;
-changing it to 4.11.0 fails 1/1 against the independent 4.12.0 expectations.
+Release-version proof: bundle test passes 1/1 with PUBLIC_VERSION 4.13.0;
+changing it to 4.12.0 fails 1/1 against the independent 4.13.0 expectations.
 
 Run-log link regression: good 2/2 symlink/hardlink preservation oracles pass;
 broken base 2c887bc3 passes 0/2 (2 failures) after an injected runtime build failure.
@@ -102,6 +105,7 @@ from contextlib import contextmanager, redirect_stdout
 import errno
 import functools
 import lzma
+import errno
 import zlib
 import hashlib
 import importlib.util
@@ -178,7 +182,9 @@ class Fixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="NFSMW_SETUP_HOME-")
         self.home = Path(self.temp.name).resolve()
-        self.env = mock.patch.dict(os.environ, {"NFSMW_SETUP_HOME": str(self.home)}, clear=False)
+        # HOME too: the update trust store lives in the user's Application Support folder and must not leak in.
+        self.env = mock.patch.dict(os.environ, {"NFSMW_SETUP_HOME": str(self.home), "HOME": str(self.home / "user")},
+                                   clear=False)
         self.env.start()
         for key in [k for k in os.environ if k.startswith("NFS_")]:   # caller paths read as root overrides
             del os.environ[key]
@@ -300,6 +306,7 @@ class FakeRunner:
             write(source / "recomp/out/speed_32.c", b"fixture C")
             write(source / "recomp/out/funcs.h", b"fixture declarations")
             write(source / "recomp/out/breaker_diag.inc", b"fixture diagnostics")
+            write(source / "recomp/out/g4_capture.inc", b"fixture mixer diagnostics")
         elif name == "tables":
             inputs = b.importlib.util.spec_from_file_location("fixture_inputs", source / "recomp/build_inputs.py")
             module = b.importlib.util.module_from_spec(inputs)
@@ -585,6 +592,7 @@ class BuildFailureTests(Fixture):
                   load_functions=lambda: [(1, 2, "fixture")], add_data_referenced=lambda x: x,
                   load_hooks=lambda: {},
                   breaker_diagnostic_bodies=lambda bodies: "",
+                  g4_diagnostic_bodies=lambda bodies: "",
                   recomp=types.SimpleNamespace(Recompiler=RC, CFLAGS=["-O0"], exe_fingerprint=fp,
                                                PE=lambda: types.SimpleNamespace(data=b"fixture", sha256="0", fingerprint="fixture"),
                                                EXE=str(out / "speed.exe")))
@@ -2039,15 +2047,18 @@ class ProtocolTests(Fixture):
             self.assertFalse(any(r["ev"] == "done" for r in records))
         return records
 
-    def main_fixture(self, fail=None, check=False):
+    def main_fixture(self, fail=None, check=False, pc=None, x360=None, runner=None):
         original_build = functools.partial(b.build, source_root=self.source)
-        fake = FakeRunner(self.log, self.child_env, self.paths.work)
+        fake = runner or FakeRunner(self.log, self.child_env, self.paths.work)
         fake.fail = fail
         with self.pipeline_stubs(), mock.patch.object(b, "ROOT", self.source), \
              mock.patch.object(b, "build", side_effect=original_build), \
              mock.patch.object(b, "Runner", return_value=fake), mock.patch("sys.stdout", self.stream):
-            rc = b.main(["--check" if check else "--build", "--pc", str(self.pc), "--dest", str(self.dest),
-                         "--work", str(self.paths.work), "--events"])
+            argv = ["--check" if check else "--build", "--pc", str(pc or self.pc), "--dest", str(self.dest),
+                    "--work", str(self.paths.work), "--events"]
+            if x360 is not None:
+                argv.extend(["--x360", str(x360)])
+            rc = b.main(argv)
         return rc
 
     def test_event_stream_golden_and_false_success_controls(self):
@@ -2081,6 +2092,158 @@ class ProtocolTests(Fixture):
         self.assertEqual([r["id"] for r in checks if r["ev"] == "stage"], ["preflight", "pc", "x360"])
         self.assertFalse(any(r["ev"] == "done" for r in checks))
         self.assertTrue(Path((self.paths.work / "run-log.txt").read_text().strip()).is_relative_to(self.paths.work))
+
+    def outside_work_inventory(self):
+        inventory = {}
+        for path in self.home.rglob("*"):
+            if path == self.paths.work or self.paths.work in path.parents:
+                continue
+            relative = path.relative_to(self.home)
+            if path.is_symlink():
+                inventory[relative] = ("link", os.readlink(path))
+            elif path.is_file():
+                inventory[relative] = ("file", b.sha_file(path))
+            else:
+                inventory[relative] = ("directory",)
+        return inventory
+
+    def assert_input_refused(self, stage, reason, **inputs):
+        before = self.outside_work_inventory()
+        self.stream.seek(0)
+        self.stream.truncate()
+        with mock.patch.object(subprocess, "Popen") as spawn, mock.patch.object(os, "system") as shell:
+            status = self.main_fixture(check=True, **inputs)
+        spawn.assert_not_called()
+        shell.assert_not_called()
+        self.assertEqual(self.outside_work_inventory(), before)
+        self.assertEqual(status, 1, self.stream.getvalue())
+        error = self.assert_golden(self.stream.getvalue(), success=False)[-1]
+        self.assertEqual(error["id"], stage)
+        self.assertRegex(error["msg"], reason)
+        self.assertTrue(error["fix"])
+
+    def assert_no_folder_copy(self):
+        for output in ("stage/data/pc", b.CHECK_X360):
+            self.assertFalse((self.paths.work / output).exists(), output)
+
+    def test_user_folder_links_refused_before_copy(self):
+        xbox = self.home / "Xbox folder"
+        movies = self.pc / "MOVIES"
+        outside_file = self.home / "outside.vp6"
+        outside_folder = self.home / "outside-folder"
+        write(outside_file, b"outside file")
+        write(outside_folder / "contents.vp6", b"outside directory")
+        xbox.mkdir()
+        movies.mkdir(exist_ok=True)
+        for folder, stage, inputs in ((self.pc, "pc", {}), (movies, "pc", {}), (xbox, "x360", {"x360": xbox})):
+            for name, target in (("external-file.vp6", outside_file), ("external-dir", outside_folder), ("loop", folder)):
+                with self.subTest(folder=folder.name, name=name):
+                    link = folder / name
+                    link.symlink_to(target)
+                    try:
+                        self.assert_input_refused(stage, rf"symbolic link.*{re.escape(name)}", **inputs)
+                        self.assert_no_folder_copy()
+                    finally:
+                        link.unlink()
+
+    def test_links_added_after_folder_check_refused_during_copy(self):
+        outside = self.home / "outside"
+        for name in ("intro.vp6", "clips/story.vp6"):
+            write(self.pc / "MOVIES" / name, name.encode())
+            write(outside / name, name.encode())
+        expected = ins.digest_tree(self.pc, source_files=True)
+        for name in ("intro.vp6", "clips"):
+            path = self.pc / "MOVIES" / name
+            ins.remove(path)
+            path.symlink_to(outside / name)
+
+        copied = self.paths.work / "stage/data/pc"
+        before = self.outside_work_inventory()
+
+        def assert_refused():
+            with self.assertRaisesRegex(ins.InstallError, "symbolic link"):
+                b.copy_game_folder(self.pc, copied, expected, "PC")
+            self.assertFalse(copied.exists())
+            self.assertEqual(self.outside_work_inventory(), before)
+
+        assert_refused()
+        real_copytree = shutil.copytree
+
+        def naive_copytree(source, target, symlinks=False, *args, **kwargs):
+            return real_copytree(source, target, False, *args, **kwargs)
+
+        # Following links yields the same digest as the original regular files.
+        with mock.patch.object(shutil, "copytree", naive_copytree), self.assertRaises(AssertionError):
+            assert_refused()
+        for name in ("intro.vp6", "clips/story.vp6"):
+            self.assertEqual((copied / "MOVIES" / name).read_bytes(), (outside / name).read_bytes())
+
+    def test_user_folder_line_break_and_non_utf8_report_names(self):
+        xbox = self.home / "Xbox folder"
+        xbox.mkdir()
+        movies = self.pc / "MOVIES"
+        movies.mkdir(exist_ok=True)
+        for root, folder, stage, inputs in ((self.pc, movies, "pc", {}), (xbox, xbox, "x360", {"x360": xbox})):
+            odd = folder / "line\nbreak.vp6"
+            write(odd, b"fixture")
+            with self.subTest(stage=stage, name="line break"):
+                self.assert_input_refused(stage, r"line break.*line\\nbreak\.vp6", **inputs)
+            odd.unlink()
+            odd = folder / os.fsdecode(b"non-utf8-\xff.vp6")
+            try:
+                write(odd, b"fixture")
+            except OSError as error:
+                if error.errno != errno.EILSEQ:
+                    raise
+                # APFS refuses invalid UTF-8. Simulate the directory entry from a volume that permits it.
+                real_rglob = Path.rglob
+
+                def rglob(path, pattern):
+                    yield from real_rglob(path, pattern)
+                    if path == root and pattern == "*":
+                        yield odd
+
+                with mock.patch.object(Path, "rglob", rglob), self.subTest(stage=stage, name="non-UTF-8"):
+                    self.assert_input_refused(stage, r"not valid UTF-8.*non-utf8", **inputs)
+            else:
+                with self.subTest(stage=stage, name="non-UTF-8"):
+                    self.assert_input_refused(stage, r"not valid UTF-8.*non-utf8", **inputs)
+                odd.unlink()
+            self.assert_no_folder_copy()
+
+    def test_user_folder_literal_names_survive_copy_without_shell(self):
+        movies = self.pc / "MOVIES"
+        names = ("-intro.vp6", "$(touch unexpected).vp6")
+        for name in names:
+            write(movies / name, name.encode())
+        runner = FakeRunner(self.log, self.child_env, self.paths.work)
+        with mock.patch.object(subprocess, "Popen") as spawn, mock.patch.object(os, "system") as shell:
+            self.assertEqual(self.main_fixture(runner=runner), 0, self.stream.getvalue())
+        spawn.assert_not_called()
+        shell.assert_not_called()
+        for argv in runner.commands:
+            for name in names:
+                self.assertNotIn(name, " ".join(argv))
+        records = self.assert_golden(self.stream.getvalue())
+        self.assertFalse(any(r["ev"] == "warn" and "movies won't play" in r["msg"] for r in records))
+        roots = dict(line.split("=", 1) for line in (self.paths.data / "roots.txt").read_text().splitlines())
+        for name in names:
+            self.assertEqual((Path(roots["pc_root"]) / "MOVIES" / name).read_bytes(), name.encode())
+        self.assertEqual(list(self.home.rglob("unexpected")), [])
+
+    def test_damaged_zip_input_refused_and_partial_extraction_removed(self):
+        import zipfile
+        archive = self.home / "damaged.zip"
+        with zipfile.ZipFile(archive, "w") as zipped:
+            zipped.writestr("first.txt", b"first entry succeeds")
+            zipped.writestr("second.txt", b"payload before damage")
+        archive.write_bytes(archive.read_bytes().replace(b"payload before damage", b"payload after  damage"))
+        for stage, inputs in (("pc", {"pc": archive}), ("x360", {"x360": archive})):
+            with self.subTest(stage=stage):
+                self.assert_input_refused(stage, r"damaged.*Bad CRC-32.*second\.txt", **inputs)
+        for name in ("pc_src", "x360_src"):
+            self.assertFalse((self.paths.work / name).exists())
+            self.assertFalse((self.paths.work / (name + ".json")).exists())
 
     def test_cancel_after_commit_reports_completed_install(self):
         real_progress = b.Events.progress
@@ -2193,8 +2356,8 @@ printf icon > "$1"
         self.assertNotEqual(public["CFBundleIdentifier"], "local.nfsmw-port")
         self.assertEqual(public["CFBundleIdentifier"], b.PUBLIC_ID)
         self.assertEqual(public["CFBundleDisplayName"], b.PUBLIC_NAME)
-        self.assertEqual(public["CFBundleShortVersionString"], "4.12.0")
-        self.assertEqual(public["CFBundleVersion"], "4.12.0")
+        self.assertEqual(public["CFBundleShortVersionString"], "4.13.0")
+        self.assertEqual(public["CFBundleVersion"], "4.13.0")
         self.assertEqual(public["NFSMWSourceIdentity"], "content-hash")
         via_env = bundle(overrides=dict(NFSMW_BUNDLE_NAME=b.PUBLIC_NAME, NFSMW_BUNDLE_ID=b.PUBLIC_ID, NFSMW_BUNDLE_EXEC="NFSMostWanted",
                                        NFSMW_BUNDLE_VERSION="4.0.1", NFSMW_SOURCE_ID="explicit-source"), expect=b.PUBLIC_NAME)
@@ -3823,32 +3986,32 @@ class CarbonBuildTests(Fixture):
         self.assertTrue(bundle[bundle.index("--boot") + 1].endswith("recomp/out/carbon/boot_carbon"))
 
     def test_carbon_update_from_its_own_version_and_remembered_folder(self):
-        """Carbon's updater inputs: its own version 1.5.0 (Most Wanted's stays), its sources remembered at install in
-        its own Setup state, and a 1.5.1 update staged from those alone, bound to its app and profile <data>/Carbon.
+        """Carbon's updater inputs: its own version 1.6.0 (Most Wanted's stays), its sources remembered at install in
+        its own Setup state, and a 1.6.1 update staged from those alone, bound to its app and profile <data>/Carbon.
         Proof: with main 583933e9's tools/setup_kit this fails at its first check (bundle --version 4.6.0); fixed: passes."""
         from setup_kit import apply   # the checked-in launch transaction (the builds below load the build copy's)
         installed, runner = self.carbon_build()
         bundle = next(c for c in runner.commands if "runtime/bundle.sh" in " ".join(c))
-        self.assertEqual(bundle[bundle.index("--version") + 1], "1.5.0")
+        self.assertEqual(bundle[bundle.index("--version") + 1], "1.6.0")
         self.assertNotEqual(b.PUBLIC_VERSION.split(".")[0], "1")   # Most Wanted keeps its 4.x numbers
         with (Path(installed) / "Contents/Info.plist").open("rb") as f:
-            self.assertEqual(plistlib.load(f)["CFBundleShortVersionString"], "1.5.0")
+            self.assertEqual(plistlib.load(f)["CFBundleShortVersionString"], "1.6.0")
         choices = b.staging.load_choices(self.paths.state / "Carbon", required=True)
         self.assertEqual((Path(choices["pc"]), Path(choices["destination"])), (self.carbon.resolve(), Path(installed)))
         self.assertFalse((self.paths.state / "source-choices.json").exists())   # Most Wanted's choices untouched
         setup_kit.__path__ = self.package_path   # a new process (the update's preparer) imports the full package again
-        signer, stage = self.signed_carbon_job("carbon-update", "1.5.1")   # past the unsigned bootstrap (1.3.0)
+        signer, stage = self.signed_carbon_job("carbon-update", "1.6.1")   # past the unsigned bootstrap (1.3.0)
         real = b.build
         with mock.patch.object(b, "build", lambda args, paths, events, runner, source_root=None:
                                real(args, paths, events, CarbonRunner(self.log, self.child_env, paths.work), self.source)), \
-             mock.patch.object(b, "CARBON_VERSION", "1.5.1"), signer.trust(b.updating.updates), \
+             mock.patch.object(b, "CARBON_VERSION", "1.6.1"), signer.trust(b.updating.updates), \
              self.pipeline_stubs(), mock.patch.object(b, "assert_not_running"), redirect_stdout(self.stream):
             rc = b.main(["--stage-only", "--game", "carbon", "--stage", str(stage), "--work", str(self.paths.work), "--events"])
         self.assertEqual(rc, 0, self.stream.getvalue()[-2000:])
         ready = json.loads((stage / "ready.json").read_text())
         self.assertEqual((ready["version"], ready["app"], ready["profile"], ready["destination"]["path"]),
-                         ("1.5.1", "NFS Carbon Native.app", str(self.paths.data / "Carbon"), str(installed)))
-        with signer.trust(apply.updates), mock.patch.object(b, "CARBON_VERSION", "1.5.1"):   # apply reauthenticates the proof
+                         ("1.6.1", "NFS Carbon Native.app", str(self.paths.data / "Carbon"), str(installed)))
+        with signer.trust(apply.updates), mock.patch.object(b, "CARBON_VERSION", "1.6.1"):   # apply reauthenticates the proof
             record, app, data = apply.read_ready(stage / "ready.json", self.paths.data / "Carbon", Path(installed))
         self.assertTrue((Path(app) / "Contents/MacOS/NFSCarbon").is_file())
         self.assertTrue((stage / record["roots"]["pc_root"] / "NFSC.exe").is_file())
@@ -4073,8 +4236,8 @@ class CarbonSetupDiscTests(Fixture):
         saved = b.staging.load_choices(b.carbon_state(self.paths), required=True)
         self.assertEqual([saved[k] for k in ("pc", "pc_update", "pc_exe")],
                          [str(p) for p in (self.disc, self.update, self.exe)])
-        signer, stage = self.signed_carbon_job("update", "1.5.1")   # past the unsigned bootstrap (1.3.0)
-        with mock.patch.object(b, "CARBON_VERSION", "1.5.1"), signer.trust(b.updating.updates):
+        signer, stage = self.signed_carbon_job("update", "1.6.1")   # past the unsigned bootstrap (1.3.0)
+        with mock.patch.object(b, "CARBON_VERSION", "1.6.1"), signer.trust(b.updating.updates):
             self.cli("--stage-only", "--stage", str(stage))
         record = json.loads((stage / "ready.json").read_text())
         self.assertEqual([record["provenance"][k] for k in ("carbon", "pc_update", "pc_exe")],

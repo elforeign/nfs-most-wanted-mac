@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int car_local_test(const char *material, const char *patched, int no_shadow) {
+static int car_local_test(const char *material, const char *patched, int no_shadow, int reflections) {
     id<MTLDevice> device=MTLCreateSystemDefaultDevice();
     if(!device){fprintf(stderr,"car_locallight_test: SKIP native Metal; run on a Metal-capable host\n");return 3;}
     NSString *vs=@"\nvertex In cp_vs(uint id [[vertex_id]]) {\n"
@@ -66,7 +66,7 @@ static int car_local_test(const char *material, const char *patched, int no_shad
     }
     const float powers[]={0,1,4};
     unsigned changed_float=0,changed_bgra=0,bytes=0;
-    for(int lamp=0;lamp<4;lamp++)for(unsigned power=0;power<sizeof powers/sizeof *powers;power++)for(int nm=0;nm<2;nm++)for(int roll=0;roll<2;roll++) {
+    for(int lamp=reflections?4:0;lamp<(reflections?6:4);lamp++)for(unsigned power=0;power<sizeof powers/sizeof *powers;power++)for(int nm=0;nm<2;nm++)for(int roll=0;roll<2;roll++) {
         float output[2][1024][4];uint8_t bgra[2][1024][4];
         float c[2][4]={{0},{1.0f/2048}},m[52][4]={{0}};uint8_t aux[16+16*16]={0};
         m[0][0]=powers[power];m[0][1]=.734987;m[1][0]=.7055;m[1][1]=.747;m[1][2]=.83;m[1][3]=roll;
@@ -77,17 +77,35 @@ static int car_local_test(const char *material, const char *patched, int no_shad
         // Light 0 faces away; only light 18 can brighten this panel.
         // This exercises the last legal constant and rejects a one-light loop.
         if(lamp==3){m[13][3]=19;m[50][2]=10;m[51][0]=.2;m[51][1]=.3;m[51][2]=.4;m[51][3]=1;}
+        if(reflections) {
+            m[12][0]=m[12][1]=.5f; m[12][2]=2; m[12][3]=484;
+            m[13][0]=70; m[13][1]=18; m[13][2]=0;
+            m[10][3]=1; m[14][3]=26.f;
+        }
 
         for(int mutant=0;mutant<2;mutant++)for(int fp=0;fp<2;fp++) {
             id<MTLCommandBuffer> cb=[queue commandBuffer];MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture=targets[fp];rp.colorAttachments[0].loadAction=MTLLoadActionDontCare;rp.colorAttachments[0].storeAction=MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:rp];[e setRenderPipelineState:pipelines[mutant][fp]];
+            id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:rp];
+            [e setRenderPipelineState:pipelines[lamp==5 ? 1 : mutant][fp]];
+            if(reflections) m[15][3]=lamp==5 && mutant;
             [e setFragmentBytes:c length:sizeof c atIndex:0];[e setFragmentBytes:aux length:sizeof aux atIndex:3];[e setFragmentBytes:m length:sizeof m atIndex:4];
             for(int i=0;i<4;i++){[e setFragmentTexture:tex[no_shadow && i<2 ? 1-i : i] atIndex:i];[e setFragmentSamplerState:sampler atIndex:i];}
             [e setFragmentTexture:tex[4] atIndex:14];[e setFragmentTexture:nmap atIndex:15];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];[cb commit];[cb waitUntilCompleted];
             if(cb.status!=MTLCommandBufferStatusCompleted)return 1;
             [targets[fp] getBytes:fp?(void *)output[mutant]:(void *)bgra[mutant] bytesPerRow:1024*(fp?16:4) fromRegion:MTLRegionMake2D(0,0,1024,1) mipmapLevel:0];
+        }
+        if(lamp==5) {
+            float centre=output[1][512][0]-output[0][512][0];
+            float edge=output[1][10][0]-output[0][10][0];
+            if(centre<=.03f || edge>.05f*centre) {
+                fprintf(stderr,"lamp lacquer rejected: centre=%.6f edge=%.6f\n",centre,edge);
+                return 1;
+            }
+            if(power==0 && roll==0)
+                fprintf(stderr,"lamp lacquer: centre=%.6f edge=%.6f normal map=%d\n",centre,edge,nm);
+            continue;
         }
         unsigned diff=0, brighter=0;
         for(int x=0;x<1024;x++) {
@@ -102,16 +120,17 @@ static int car_local_test(const char *material, const char *patched, int no_shad
         }
         if(lamp>=2 && brighter!=1024){fprintf(stderr,"facing lamp failed: nm=%d roll=%d brighter=%u\n",nm,roll,brighter);return 1;}
     }
-    fprintf(stderr,"car_locallight_test: zero/away compared_bytes=%u changed_float=%u changed_bgra=%u; single/last-light facing 24576/24576 brighter\n",bytes,changed_float,changed_bgra);
+    if(!reflections)
+        fprintf(stderr,"car_locallight_test: zero/away compared_bytes=%u changed_float=%u changed_bgra=%u; single/last-light facing 24576/24576 brighter\n",bytes,changed_float,changed_bgra);
     if(changed_float || changed_bgra)return 1;
     return 0;
 }
 int main(int argc,char **argv) {
     @autoreleasepool {
-        if(argc!=4)return 2;
+        if(argc!=4 && argc!=5)return 2;
         NSString *base=[NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil];
         NSString *on=[NSString stringWithContentsOfFile:@(argv[2]) encoding:NSUTF8StringEncoding error:nil];
         if(!base || !on)return 1;
-        return car_local_test(base.UTF8String,on.UTF8String,atoi(argv[3]));
+        return car_local_test(base.UTF8String,on.UTF8String,atoi(argv[3]),argc==5);
     }
 }

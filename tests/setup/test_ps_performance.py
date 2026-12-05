@@ -12,11 +12,16 @@ F1 speed 0.95970 -> 0.90783 (109.25107 -> 107.33191 m/s).
 F1 handling 0.00000 -> 0.00000 (authored 25, retail minimum 36).
 GTO65 acceleration 0.48750 -> 0.33750 (stock nitrous 2.5 -> 0 s).
 The same check fails with the round-two layouts and uncapped estimate.
+
+Race ECU multiplier (limit 0.002, five speeds per car):
+McLaren F1 max error 0.0000423, absolute cutoff control 0.9995835.
+BMW M3 E92 max error 0.0000020, absolute cutoff control 0.9935897.
 """
 import ctypes as ct
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -35,6 +40,89 @@ DONOR_SLOTS = {
     'chassis': (0x68,),
     'brakes': (0, 4),
 }
+
+
+def ecu_library(work):
+    # Compile the translated ECU and its direct callees from the MW build.
+    translated = []
+    for shard, address in ((0, '00401D70'), (5, '00452940'),
+                           (30, '006269B0'), (37, '00692840')):
+        path = ROOT / f'recomp/out/speed_{shard:02d}.c'
+        match = re.search(rf'^void f_{address}\(Cpu[^\n]*\n.*?^}}', path.read_text(), re.M | re.S)
+        assert match, (path.name, address)
+        translated.append(match[0])
+    harness = r'''
+#include "runtime.h"
+#include <assert.h>
+
+static uint8_t memory[0x9205e4];
+uint8_t *G = memory;
+enum { RACER = 0x200, ENGINE = 0x400, VTABLE = 0x500, STACK = 0x100 };
+enum { GET_GEAR = 1, GET_SPEED };
+static float vehicle_speed;
+
+void dispatch(Cpu *c, uint32_t target) {
+    assert(c->ecx == RACER + 0x4c);
+    switch (target) {
+        case GET_GEAR: c->eax = 2; break;
+        case GET_SPEED: x87_push(c, vehicle_speed); break;
+        default: assert(0);
+    }
+    c->esp += 4;
+}
+
+TRANSLATED
+
+float probe_ecu(const void *engine, float speed) {
+    const float throttle = 0.75f;
+    memcpy(G + ENGINE, engine, 0x60);
+    M32(RACER + 0x14c) = ENGINE;
+    M32(RACER + 0x4c) = VTABLE;
+    M32(VTABLE + 4) = GET_GEAR;
+    M32(VTABLE + 0x18) = GET_SPEED;
+    MF32(RACER + 0x8c) = throttle;
+    // Retail MW constants referenced by DoECU.
+    MF32(0x890958) = 0.44703f;
+    MF32(0x890968) = 0.0f;
+    MF32(0x89096c) = 1.0f;
+    vehicle_speed = speed;
+    Cpu cpu = {.ecx = RACER, .esp = STACK, .cw = 0x37f};
+    f_00692840(&cpu);
+    assert(cpu.esp == STACK + 4 && cpu.top == 0);
+    return MF32(RACER + 0x8c) / throttle;
+}
+'''
+    path = work / 'ecu.c'
+    path.write_text(harness.replace('TRANSLATED', '\n\n'.join(translated)))
+    binary = work / 'ecu.dylib'
+    subprocess.run(['clang', '-std=c11', '-Wno-parentheses-equality', '-dynamiclib',
+                    '-I', str(ROOT / 'recomp'), str(path), '-o', str(binary)], check=True)
+    lib = ct.CDLL(str(binary))
+    lib.probe_ecu.argtypes = [ct.c_void_p, ct.c_float]
+    lib.probe_ecu.restype = ct.c_float
+    return lib
+
+
+def check_speed_limiter(ecu, source, car, engine):
+    vehicle = source.linked_key('pvehicle', ps_attrib.pvehicle_key(source, car), 'vehicle')
+    limits = source.raw('vehicle', vehicle, 'SPEED_LIMITER')
+    mph_to_mps = ct.c_float(0.44703).value
+    onset, cutoff = (ct.c_float(mph * mph_to_mps).value for mph in struct.unpack('<2f', limits))
+    width = cutoff - onset
+    assert 0 < onset < cutoff, car
+    speeds = [ct.c_float(onset + fraction * width).value for fraction in (-0.25, 0.25, 0.5, 0.75, 1)]
+    # ProStreet 0x488BBC uses the absolute onset and cutoff.
+    expected = [1 - min(1, max(0, (speed - onset) / width)) for speed in speeds]
+    # Replace only MW's ramp width with the source cutoff in mph.
+    broken_engine = engine[:0x38] + limits[4:] + engine[0x3c:]
+    actual = [ecu.probe_ecu(engine, speed) for speed in speeds]
+    broken = [ecu.probe_ecu(broken_engine, speed) for speed in speeds]
+    errors = [abs(a - e) for a, e in zip(actual, expected)]
+    broken_errors = [abs(a - e) for a, e in zip(broken, expected)]
+    print(f'Race ECU {car}: max error {max(errors):.7f}, absolute cutoff control {max(broken_errors):.7f}')
+    tolerance = 0.002
+    assert all(error <= tolerance for error in errors), (car, speeds, actual, expected)
+    assert max(broken_errors) > tolerance, (car, speeds, broken, expected)
 
 
 def rating_inputs(lib, source, mw, rows, work):
@@ -69,6 +157,9 @@ def rating_inputs(lib, source, mw, rows, work):
     assert abs(cutoff - 240.1 * 0.44703) < 0.00001
     assert handling == 25
     assert nitrous == 0
+    ecu = ecu_library(work)
+    check_speed_limiter(ecu, source, 'MCLARENF1', engine)
+    check_speed_limiter(ecu, source, 'BMWM3E92', stock_layout('BMWM3E92', 'engine'))
 
 
 def reference_torque(source, vehicle, idle, limit, rpms=None):
@@ -221,6 +312,7 @@ def torque_hook_library(work):
 #include "car_performance.h"
 #include <assert.h>
 #include <stdlib.h>
+#include <strings.h>
 uint8_t memory[4096], *G=memory;
 static void fail(const char *message) { (void)message; abort(); }
 static uint32_t gmalloc(uint32_t size) { (void)size; return 0x900; }
@@ -239,6 +331,25 @@ void probe_bind(const CarPerformance *record) {
     performance_bind_torque(2,0x700,record);
 }
 void probe_release(unsigned vault) { performance_release(vault); }
+int probe_brake_binding(const CarPerformance *record) {
+    performance_release(3);
+    performance_bind_brakes(3,0x300,record);
+    memset(memory,0,sizeof memory);
+    M32(0x204)=0x500;
+    M32(0x518)=0x400;
+    M32(0x510)=0x600;
+    M32(0x618)=0x300;
+    M8(0x210)=1;
+    int result=(car85_brake_curves(0x200,0x400)==record);
+    assert(car85_has_brake_curves==result);
+    assert(!car85_brake_curves(0x200,0x800));
+    M32(0x518)=0x300;
+    M8(0x210)=0;
+    assert((car85_brake_curves(0x200,0x300)==record)==result);
+    performance_release(3);
+    assert(!car85_has_brake_curves && !car85_brake_curves(0x200,0x300));
+    return result;
+}
 float probe_torque(const void *layout,float rpm,unsigned mode) {
     memset(memory,0,sizeof memory);
     memcpy(G+0x300,layout,0x60);
@@ -273,6 +384,7 @@ float probe_torque(const void *layout,float rpm,unsigned mode) {
     lib = ct.CDLL(str(binary))
     lib.probe_bind.argtypes = [ct.POINTER(Record)]
     lib.probe_release.argtypes = [ct.c_uint]
+    lib.probe_brake_binding.argtypes = [ct.POINTER(Record)]
     lib.probe_torque.argtypes = [ct.c_void_p, ct.c_float, ct.c_uint]
     lib.probe_torque.restype = ct.c_float
     return lib

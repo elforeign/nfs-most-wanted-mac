@@ -49,7 +49,7 @@ void f_0073B9C0_orig(Cpu *c) {
     TemporalPartKey key=temporal_part_source;key.mesh=0x410000;
     destructible_token=temporal_pose_submit(0,&key,destructible_world);c->esp+=24;
 }
-static int ssao_replay,lamp_replay;
+static int ssao_replay,lamp_replay,render_gbuffer_on;
 static uint32_t q_active,rs_storage[256],*rs=rs_storage;
 static id<MTLTexture> rt0,dst;
 static struct { id<MTLTexture> ms,tex; } bb_rt,ad_rt;
@@ -401,6 +401,7 @@ static void contracts(void){
     temporal_render_request(0);for(unsigned i=0;i<1000;++i)shipping_guard();CHECK(scene_calls==0);
     CHECK(temporal_render_prepare(nil,nil,nil,1)==NULL);
     temporal_render_request(1);shipping_guard();CHECK(scene_calls==1);
+    render_gbuffer_on=1;shipping_guard();CHECK(scene_calls==1);render_gbuffer_on=0;
     TemporalViewState v=view_state(0,0);SmTemporalAux a;TemporalPartPose pose=part(0,0,0,0,0,0);
     CHECK(!temporal_render_constants(NULL,NULL,1,NULL,&a) && !a.valid);
     v.history_valid=0;CHECK(!temporal_render_constants(&v,NULL,1,NULL,&a));v.history_valid=1;

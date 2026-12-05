@@ -34,6 +34,7 @@
 
 
 
+
 """
 from pathlib import Path
 import os
@@ -317,14 +318,14 @@ def main():
         probe = (ROOT / 'probe.m').read_text()
         probe_capture = section(probe, 'static id<MTLBuffer> capture(', '// BGRA8 pixels:').replace(' capture(', ' probe_capture(')
         (scratch / 'probe.inc').write_text(probe_capture)
-        frame_end = section(presenter, '    cmd = nil;\n    render_float_scene_present_end();', '    // One frame in flight:')
+        boundary = '    hdr_output_frame_boundary();'
+        frame_end = section(presenter, '    cmd = nil;\n    render_float_scene_present_end();', boundary) + boundary + '\n'
         (scratch / 'frame_end.inc').write_text(frame_end)
         post_code = ('#include "post_cuts.h"\n' + section(post, 'static const char *x360_src =', '#include "lampglow_shader.h"') +
                      section(post, 'static NSString *x_cuts_source(', '// Separate curve library:') +
                      section(post, 'static NSString *x_edr_source(', '// END HDR output M post variant') +
-                     section(post, 'static const char *ssao_src =', 'typedef struct { float proj[4],size[4],rect[4],bounds[4],tune[4]; } AOParams;') +
-                     section(post, 'typedef struct { float off[16][4]', '// The visual treatment into a multisampled back buffer') +
-                     section(post, 'static NSString *x_view_source(', '// GaussBlur5x5') +
+                     section(post, 'static const char *ssao_legacy_src =', 'typedef struct { float proj[4],size[4],rect[4],bounds[4],tune[4]; } AOParams;') +
+                     section(post, 'typedef struct { float off[16][4]', '// GaussBlur5x5') +
                      section(post, 'static id<MTLRenderPipelineState> x_contact_smoke_multiply(MTLPixelFormat format) {', 'static struct { id<MTLRenderPipelineState> kernel,blur,apply'))
         cache = mw_source(ROOT / 'pipeline_cache.m').replace('#include "d3d9_internal.h"', '')
         cache = cache.replace('    int measure=on_frame_path();',
@@ -337,7 +338,7 @@ def main():
         (scratch / 'quad.inc').write_text('#include "post_cuts.h"\n' + maps + '\nstatic Map blit_pipelines;\n' + blit + quad)
         (scratch / 'routing.inc').write_text(
             section(render, 'static MTLTextureDescriptor *texture_descriptor(', 'RenderTex *gpu_tex(') +
-            section(render, 'void render_float_scene_begin(void)', '// Only actual pre-post screen-copy destinations'))
+            section(render, 'static void render_float_backbuffer_begin(', '// Only actual pre-post screen-copy destinations'))
         (scratch / 'guard.inc').write_text(
             section(guard, 'enum { HC_FAMILIES=', 'static const char *hc_names') +
             section(guard, 'static NSString *hc_msl(', 'int hdrclip_test(') +
@@ -454,6 +455,16 @@ def main():
         assert broken.returncode == 1 and 'FAIL: PATCH above_one=0 lost=2 bad_channels=6' in broken.stderr, 'BGRA8 mutant escaped or failed for another reason'
         default_proof = checked([exe, '--post-default'], env=edr_env).stdout
         default_proof += checked([exe, '--post-disabled'], env=edr_env).stdout
+        default_proof += checked([exe, '--post-mirror'], env=edr_env).stdout
+        mirror_cold = post_code.replace('    failed+=!x_pso(x_post_library(0),@"fs_mirror",MTLPixelFormatBGRA8Unorm,0);\n', '').replace(
+            '    failed+=!x_pso(x_post_library(0),@"fs_mirror",MTLPixelFormatRGBA16Float,0);\n', '')
+        assert mirror_cold != post_code
+        (scratch / 'post.inc').write_text(mirror_cold)
+        checked(build)
+        mirror_miss = subprocess.run([str(exe), '--post-mirror'], capture_output=True, text=True, env=edr_env)
+        assert mirror_miss.returncode == 1 and 'frame_builds=2' in mirror_miss.stdout, mirror_miss.stdout + mirror_miss.stderr
+        print('hdr_output_test: omitted mirror preparation: 2 first-use pipeline builds (exit 1)', flush=True)
+        (scratch / 'post.inc').write_text(post_code)
         old_default_cache = cache.replace('return !s || atoi(s);', 'return s && atoi(s);')
         assert old_default_cache != cache
         (scratch / 'cache.inc').write_text(old_default_cache)

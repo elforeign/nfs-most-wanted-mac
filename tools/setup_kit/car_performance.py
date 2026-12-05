@@ -4,6 +4,8 @@ import struct
 
 from .car_convert import FitAttributes, TIRE_FIELDS, hash32, require
 
+TORQUE_SPLIT = 0x7381EE38
+
 # name, Carbon offset, MW offset, float count/capacity, array
 VEHICLE = (
     ('MASS', 0x40, 0x38, 1, False),
@@ -25,7 +27,7 @@ LINKS = (
         ('DIFFERENTIAL', 0x2C, 0x2C, 3, True),
         (0x5250EB92, 0x40, 0x40, 9, True),
         ('TORQUE_CONVERTER', 0x6C, 0x6C, 1, False),
-        (0x7381EE38, 0x70, 0x70, 1, False),
+        (TORQUE_SPLIT, 0x70, 0x70, 1, False),
         (0xCF5DD4E9, 0x74, 0x74, 1, False),
         (0x8DC16371, 0x78, 0x78, 1, False),
         ('SHIFT_SPEED', 0x7C, 0x7C, 1, False),
@@ -124,11 +126,31 @@ SIBLINGS = {
 }
 
 
+# Absolute MW transmission values. TORQUE_SPLIT is the front axle's share.
+DRIVETRAINS = {
+    # Carbon PC R32 transmission vault: 4MOTION and front/rear/center differential.
+    'R32': {TORQUE_SPLIT: (.50,), 'DIFFERENTIAL': (.80, .80, .80)},
+    # ProStreet PC Eclipse transmission fields: GSX AWD and front/rear/center differential.
+    'ECLIPSE': {TORQUE_SPLIT: (.50,), 'DIFFERENTIAL': (.50, .50, .70)},
+    # Lamborghini Murciélago LP640 launch technical release: nominal 30:70.
+    'MURCIELAGO640': {TORQUE_SPLIT: (.30,)},
+    # Lamborghini Gallardo LP560-4 launch technical release: nominal 30:70.
+    'LAM_GAL_560_09': {TORQUE_SPLIT: (.30,)},
+    # Lamborghini Superleggera launch release and original Gallardo VT technical data: nominal 30:70.
+    'LAM_GAL_SUP_08': {TORQUE_SPLIT: (.30,)},
+    # Audi B7 S4 sedan technical data: manual quattro 40:60.
+    'S4': {TORQUE_SPLIT: (.40,)},
+    # Audi RS 4 history: B7 quattro nominal 40:60.
+    'RS4': {TORQUE_SPLIT: (.40,)},
+}
+
+
 def sibling_record(native, car, donor, *, wheels=None):
     """Project the retail sibling's stock layouts while keeping the catalog donor binding."""
     spec = SIBLINGS.get(car.upper())
     if spec is None:
         return None
+    drivetrain = DRIVETRAINS.get(car.upper())
     sibling, torque, weight, speed, handling = spec
     key = hash32(sibling.lower())
     if not isinstance(native, FitAttributes):
@@ -164,6 +186,8 @@ def sibling_record(native, car, donor, *, wheels=None):
             raw = native.raw(cls, collection, name, allow_empty=name == 'SPEED_LIMITER')
             value = struct.unpack(f'<{len(raw) // 4}f', raw)
             values.append(overrides[name](value) if name in overrides else value)
+        if cls == 'transmission' and drivetrain is not None:
+            values = [drivetrain.get(field[0], value) for field, value in zip(fields, values)]
         records.append(values)
     return serialize(records, car, donor)
 

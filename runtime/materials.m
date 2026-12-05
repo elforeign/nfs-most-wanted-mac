@@ -34,7 +34,11 @@
 #include "x360_internal.h"
 #include "roots.h"
 #include "car_locallight.h"
+#include "night_lamps.h"
+#include "lighting_colour.h"
 #include "materials.h"
+#include "rt_world.h"
+#include "headlights.h"
 #include "underglow_render.h"
 #include "roadfilm.h"
 #include "realworld_materials.h"
@@ -47,6 +51,7 @@
 #include "rain_cover.h"
 #include "daynight_sky.h"
 #include "daynight_stream.h"
+#include "daynight.h"
 
 #define TIME_OF_DAY_PTR   0x009B392Cu    // TimeOfDayPointer: +0x60 the specular/hotspot time-of-day gain
 #define CUR_EFFECT        0x00982C80u    // the effect being set up: +4 its type (4 = car)
@@ -150,6 +155,86 @@ static int aux_ab_on(void) {
     return aux_ab;
 }
 int mat_aux_ab_held(void) { return aux_ab_on() && ab_state == 2; }
+
+// The 10.2.1 out-and-back probe steers the simulated pad along the road.
+// Keeping the same race alive lets the ordinary streamer evict the tunnel.
+void mat_aux_route_pad(PadState *pad) {
+    static float route[32][2];
+    static int last = -1;
+    if (last < 0) {
+        const char *mode = getenv("BOOT_DIAG_AUX_AB"), *race = getenv("BOOT_RACE");
+        last = 0;
+        if (!mode || strncmp(mode, "route:", 6) || !race || strcmp(race, "10.2.1") || getenv("BOOT_AUTODRIVE")) return;
+        const char *next = mode + 6;
+        for (int i = 0; i < 32; ++i) {
+            float *pos = route[i];
+            int used = 0;
+            if (sscanf(next, "%f/%f%n", pos, pos + 1, &used) != 2 || !isfinite(pos[0]) || !isfinite(pos[1])) break;
+            if (i && pos[0] == route[i - 1][0] && pos[1] == route[i - 1][1]) break;
+            next += used;
+            if (!*next) { last = i; break; }
+            if (*next++ != ',') break;
+        }
+        if (last < 2) diag_event("auxlights: invalid route (expected comma-separated x/y waypoints)");
+    }
+    if (last < 2 || M32(0x00925E90u) != 6 || M32(0x009885C8u)) return;
+
+    // EAX_CarState holds the renderer-space forward row, position and velocity.
+    uint32_t car = M32(0x009142D0u), state = car ? M32(car + 0x34) : 0;
+    if (!state) return;
+    float x = MF32(state + 0x40), y = MF32(state + 0x44);
+    float fx = MF32(state + 0x10), fy = MF32(state + 0x14);
+    float speed = hypotf(MF32(state + 0x50), MF32(state + 0x54));
+    static int point = 1, direction = 1, turning, stopped;
+    int end = direction > 0 ? last : 0;
+    float to_end = hypotf(route[end][0] - x, route[end][1] - y);
+
+    if (point == end && to_end < 4 && !turning && !stopped) {
+        if (direction > 0) turning = 1;
+        else stopped = 1;
+        diag_event("auxlights: route %s at %.1f,%.1f", turning ? "turn" : "return", x, y);
+    }
+    float steer = 0, target_speed = 0;
+    if (turning) {
+        float dx = route[last][0] - route[last - 1][0];
+        float dy = route[last][1] - route[last - 1][1];
+        if (fx * dx + fy * dy < -.96f * hypotf(dx, dy)) {
+            turning = 0;
+            direction = -1;
+            point = last - 1;
+        }
+        steer = -1;
+        target_speed = 6;
+    } else if (!stopped) {
+        float ahead = 6 + .35f * speed;
+        float dx, dy, length, along;
+        for (int aim = point; ; aim += direction) {
+            const float *start = route[aim - direction], *finish = route[aim];
+            dx = finish[0] - start[0]; dy = finish[1] - start[1];
+            length = hypotf(dx, dy);
+            dx /= length; dy /= length;
+            if (aim == point) {
+                along = (x - start[0]) * dx + (y - start[1]) * dy;
+                if (along >= length && point != end) { point += direction; continue; }
+                ahead += fmaxf(0, along);
+            }
+            if (ahead <= length || aim == end) {
+                dx = start[0] + dx * fminf(ahead, length) - x;
+                dy = start[1] + dy * fminf(ahead, length) - y;
+                break;
+            }
+            ahead -= length;
+        }
+        steer = 2.5f * atan2f(fy * dx - fx * dy, fx * dx + fy * dy);
+        target_speed = 20;
+        if (point == end) target_speed = fminf(target_speed, sqrtf(36 + 6 * to_end));
+    }
+    pad->lx = fminf(1, fmaxf(-1, steer));
+    pad->rt = fminf(1, fmaxf(0, .16f * (target_speed - speed)));
+    // Holding the brake at rest engages reverse on the automatic gearbox.
+    pad->lt = stopped ? speed > .7f : fminf(1, fmaxf(0, .24f * (speed - target_speed - 1)));
+}
+
 static int glass_ab_held(void) {
     if (glass_ab < 0) glass_ab = diag_on && getenv("BOOT_DIAG_GLASS_AB") ? atoi(getenv("BOOT_DIAG_GLASS_AB")) : 0;
     return glass_ab > 0 && ab_state == 2 ? glass_ab : 0;
@@ -621,6 +706,7 @@ int carpaint_ab_shot(char *path, size_t n) {        // render_present.m, each Pr
     }
     if (ab_state == 0 && path[0] && (strstr(path, "/simshot_") || (lamp_ab_on() && strstr(path, "/frame_")))) {
         snprintf(ab_path, sizeof ab_path, "%.*s%s", (int)(strlen(path) - 4), path, lamp_ab_on() ? "_beforelamp.png" : aux_ab_on() ? "_pcaux.png" : "_pcpaint.png");
+        if (aux_ab_on()) diag_event("auxlights: shot %s", strrchr(path, '/') + 1);
         ab_state = 1;
     }
     return 0;
@@ -1285,12 +1371,73 @@ static void particle_constants(const float (*vsc)[4], MatConsts *o) {
     o->k[0][3] = particles_rain && particles_tint ? 1.0f : 0.0f;
     if (particles_on()) { ++particles_draws; if (particles_rain) ++particles_rain_draws; }
 }
+// Rain streak light (day-night clock): Rain::Render gives every streak the constant colour Rain+0x3550 (0x80808080,
+// set once in Rain::Rain 00749DC0) and both platforms' streak shaders have no lighting term, so at night the streaks
+// kept daytime brightness. Each streak's colour is scaled by the scene's sky + sun change (daynight_rain_level, 1 at the
+// authored record and with the clock off) plus the front lamps' cone light at the streak (Particles Physical lamps).
+extern uint64_t frame_serial;
+static uint32_t rain_object;
+static ParticleLamps rain_lamps;
+static float rain_level;
+static unsigned rain_streaks;   // diag: streaks and their summed colour scale since the last event
+static double rain_scale_sum;
+static float rain_light(uint32_t streak) {
+    float l = rain_level;
+    if (l >= 1 || !rain_object) return 1;
+    uint32_t m = rain_object + 0x3610;   // streak space to world: Rain::Render copies it into the quads' world matrix
+    float w[3];
+    for (int c = 0; c < 3; ++c) {
+        w[c] = MF32(m + 48 + 4 * c);
+        for (int r = 0; r < 3; ++r) w[c] += MF32(streak + 4 * r) * MF32(m + 16 * r + 4 * c);
+    }
+    unsigned n = (unsigned)rain_lamps.k[0][0];
+    for (unsigned i = 0; i < n && i < 8; ++i) {   // the physical particles' lamp cone and fall-off (particles_physical.c)
+        const float *h = rain_lamps.k[1 + 2 * i], *f = rain_lamps.k[2 + 2 * i];
+        float d[3] = {w[0] - h[0], w[1] - h[1], w[2] - h[2]}, r = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (!(r >= 0.05f && r < f[3])) continue;
+        float cosine = (d[0] * f[0] + d[1] * f[1] + d[2] * f[2]) / r, t = fminf(1, fmaxf(0, (cosine - 0.819152f) / (0.965926f - 0.819152f)));
+        float u = 1 - r / f[3];
+        l += h[3] * t * t * (3 - 2 * t) * u * u / (1 + r * r / 64);
+    }
+    return isfinite(l) ? fmaxf(0, fminf(1, l)) : 1;
+}
+void f_006D1E30_orig(Cpu *c);
+void f_006D1E30(Cpu *c) {   // add one rain streak quad (thiscall, arg: the streak record; +0x10 its packed colour)
+    uint32_t streak = M32(c->esp + 4);
+    if (particles_rain && streak) {
+        uint32_t keep = M32(streak + 0x10);
+        float l = rain_light(streak);
+        if (diag_on) { ++rain_streaks; rain_scale_sum += l; }
+        if (l < 1) {
+            uint32_t v = keep & 0xFF000000u;
+            for (int sh = 0; sh < 24; sh += 8) v |= (uint32_t)lrintf(((keep >> sh) & 0xFF) * l) << sh;
+            M32(streak + 0x10) = v;
+        }
+        f_006D1E30_orig(c);
+        M32(streak + 0x10) = keep;
+        return;
+    }
+    f_006D1E30_orig(c);
+}
 void f_0074ACC0_orig(Cpu *c);
 void f_0074ACC0(Cpu *c) {   // Rain::Render: its quads (FUN_006d1e30) are flushed by FUN_006d1f60 inside this call
     particles_rain = 1;
+    rain_object = c->ecx;
+    rain_level = daynight_rain_level();
+    if (rain_level < 1) particles_physical_lamps(&rain_lamps);
+    if (diag_on) {
+        static uint64_t noted;
+        if (frame_serial - noted >= 240) {
+            noted = frame_serial;
+            diag_event("rain light: level %.4f lamps %u streaks %u mean scale %.4f", rain_level,
+                       rain_level < 1 ? (unsigned)rain_lamps.k[0][0] : 0, rain_streaks, rain_streaks ? rain_scale_sum / rain_streaks : 1.0);
+            rain_streaks = 0; rain_scale_sum = 0;
+        }
+    }
     if (rain_cover_enabled) rain_cover_render(c, f_0074ACC0_orig);
     else f_0074ACC0_orig(c);
     particles_rain = 0;
+    rain_object = 0;
 }
 
 // Size clamp: the X360 VS clamps a particle corner's projected distance from its centre to MaxParticleSize (NDC; X360F_PARTICLE_MAXD).
@@ -1406,6 +1553,65 @@ static const char car_local_math[] =
 "    }\n"
 "    return sum;\n"
 "}\n";
+
+static const char car_lamp_radiance_msl[] =
+NIGHT_LAMP_RADIANCE_MSL
+"static float3 car_lamp_radiance(float3 n, float3 p, float3 eye, float3 albedo, float coat, constant float4 *k) {\n"
+"    float3 N = n * rsqrt(max(dot(n,n),1e-8f)), V = eye * rsqrt(max(dot(eye,eye),1e-8f));\n"
+"    float3 R = reflect(-V,N);\n"
+"    float nv = dot(N,V), lux = 0.f, lacquer = 0.f;\n"
+"    for (uint i = 0; i < min(uint(k[13].w),19u); ++i) {\n"
+"        uint slot = i == 0 ? 12 : 14 + 2*i;\n"
+"        float4 lamp = k[slot], emission = k[slot+1];\n"
+"        float3 delta = lamp.xyz-p;\n"
+"        float d2 = dot(delta,delta);\n"
+"        if (d2 >= lamp.w) continue;\n"
+"        float3 L = delta * rsqrt(max(d2,1e-6f));\n"
+"        float nl = saturate(dot(N,L));\n"
+"        float incident = night_lamp_incident(d2,emission.x,emission.y,.25f*lamp.w,lamp.w,1.f);\n"
+"        lux += incident*nl;\n"
+"        if (coat > .5f && nv > 0.f && nl > 0.f) {\n"
+"            float3 H = V+L;\n"
+"            float t = 1.f-saturate(dot(V,H)*rsqrt(max(dot(H,H),1e-8f)));\n"
+"            float fresnel = .04f+.96f*t*t*t*t*t;\n"
+"            lacquer += incident * fresnel * powr(saturate(dot(R,L)),256.f);\n"
+"        }\n"
+"    }\n"
+"    return car_lamp_white * (CAR_LAMP_SCALE*k[14].w) *\n"
+"        (albedo*night_lamp_shoulder(lux,CAR_LAMP_KNEE) + 8.f*night_lamp_shoulder(lacquer,CAR_LAMP_KNEE));\n"
+"}\n";
+
+static int car_lamp_radiance_shader(char **s, int no_shadow) {
+    float white[3];
+    lighting_colour_white(NIGHT_LAMP_WARM_K, white);
+    // The world pass multiplies the unlit asphalt. Convert that multiplier to
+    // incident light using a reference night irradiance before paint albedo.
+    const float road_irradiance = .085f;
+    char constants[256];
+    snprintf(constants, sizeof constants,
+        "constant float3 car_lamp_white = float3(%.9ef,%.9ef,%.9ef);\n"
+        "constant float CAR_LAMP_KNEE = %.9ef, CAR_LAMP_SCALE = %.9ef;\n",
+        white[0], white[1], white[2], (float)NIGHT_LIGHT_KNEE, 1.12f * road_irradiance);
+    int ok = edit(s, NULL, "struct SmPSAux", constants, 1) &&
+             edit(s, NULL, "struct SmPSAux", car_lamp_radiance_msl, 1);
+    if (no_shadow) {
+        ok = ok && edit(s, "fragment SmPSStageOut sm_main(", "    if (aux.alpha_to_coverage != 0u",
+            "    if (mk.k[14].w > 0.f && mk.k[13].w > 0.f) {\n"
+            "        float3 D = mk.k[14].rgb + saturate(dot(pi.texcoord4.xyz, normalize(pi.texcoord5.xyz))) * mk.k[15].rgb;\n"
+            "        float3 albedo = D * tex1.sample(smp1,pi.texcoord1.xy,bias(aux.lodbias[1])).rgb;\n"
+            "        so.oc[0].rgb += car_lamp_radiance(pi.texcoord4.xyz, pi.texcoord7.xyz, pi.texcoord5.xyz, pi.texcoord7.w*albedo, mk.k[10].w*mk.k[15].w, mk.k);\n"
+            "    }\n", 1);
+    } else {
+        ok = ok && edit(s, "    o.c0 = float4(", "#if MAT_PAINT_FINITE_AB\n",
+            "    if (m.k[14].w > 0.f && m.k[13].w > 0.f && m.k[3].w <= .5f)\n"
+            "        o.c0.rgb += car_lamp_radiance(nn_base, pi.texcoord6.xyz, v, pi.texcoord7.rgb*tex.rgb, m.k[10].w*m.k[15].w, m.k);\n", 1);
+        ok = ok && edit(s, "        o.c0 = float4((D * dif * tex.rgb + s2)", "#if MAT_PAINT_FINITE_AB\n",
+            "        if (m.k[14].w > 0.f && m.k[13].w > 0.f)\n"
+            "            o.c0.rgb += car_lamp_radiance(n, P, V, D*tex.rgb, m.k[10].w*m.k[15].w, m.k);\n", 1);
+    }
+    return ok;
+}
+
 static char *car_local_shader(char *s, int vertex, int no_shadow) {
     if (!s || !car_locallight_enabled()) return s;
     int ok = 1;
@@ -1450,6 +1656,14 @@ static char *car_local_shader(char *s, int vertex, int no_shadow) {
                 "    if (m.k[13].w > 0.5f) o.c0.rgb += pi.texcoord7.rgb * tex.rgb * car_local_diffuse(pi.texcoord4.xyz, pi.texcoord6.xyz, m.k);\n", 1);
             ok = ok && edit(&s, NULL, "        float rv = saturate(dot(2.0f * dot(n, L0)",
                 "        if (m.k[13].w > 0.5f) dif += car_local_diffuse(n, P, m.k) / max(shade, 1e-3f);\n", 1);
+        }
+        if (ok && car_lamp_reflections_on) {
+            if (no_shadow)
+                ok = edit(&s, NULL, "if (mk.k[13].w > 0.5f) si.col[0].rgb", "if (mk.k[14].w == 0.f && mk.k[13].w > 0.5f) si.col[0].rgb", 0);
+            else
+                ok = edit(&s, NULL, "if (m.k[13].w > 0.5f) o.c0.rgb", "if (m.k[14].w == 0.f && m.k[13].w > 0.5f) o.c0.rgb", 0) &&
+                     edit(&s, NULL, "if (m.k[13].w > 0.5f) dif", "if (m.k[14].w == 0.f && m.k[13].w > 0.5f) dif", 0);
+            ok = ok && car_lamp_radiance_shader(&s, no_shadow);
         }
     }
     if (!ok) { free(s); return NULL; }
@@ -1607,8 +1821,8 @@ unsigned mat_constants(int id, const float (*vsc)[4], MatConsts *out) {
     if (lamps) {
         car_locallight_constants(out->k);
         if (out->k[13][3] > 0 && table[id - 1].patch == car_t0_ps_patch) {
-            memcpy(out->k[14], vsc[14], sizeof out->k[14]);
-            memcpy(out->k[15], vsc[15], sizeof out->k[15]);
+            memcpy(out->k[14], vsc[14], 3 * sizeof(float));
+            memcpy(out->k[15], vsc[15], 3 * sizeof(float));
         }
     }
     return length;
@@ -1682,6 +1896,21 @@ char *mat_soft_smoke_late_shader(const uint32_t *tokens, uint32_t n, const SmRes
         "    float fade=1.0f; if(m.k[1].w < 0.5f && m.k[2].y > 0.5f && m.k[0].z < 0.5f) fade=smoke_fade(scene_z,pi.pos.z,m.k[1].x,m.k[1].y,m.k[1].z);\n"
         "    if(fade<=0.0f)discard_fragment();\n",1) ||
        !edit(&s,NULL,"    if (m.k[1].w < 0.5f) o.c0.a *= smoke_fade(smoke_depth.read(uint2(pi.pos.xy)), pi.pos.z, m.k[1].x, m.k[1].y, m.k[1].z);", "    o.c0.a *= fade;",0)){free(s);*id=0;return NULL;}
+    const char *ab = diag_on ? getenv("BOOT_DIAG_SOFT_SMOKE_HALF_AB") : NULL;
+    if (ab && !strcmp(ab, "reference")) return s;
+
+    // Zero-alpha SrcAlpha/InvSrcAlpha fragments preserve all destination
+    // channels. Skip their shadow taps and phase work after sampling t0.
+    // Additive draws, rain and opaque diagnostic tints keep their own paths.
+    const char *look = diag_on ? getenv("BOOT_DIAG_LOOK_AB") : NULL;
+    char reject[256];
+    snprintf(reject, sizeof reject,
+        "    if (%sm.k[2].y > 0.5f && m.k[0].y <= 0.5f && m.k[0].z <= 0.5f &&\n"
+        "        (tex.a == 0.0f || v0.a == 0.0f)) discard_fragment();\n",
+        look && strstr(look, "smokeref") ? "m.k[3].z < 0.5f && " : "");
+    if (!edit(&s, NULL, "    Out o; float physical_visibility=1.0f;\n", reject, 1)) {
+        free(s); *id = 0; return NULL;
+    }
     return s;
 }
 
@@ -1752,13 +1981,36 @@ void f_0075A520(Cpu *c) {
 }
 void mirror_scenery_render(Cpu *c);
 void materials_car_diagnostics(Cpu *c);
-void f_0074E160(Cpu *c) {
+static void car_render_call(Cpu *c) {
     if (!temporal_state_requested) { materials_car_diagnostics(c); return; }
     TemporalPartKey saved = temporal_part_source;
     temporal_part_source = (TemporalPartKey){.car = temporal_car_identity(c->ecx),
         .view = temporal_guest_view_id(M32(c->esp + 4))};
     materials_car_diagnostics(c);
     temporal_part_source = saved;
+}
+// NFS_ROAD_REFLECTION_CAR_GROUND (default On, =0 retail): the road reflection pass (view 4) mirrors the car about the collision ground under
+// it instead of its own body plane. CarRenderConn::OnRender negates the body matrix's local-z row, a mirror about the
+// body's z = 0 plane, which heaves and pitches with the suspension (retail PC and X360 alike), so the reflection sits a
+// few cm off the road. The rows become the unmirrored axes reflected in world z and the position's z goes to 2g - z,
+// with g = CarRenderInfo +0x1178, the HeightAtPoint ground that DrawAmbientShadow stores. The rows keep determinant
+// -1, so the 0x401 culling holds. Without a ground within 1 m the game's mirror stays.
+void f_0074E160(Cpu *c) {
+    static int ground = -1;
+    if (ground < 0) { const char *e = getenv("NFS_ROAD_REFLECTION_CAR_GROUND"); ground = !(e && !strcmp(e, "0")); }   // On by default (owner 12-04)
+    if (!ground) { car_render_call(c); return; }
+    uint32_t pos = arg(c, 1), m = arg(c, 2);
+    float g = MF32(c->ecx + 0x1178);
+    if (M32(arg(c, 0) + 4) != 4 || !arg(c, 8) || !(arg(c, 6) & 0x400) || !pos || !m || g == 0.0f ||
+        !(fabsf(MF32(pos + 8) - g) < 1.0f)) { car_render_call(c); return; }
+    float keep[5] = {MF32(m + 0x08), MF32(m + 0x18), MF32(m + 0x20), MF32(m + 0x24), MF32(pos + 8)};
+    MF32(m + 0x08) = -keep[0]; MF32(m + 0x18) = -keep[1];   // R(ax), R(ay)
+    MF32(m + 0x20) = -keep[2]; MF32(m + 0x24) = -keep[3];   // row 2 = -az becomes R(az)
+    MF32(pos + 8) = 2.0f * g - keep[4];
+    car_render_call(c);
+    MF32(m + 0x08) = keep[0]; MF32(m + 0x18) = keep[1];
+    MF32(m + 0x20) = keep[2]; MF32(m + 0x24) = keep[3];
+    MF32(pos + 8) = keep[4];
 }
 void materials_car_part_diagnostics(Cpu *c);
 void f_007387E0(Cpu *c) {
@@ -1832,6 +2084,7 @@ void f_007311F0(Cpu *c) {
     uint32_t chunk = M32(c->esp+4);
     f_007311F0_orig(c);
     uint32_t h = aux_header(chunk);
+    if (c->eax && rt_world_enabled()) rt_world_scenery_loaded(chunk,h);
     if (!h || !c->eax) return;
     AuxSection *slot = NULL;
     for (unsigned i = 0; i < 1024; ++i) {
@@ -1840,6 +2093,8 @@ void f_007311F0(Cpu *c) {
     }
     if (!slot) { mat_aux_fallback(AUX_SECTION); return; }
     *slot = (AuxSection){h, M32(h+0x20), M32(h+0x24), M32(h+0xc), ++aux_generation};
+    if (diag_on && aux_ab_on() && (slot->id == 704 || slot->id == 709))
+        diag_event("auxlights: stream load section=%u generation=%u", slot->id, slot->generation);
     ++aux_serial;
 }
 // car_locallight.c: the loaded scenery sections. The serial changes with every load and unload.
@@ -1851,10 +2106,16 @@ int materials_aux_section(unsigned slot, uint32_t *id, uint32_t *instances, uint
 }
 void f_007307E0_orig(Cpu *c);
 void f_007307E0(Cpu *c) {
-    uint32_t h = aux_header(M32(c->esp+4));
+    uint32_t chunk = M32(c->esp+4), h = aux_header(chunk);
+    if (rt_world_enabled()) rt_world_scenery_unloaded(chunk,h);
     if (h) {
         ++aux_serial;
-        for (unsigned i = 0; i < 1024; ++i) if (aux_sections[i].header == h) memset(&aux_sections[i],0,sizeof aux_sections[i]);
+        for (unsigned i = 0; i < 1024; ++i) if (aux_sections[i].header == h) {
+            AuxSection *slot = &aux_sections[i];
+            if (diag_on && aux_ab_on() && (slot->id == 704 || slot->id == 709))
+                diag_event("auxlights: stream unload section=%u generation=%u", slot->id, slot->generation);
+            memset(slot,0,sizeof *slot);
+        }
         // Queued descriptors own their data; invalidate only this section's generation.
         for (unsigned i = 0; i < 4096; ++i) if (aux_queue[i].valid && aux_queue[i].section == M32(h+0xc)) aux_queue[i].valid = 0;
         if (mat_aux_draw.section == M32(h+0xc)) materials_aux_clear();
@@ -2055,6 +2316,7 @@ void materials_set_grass(int x360) {
     if (diag_on) diag_event("materials: grass now %s", grass_mode ? "x360" : "pc");
 }
 void materials_grass_clear(void) {
+    headlights_record_receiver(0);
     if (diag_on && mat_grass_draw.mesh && !mat_grass_draw.emitted) ++grass_diag.skips[mat_grass_draw.skip];
     memset(&mat_grass_draw, 0, sizeof mat_grass_draw);
     memset(&mat_water_draw, 0, sizeof mat_water_draw);
@@ -2066,6 +2328,7 @@ void materials_grass_record(uint32_t q) {
     // 006E0200's inline sorted draw: ESI = 0093E878 + sorted_index * 0x44.
     // Retire even a record that skipped its D3D draw before inspecting the next.
     materials_grass_clear();
+    headlights_record_receiver(q);
     if (!diag_on && !mat_grass_enabled() && !mat_water_enabled()) return;
     uint32_t mesh = q ? M32(q) : 0, view = M32(CUR_VIEW), effect = q ? M32(q + 16) : 0;
     uint32_t name = mesh && !M32(q + 4) ? M32(mesh + 0x60) : 0;
@@ -2428,6 +2691,16 @@ X360B_GRASS_TRANSITION_PS_BODY4
 int mat_grass_shadow_slot(const SmResult *pc) {
     for (int i = 0; i < pc->n_constants; ++i) if (pc->constants[i].set == 3 && !strcmp(pc->constants[i].name, "shadow_sampler")) return pc->constants[i].reg;
     return -1;
+}
+char *mat_headlights_shader(const char *source,int stage) {
+#if NFS_GAME == NFS_GAME_MW
+    if(strstr(source,"struct GrassOut {"))return headlights_surface_shader(source,stage,"Grass");
+    if(strstr(source,"struct TreesOut {"))return headlights_surface_shader(source,stage,"Trees");
+    if(strstr(source,"struct GlassOut {"))return headlights_surface_shader(source,stage,"Glass");
+#else
+    (void)source;(void)stage;
+#endif
+    return NULL;
 }
 char *mat_grass_shader(const SmResult *pc, int stage, int shell, uint16_t input_int, uint16_t input_uint) {
     if (shell < 0 || shell > 9) return NULL;
@@ -3191,11 +3464,13 @@ static const char trees_ps_body[] =
 "float ps = 0; float4 oC0 = 0;\n"
 X360B_TREES_PS_BODY
 SM_ALPHA_COVERAGE_APPLY("oC0.w")
-"if (aux.alpha_func != 0u && !trees_alpha_test(aux.alpha_func, oC0.w, aux.alpha_ref)) discard_fragment();\n"
+"if (aux.alpha_func != 0u && !trees_alpha_test(aux.alpha_func, oC0.w, aux.alpha_ref)) discard_fragment();\n";
+static const char trees_ps_tail[] =
 "if (g.k[20].x != 0) { oC0.xyz = g.k[20].y != 0 ? float3(0, 1, 1) : float3(1, 0, 1); if (g.k[20].y != 0) oC0.w = 1; }   // NFS_TEST_TREES_TINT: pass 0 magenta, blended pass 1 cyan (opaque)\n"
 "return oC0;\n"
 "}\n";
-char *mat_trees_shader(const uint32_t *tokens, uint32_t n, const SmResult *pc, int stage, uint16_t input_int, uint16_t input_uint) {
+char *mat_trees_shader_variant(const uint32_t *tokens, uint32_t n, const SmResult *pc, int stage,
+                              uint16_t input_int, uint16_t input_uint, unsigned variant) {
     uint64_t h = 1469598103934665603ull;
     const uint8_t *b = (const uint8_t *)tokens;
     for (size_t i = 0; i < 4 * (size_t)n; ++i) h = (h ^ b[i]) * 1099511628211ull;
@@ -3225,12 +3500,28 @@ char *mat_trees_shader(const uint32_t *tokens, uint32_t n, const SmResult *pc, i
             "static inline bool trees_alpha_test(uint f, float a, float ref) {\n"
             "    float qa = rint(saturate(a) * 255.0f), qr = rint(saturate(ref) * 255.0f);\n"
             "    switch (f) { case 1: return false; case 2: return qa < qr; case 3: return qa == qr; case 4: return qa <= qr;\n"
-            "    case 5: return qa > qr; case 6: return qa != qr; case 7: return qa >= qr; default: return true; }\n}\n"
+            "    case 5: return qa > qr; case 6: return qa != qr; case 7: return qa >= qr; default: return true; }\n}\n";
+        static const char entry[] =
             "fragment float4 sm_main(TreesOut i [[stage_in]], constant TreesConstants &g [[buffer(5)]], constant TreesPSAux &aux [[buffer(3)]],\n"
             " texture2d<float> tex0 [[texture(0)]], sampler smp0 [[sampler(0)]]) {\n";
-        asprintf(&result, "%s%s%s", trees_common_msl, head, trees_ps_body);
+        if (variant & MAT_TREES_DEPTH) {
+            asprintf(&result, "%s%s%s%s", trees_common_msl, head, entry,
+                "float alpha = tex0.sample(smp0, i.t0.xy, bias(aux.lodbias[0])).w;\n"
+                SM_ALPHA_COVERAGE_APPLY("alpha")
+                "if (!trees_alpha_test(aux.alpha_func, alpha, aux.alpha_ref)) discard_fragment();\n"
+                "return float4(0, 0, 0, alpha);\n}\n");
+        } else {
+            const char *early = variant & MAT_TREES_EARLY ? "[[early_fragment_tests]] " : "";
+            const char *zero = variant & MAT_TREES_ZERO ? "if (g.k[20].x == 0 && oC0.w == 0) discard_fragment();\n" : "";
+            asprintf(&result, "%s%s%s%s%s%s%s", trees_common_msl, head, early, entry, trees_ps_body, zero, trees_ps_tail);
+        }
     }
     return result;
+}
+
+char *mat_trees_shader(const uint32_t *tokens, uint32_t n, const SmResult *pc, int stage,
+                       uint16_t input_int, uint16_t input_uint) {
+    return mat_trees_shader_variant(tokens, n, pc, stage, input_int, input_uint, 0);
 }
 
 // ---- X360 worldbone on the X360 arrest characters (NFS_X360_ARREST=x360 only) ----

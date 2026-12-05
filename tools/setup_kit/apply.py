@@ -33,10 +33,12 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from setup_kit import install as ins
     from setup_kit import update_manifest as updates
+    from setup_kit import world_choice
     from setup_kit.export import refuse_update
 else:
     from . import install as ins
     from . import update_manifest as updates
+    from . import world_choice
     from .export import refuse_update
 
 KIND = "launch-update-v1"
@@ -141,6 +143,8 @@ def _small_file(path, limit):
 
 def _product_name(destination):
     ins.product(destination)
+    if Path(destination).name == world_choice.COMBINED.bundle:
+        return "combined"
     return "mw" if Path(destination).name == ins.APP_BUNDLE else "carbon"
 
 
@@ -165,43 +169,56 @@ def _proof_files(job):
     return set(job.glob("*.manifest")) | set(job.glob("*.manifest.sig"))
 
 
-def verify_update(job, profile, destination, target):
+def verify_update(job, profile, destination, target, *, setup_product=None):
     """Reauthenticate the retained release at both preparation and apply boundaries.
 
     The only unsigned migration is a destination at/below the last pre-F4
-    version with BOTH sidecars absent. A supplied proof always has to verify.
+    version with both sidecars absent and no signed sequence on record. A
+    supplied proof always has to verify.
     Caller serializes healthy state with the existing destination lock.
     """
     job, profile, destination = map(Path, (job, profile, destination))
     try:
         product = _product_name(destination)
+        combined = product == "combined"
+        if combined:
+            if Path(profile).name != world_choice.COMBINED.profile or setup_product not in updates.PRODUCTS:
+                raise ValueError("invalid Combined profile or Setup release product")
+            verify_app(destination, world_choice.COMBINED.bundle_id)
+            world_choice.bundle_instance(destination)
         installed = _app_version(destination)
         target_parts, installed_parts = _version_parts(target), _version_parts(installed)
         healthy = highest_healthy(profile, product)
         if target_parts <= installed_parts or (healthy is not None and target_parts <= _version_parts(healthy)):
             raise ValueError("target version must be newer than installed and highest healthy versions")
         binding = job / "target-version.json"
+        release_version = target
         if os.path.lexists(binding):
-            if json.loads(_small_file(binding, 16384))["version"] != target:
+            release_version = json.loads(_small_file(binding, 16384))["version"]
+            _version_parts(release_version)
+            if not combined and release_version != target:
                 raise ValueError("target version binding differs from the release")
-        repo, prefix = updates.PRODUCTS[product]
-        name = f"{prefix}-v{target}.dmg"
+        release_product = setup_product if combined else product
+        repo, prefix = updates.PRODUCTS[release_product]
+        name = f"{prefix}-v{release_version}.dmg"
         manifest, signature = job / (name + ".manifest"), job / (name + ".manifest.sig")
         supplied = _proof_files(job)
         if not supplied:
             cutoff = "4.10.0" if product == "mw" else "1.3.0"
-            if installed_parts <= _version_parts(cutoff):
+            if not combined and installed_parts <= _version_parts(cutoff):
+                updates.require_legacy_bootstrap(product)
                 return None
             raise ValueError("publisher proof is required after the bootstrap version")
         if supplied != {manifest, signature}:
             raise ValueError("missing or unexpected update proof files")
-        release = updates.verify(_small_file(manifest, updates.MANIFEST_MAX),
-                                 _small_file(signature, updates.SIGNATURE_MAX),
-                                 repo=repo, product=product, tag="v" + target)
+        release = updates.verify_for_update(_small_file(manifest, updates.MANIFEST_MAX),
+                                            _small_file(signature, updates.SIGNATURE_MAX),
+                                            repo=repo, product=release_product, tag="v" + release_version)
         # The retained Setup source independently carries its own product version.
         from setup_kit import backend
-        setup_version = backend.PUBLIC_VERSION if product == "mw" else backend.CARBON_VERSION
-        if release.version != target or setup_version != target or not os.path.lexists(binding):
+        setup_version = backend.PUBLIC_VERSION if release_product == "mw" else backend.CARBON_VERSION
+        if (release.version != release_version or setup_version != release_version or not os.path.lexists(binding)
+                or combined and world_choice.COMBINED.version != target):
             raise ValueError("signed version, Setup version and target binding must match")
         for asset in (release.dmg, release.checksum):
             path = job / asset.name
@@ -260,10 +277,16 @@ def _check_versions(ready, descriptor, app, destination):
         if _proof_files(job):
             raise ValueError("ambiguous update proof location")
         binding = job / "target-version.json"
-        if os.path.lexists(binding) and json.loads(_small_file(binding, 16384))["version"] != target:
+        bound_version = job.parent / "target-version.json" if destination.name == world_choice.COMBINED.bundle else None
+        expected = json.loads(_small_file(bound_version, 16384))["version"] if bound_version else target
+        if os.path.lexists(binding) and json.loads(_small_file(binding, 16384))["version"] != expected:
             raise ValueError("target version binding differs from the release")
         job = job.parent
-    verify_update(job, Path(descriptor["profile"]), destination, target)
+    if destination.name == world_choice.COMBINED.bundle:
+        verify_update(job, Path(descriptor["profile"]), destination, target,
+                      setup_product=descriptor["provenance"]["setup_product"])
+    else:
+        verify_update(job, Path(descriptor["profile"]), destination, target)
     if _app_version(app) != target:
         raise ins.InstallError("The staged app must match the target version and be newer than the installed app.",
                                "Prepare the update again.")
@@ -303,7 +326,17 @@ def read_ready(ready, profile, destination):
         for key, relative in roots.items():
             if not re.fullmatch(r"[a-z][a-z0-9_]*", key) or not _inside(ready.parent, relative).is_relative_to(data):
                 raise ValueError("root outside data")
-        body = "".join(f"{key}={value}\n" for key, value in sorted(roots.items())).encode()
+        instance = None
+        if destination.name == world_choice.COMBINED.bundle:
+            instance = world_choice.bundle_instance(destination)
+            if world_choice.bundle_instance(app) != instance:
+                raise ins.InstallError("This update belongs to a different Combined instance.")
+            if profile.name != world_choice.COMBINED.profile or "combined_root" not in roots:
+                raise ValueError("Combined profile or world root")
+            world_choice.validate_choices(record["combined_choices"], destination, instance)
+            saved = world_choice.load_choices(profile)
+            world_choice.validate_choices(saved, instance=instance)
+        body = world_choice.roots_body(roots, instance)
         root_file = ready.parent / "roots.txt"
         if root_file.is_symlink() or root_file.read_bytes() != body:
             raise ValueError("roots manifest")
@@ -574,13 +607,18 @@ def apply_ready(ready, profile, destination, verify=None, running=None, held=Non
             ins.sync_dir(destination.parent)
             _step("app-prepared")
             relocated = {key: generation / Path(value).relative_to("data") for key, value in descriptor["roots"].items()}
-            contents = ("".join(f"{k}={v}\n" for k, v in sorted(relocated.items())).encode(),
+            combined_choices = descriptor["combined_choices"] if destination.name == world_choice.COMBINED.bundle else None
+            instance = combined_choices["instance_id"] if combined_choices else None
+            contents = (world_choice.roots_body(relocated, instance),
                         ins.updated_profile((profile / "app.txt").read_bytes() if (profile / "app.txt").exists() else b"",
                                             relocated["pc_root"]))
+            if combined_choices:
+                contents += (json.dumps(combined_choices, sort_keys=True).encode(),)
             for (path, candidate, unused), content in zip(names[1:], contents):
                 if path.is_symlink():
                     raise ins.InstallError("A profile manifest is a symbolic link.")
-                ins.write_synced(candidate, content, path.stat().st_mode & 0o777 if path.exists() else 0o600)
+                mode = (path.stat().st_mode & 0o777 if path.exists() else 0o600)
+                ins.write_synced(candidate, content, 0o600 if path.name == world_choice.SOURCE_CHOICES else mode)
                 ins.sync_dir(profile)
                 _step("prepared-" + path.name)
             # Recheck the stage and destination after long copies, before any exchange.
@@ -675,7 +713,9 @@ def _supervise_locked(profile, destination, ready, parent, timeout):
     product = ins.product(destination)
     command = [str(Path(destination) / "Contents/MacOS" / product["exec"])]
     child = None
-    environment = dict(os.environ, BOOT_USERDATA=str(profile))
+    # The Carbon engine appends the profile name to its BOOT_USERDATA base.
+    base = profile.parent if destination.name == world_choice.COMBINED.bundle else profile
+    environment = dict(os.environ, BOOT_USERDATA=str(base))
 
     def stop_child():
         if child is not None and child.poll() is None:

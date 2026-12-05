@@ -18,7 +18,9 @@ allocated file blocks (which include shared blocks) from the observed volume fre
 activity can affect that change. **Show Log** includes the file counts and byte measurements.
 
 **"Apple could not verify" when opening the Setup app** — it is not notarized by Apple. Click **Done**, then
-**System Settings > Privacy & Security > Open Anyway**. You only need to do this once. The game app it builds is made
+**System Settings > Privacy & Security > Open Anyway** (the button shows for about an hour after macOS blocks it). You
+do this once for each Setup you download, so again for a newer Setup. Macs managed by a school or employer may not
+allow it at all. The game app it builds is made
 on your Mac.
 
 **Setup stopped with an error** — it names the step, says what to do, and **Show Log** opens the full log. Logs are in

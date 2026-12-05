@@ -169,6 +169,9 @@ int main(int argc, char **argv) {
     pthread_join(t, NULL);
 #ifdef SESSION
     diag_profile_session_write();          // as diag_begin_exit does
+    char path[1024];
+    snprintf(path, sizeof path, "%s/profile.txt", diag_dir);
+    if (!diag_profile_report_write(path)) return 1;
 #endif
     FILE *f = fopen(argv[2], "w");
     if (f) { fprintf(f, "%.1f\n", sleep_ns / 1e6); fclose(f); }
@@ -202,6 +205,9 @@ def run(profiler, session, work):
     sess = out / 'profile_session.txt'
     samples = 0
     text = sess.read_text() if sess.exists() else ''
+    if session:
+        report = (out / 'profile.txt').read_text()
+        assert text.split('-- inclusive', 1)[1] == report.split('-- inclusive', 1)[1]
     m = re.search(r'^(\d+) samples over', text, re.M)
     if m:
         samples = int(m.group(1))
@@ -265,7 +271,7 @@ def main():
     assert 'game_thread = pthread_self()' in body(carbon, 'void diag_frame(uint64_t frame, uint64_t draws)')
     assert 'prof_max = atoi' in body(carbon, 'void diag_init(void)')
     store = body(report, 'static int report_store(ReportSnapshot *r, char *dir, size_t n)')
-    assert 'diag_profile_session_write();' in store and 'profile.txt' in store
+    assert 'diag_profile_report_write(path);' in store and 'profile.txt' in store
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         check_fp_bounds(tmp)

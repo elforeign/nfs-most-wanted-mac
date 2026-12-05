@@ -130,16 +130,21 @@ case "$1:$2" in
 esac
 ''')
     git.chmod(0o755)
-    prefix = FAIL + '''
-py=fixture_python; here="$PWD"; NFS_PARENT="$PWD"; log="$PWD"; note=; base="$1"
-fixture_python() {
-    case "$2" in
-        */build_inputs.py) "$FIXTURE_PY" -I "$SELECTOR" --changed "$4" ;;
-        */difftest.py) printf '%s\\n' "$DIFF_SUMMARY"; return "$DIFF_STATUS" ;;
-    esac
-}
+    # An executable file, not a shell function: gate.sh execs it, so a TERM to diff_pid reaches the python itself.
+    fixture = tmp / 'fixture_python'
+    fixture.write_text('''#!/bin/sh
+case "$2" in
+    */build_inputs.py) exec "$FIXTURE_PY" -I "$SELECTOR" --changed "$4" ;;
+    */difftest.py)
+        if [ -n "${DIFF_HANG:-}" ]; then echo $$ > "$DIFF_HANG"; exec sleep 30; fi
+        printf '%s\\n' "$DIFF_SUMMARY"; exit "$DIFF_STATUS" ;;
+esac
+''')
+    fixture.chmod(0o755)
+    prefix = FAIL + f'''
+py="{fixture}"; here="$PWD"; NFS_PARENT="$PWD"; log="$PWD"; note=; base="$1"
 '''
-    current = prefix + block('runtime/gate.sh', 'differential stage') + '\nprintf "%s\\n" "$note"'
+    current = prefix + block('runtime/gate.sh', 'differential stage') + '\ndiff_check\nprintf "%s\\n" "$note"'
     old = prefix + legacy('diff')
     good = ('differential test: 375 functions sampled, 374 pass, 0 fail (0 crash/timeout), '
             '1 expected-fail, 0 no-verdict, states skipped because the original faulted: 2, 375 synthetic cases')
@@ -161,6 +166,15 @@ fixture_python() {
     stage(current, good.replace('374 pass', '373 pass'), status=1)
     stage(current, good + '\n' + good, status=1)
     stage(current, good, child=7, status=1, output='difftest: exit 7')
+    # Cleanup: a TERM to diff_pid must stop the difftest process itself (mutant: drop exec -> orphaned child).
+    pidfile = tmp / 'difftest.pid'
+    hang = prefix + block('runtime/gate.sh', 'differential stage') + '''
+until [ -s "$DIFF_HANG" ]; do sleep 0.05; done
+kill -TERM "$diff_pid"; wait "$diff_pid"
+sleep 0.2
+if kill -0 "$(cat "$DIFF_HANG")" 2>/dev/null; then kill "$(cat "$DIFF_HANG")"; echo ORPHAN; exit 1; fi
+echo STOPPED'''
+    stage(hang, output='STOPPED', DIFF_HANG=str(pidfile))
     print('Differential: 0/370 verdicts and selector exit 1, old PASS, current FAIL. 374 PASS + 1 XFAIL accepted.')
 
 

@@ -32,11 +32,14 @@ id<MTLCommandBuffer> rt_command_buffer(void);
 extern int rt_on;
 
 enum { W = 64, H = 32 };
-static id<MTLTexture> col, depth, col_res, depth_res;
+static id<MTLTexture> col, depth, col_res, depth_res, gbuffer_encoder_texture;
+static int gbuffer_case;
 static id<MTLCommandBuffer> cmd;
 static id<MTLRenderCommandEncoder> enc;
 static uint32_t pending_clear_flags, pending_clear_color, pending_clear_stencil, enc_samples, q_active;
-static int soft_depth_valid;
+static int soft_depth_valid, pass_dirty, ssao_replay, lamp_replay;
+static int render_gbuffer_on, float_scene_on, temporal_state_requested;
+static uint64_t frame_serial = 1;
 static float pending_clear_z;
 static struct { int have; } eb;
 static int lamp_n, lamp_flushes, query_restores, pass_count, cpu_entry;
@@ -53,28 +56,42 @@ static void query_segment(void) { ++query_restores; }
 static id<MTLTexture> surface_target(uint32_t s, NSUInteger *lv, NSUInteger *sl) { *lv = *sl = 0; return s == 1 ? col : s == 2 ? depth : nil; }
 static id<MTLTexture> pass_depth(id<MTLTexture> c, id<MTLTexture> z) { (void)c; return z; }
 static void mf_pass_log(const char *s, uint32_t w, uint32_t h) { (void)s; (void)w; (void)h; }
-static void end_pass(void) { if (enc) [enc endEncoding]; enc = nil; }
-static void begin_pass(void) {
+void end_encoder(void) { if (enc) [enc endEncoding]; enc = nil; pass_dirty = 1; }
+static void render_tree_batch_flush(void) {}
+static int headlights_casting(void) { return 0; }
+static id<MTLRenderCommandEncoder> headlights_encoder(id<MTLCommandBuffer> unused) { (void)unused; return nil; }
+static void ensure_cmd(void) {}
+unsigned lampglow_owner(void) { return 0; }
+static void lamp_open(id<MTLTexture> z, unsigned owner) { (void)z; (void)owner; }
+int postfx_look_variant(const char *variant) { (void)variant; return 0; }
+static int swapchain_pass;
+static id<MTLTexture> gbuffer_for_target(id<MTLTexture> color, id<MTLTexture> z) {
+    (void)color; (void)z;
+    return gbuffer_encoder_texture;
+}
+static void open_game_pass(uint32_t flags, uint32_t color, float z, uint32_t stencil, int swapchain,
+                           id<MTLTexture> clear_gbuffer) {
+    if (render_gbuffer_on && swapchain && clear_gbuffer != gbuffer_encoder_texture) abort();
+    pass_dirty = 0;
+    swapchain_pass = swapchain;
     if(cpu_entry){
-        ++pass_count;observed[0]=pending_clear_flags;observed[1]=pending_clear_color;
-        memcpy(&observed[2],&pending_clear_z,4);observed[3]=pending_clear_stencil;
-        observed[4]=pass_count;pending_clear_flags=0;return;
+        ++pass_count;observed[0]=flags;observed[1]=color;
+        memcpy(&observed[2],&z,4);observed[3]=stencil;
+        observed[4]=pass_count;return;
     }
-    if (enc && !pending_clear_flags) return;
-    end_pass();
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = col;
-    rp.colorAttachments[0].loadAction = pending_clear_flags & 1 ? MTLLoadActionClear : MTLLoadActionLoad;
-    uint32_t c = pending_clear_color;
+    rp.colorAttachments[0].loadAction = flags & 1 ? MTLLoadActionClear : MTLLoadActionLoad;
+    uint32_t c = color;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(((c >> 16) & 255)/255., ((c >> 8) & 255)/255., (c & 255)/255., (c >> 24)/255.);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     rp.depthAttachment.texture = depth;
-    rp.depthAttachment.loadAction = pending_clear_flags & 2 ? MTLLoadActionClear : MTLLoadActionLoad;
-    rp.depthAttachment.clearDepth = pending_clear_z;
+    rp.depthAttachment.loadAction = flags & 2 ? MTLLoadActionClear : MTLLoadActionLoad;
+    rp.depthAttachment.clearDepth = z;
     rp.depthAttachment.storeAction = MTLStoreActionStore;
     rp.stencilAttachment.texture = depth;
-    rp.stencilAttachment.loadAction = pending_clear_flags & 4 ? MTLLoadActionClear : MTLLoadActionLoad;
-    rp.stencilAttachment.clearStencil = pending_clear_stencil;
+    rp.stencilAttachment.loadAction = flags & 4 ? MTLLoadActionClear : MTLLoadActionLoad;
+    rp.stencilAttachment.clearStencil = stencil;
     rp.stencilAttachment.storeAction = MTLStoreActionStore;
     if (enc_samples > 1) {
         rp.colorAttachments[0].resolveTexture = col_res;
@@ -86,9 +103,15 @@ static void begin_pass(void) {
         rp.stencilAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
         rp.stencilAttachment.stencilResolveFilter = MTLMultisampleStencilResolveFilterSample0;
     }
-    pending_clear_flags = 0;
+    if (gbuffer_encoder_texture) {
+        rp.colorAttachments[4].texture = gbuffer_encoder_texture;
+        rp.colorAttachments[4].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[4].clearColor = MTLClearColorMake(7,11,0,0);
+        rp.colorAttachments[4].storeAction = MTLStoreActionStore;
+    }
     enc = [cmd renderCommandEncoderWithDescriptor:rp]; ++pass_count;
 }
+#include "frame_clear_state.inc"
 #include "rectangle_entry.inc"
 
 static id<MTLTexture> texture(MTLPixelFormat pf, unsigned samples) {
@@ -133,6 +156,69 @@ static int cpu_checks(void) {
     return 0;
 }
 
+static int frame_clear_checks(int split, int temporal) {
+    int n = 0;
+#define FRAME_CHECK(condition, expected) do { \
+    ++n; \
+    if (!(condition)) { \
+        fprintf(stderr, "frame clear check %d: %d passes, expected %d\n", n, pass_count, expected); \
+        return 1; \
+    } \
+} while (0)
+    unsetenv("NFS_PADS");
+    if (split) setenv("NFS_TEST_FRAME_CLEAR", "split", 1);
+    diag_on = split;
+    render_gbuffer_on = temporal_state_requested = temporal;
+    cpu_entry = 1;
+    mtl = (id)[NSObject new];
+    col = (id)[CPUClearTexture new];
+    if (temporal) gbuffer_encoder_texture = (id)[CPUClearTexture new];
+    dev.rt[0] = dev.backbuffer = 1;
+    dev.ds = dev.autodepth = 2;
+    pass_count = 0;
+    render_clear(0, 0, 7, 0xff12ab34, .25f, 19);
+    FRAME_CHECK(pass_count == 0, 0);
+
+    dev.rt[0] = 3;
+    dev.ds = 4;
+    begin_pass();
+    FRAME_CHECK(pass_count == 1 && !observed[0], 1);
+    end_encoder(); // A host pass working only on offscreen textures can close the encoder.
+    dev.rt[0] = dev.backbuffer;
+    dev.ds = dev.autodepth;
+    begin_pass();
+    const uint32_t expected[5] = {7, 0xff12ab34, 0x3e800000, 19, 2};
+    FRAME_CHECK(!memcmp(expected, observed, sizeof expected) && !frame_clear.flags, 2);
+
+    ++frame_serial;
+    render_clear(0, 0, 3, 0xff010203, .5f, 0);
+    dev.rt[0] = 3;
+    render_flush_frame_clear();
+    FRAME_CHECK(pass_count == 3 && swapchain_pass && observed[0] == 3 && !frame_clear.flags, 3);
+
+    ++frame_serial;
+    dev.rt[0] = dev.backbuffer;
+    render_clear(0, 0, 7, 0, .25f, 4);
+    dev.ds = 4;
+    begin_pass();
+    FRAME_CHECK(pass_count == 5 && !swapchain_pass && !observed[0] && !frame_clear.flags, 5);
+
+    ++frame_serial;
+    dev.ds = dev.autodepth;
+    render_clear(0, 0, 7, 0, .25f, 4);
+    render_clear(0, 0, 1, 0xff432100, 0, 0);
+    FRAME_CHECK(pass_count == 7 && observed[0] == 1 && observed[1] == 0xff432100, 7);
+    cpu_entry = 0;
+    mtl = nil;
+    col = nil;
+    gbuffer_encoder_texture = nil;
+    dev.rt[0] = dev.backbuffer = dev.ds = dev.autodepth = 0;
+    render_gbuffer_on = temporal_state_requested = 0;
+    printf("CPU PASS %d frame clear checks (fold, independent pass, read barrier, conflict, second clear)\n", n);
+#undef FRAME_CHECK
+    return 0;
+}
+
 // Expected regions are deliberately specified independently of the production clipping functions.
 static int inside(int test, int x, int y) {
     switch (test) {
@@ -152,7 +238,8 @@ static unsigned gpu_case(int test, unsigned samples, int replay) {
     col = texture(MTLPixelFormatBGRA8Unorm,samples); depth = texture(MTLPixelFormatDepth32Float_Stencil8,samples);
     col_res = samples > 1 ? texture(MTLPixelFormatBGRA8Unorm,1) : col;
     depth_res = samples > 1 ? texture(MTLPixelFormatDepth32Float_Stencil8,1) : depth;
-    if (!col || !depth || !col_res || !depth_res) abort();
+    gbuffer_encoder_texture = gbuffer_case ? texture(MTLPixelFormatRG32Uint,1) : nil;
+    if (!col || !depth || !col_res || !depth_res || (gbuffer_case && !gbuffer_encoder_texture)) abort();
     cmd = replay ? rt_command_buffer() : [queue commandBuffer];
     enc_samples = samples; pass_count = 0;
     memset(&dev,0,sizeof dev); dev.rt[0]=1; dev.ds=2;
@@ -189,6 +276,12 @@ static unsigned gpu_case(int test, unsigned samples, int replay) {
     [b copyFromTexture:col_res sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(W,H,1) toBuffer:cb destinationOffset:0 destinationBytesPerRow:W*4 destinationBytesPerImage:W*H*4];
     [b copyFromTexture:depth_res sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(W,H,1) toBuffer:zb destinationOffset:0 destinationBytesPerRow:W*4 destinationBytesPerImage:W*H*4 options:MTLBlitOptionDepthFromDepthStencil];
     [b copyFromTexture:depth_res sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(W,H,1) toBuffer:sb destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256*H options:MTLBlitOptionStencilFromDepthStencil];
+    id<MTLBuffer> gb = nil;
+    if (gbuffer_case) {
+        gb = [mtl newBufferWithLength:W*H*8 options:MTLResourceStorageModeShared];
+        [b copyFromTexture:gbuffer_encoder_texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+            sourceSize:MTLSizeMake(W,H,1) toBuffer:gb destinationOffset:0 destinationBytesPerRow:W*8 destinationBytesPerImage:W*H*8];
+    }
     [b endEncoding];
     __block NSError *error = nil;
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) { error = done.error; }];
@@ -196,20 +289,24 @@ static unsigned gpu_case(int test, unsigned samples, int replay) {
     if (error) { fprintf(stderr,"GPU error: %s\n",error.localizedDescription.UTF8String); abort(); }
     unsigned bad=0;
     const uint8_t *c=cb.contents, *s=sb.contents; const float *z=zb.contents;
+    const uint32_t *side = gb.contents;
     for (int y=0;y<H;++y) for (int x=0;x<W;++x) {
         int i=y*W+x, hit=inside(test,x,y);
         int cg=hit && (flags&1), zg=hit && (flags&2), sg=hit && (flags&4);
-        bad += c[4*i] != 0 || c[4*i+1] != (cg?255:0) || c[4*i+2] != (cg?0:255) || c[4*i+3] != 255 || z[i] != (zg?.25f:.75f) || s[y*256+x] != (sg?9:3);
+        bad += c[4*i] != 0 || c[4*i+1] != (cg?255:0) || c[4*i+2] != (cg?0:255) || c[4*i+3] != 255 || z[i] != (zg?.25f:.75f) || s[y*256+x] != (sg?9:3)
+            || (side && (side[2*i] != (zg?0u:7u) || side[2*i+1] != (zg?0u:11u)));
     }
     if (bad) printf("GPU FAIL case=%d samples=%u replay=%d bad_pixels=%u/%d\n",test,samples,replay,bad,W*H);
     return bad;
 }
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc == 3 && !strcmp(argv[1],"--sources")) {
-        for (unsigned i=0;i<16;++i) [clear_source(i) writeToFile:[NSString stringWithFormat:@"%s/clear%u.metal",argv[2],i] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        for (unsigned i=0;i<32;++i) [clear_source(i) writeToFile:[NSString stringWithFormat:@"%s/clear%u.metal",argv[2],i] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         return 0;
     }
-    if (!(argc == 2 && !strcmp(argv[1],"--broken")) && cpu_checks()) return 1;
+    if (argc == 2 && !strcmp(argv[1], "--frame-clear-split")) return frame_clear_checks(1, 0);
+    if (argc == 2 && !strcmp(argv[1], "--frame-clear-gbuffer")) return frame_clear_checks(0, 1);
+    if (!(argc == 2 && !strcmp(argv[1],"--broken")) && (cpu_checks() || frame_clear_checks(0, 0))) return 1;
     if (argc == 2 && !strcmp(argv[1],"--cpu")) return 0;
     setenv("NFS_PADS","2",1);
     mtl = MTLCreateSystemDefaultDevice(); if (!mtl) { fprintf(stderr,"GPU unavailable\n"); return 2; }
@@ -220,5 +317,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         for (int test=0;test<(argc == 2 && !strcmp(argv[1],"--broken") ? 1 : 12);++test) { bad+=gpu_case(test,samples,replay); ++cases; }
     }
     printf("GPU %s %u cases, %u pixels, bad_pixels=%u (colour/depth/stencil; direct/replay; 1x/4x)\n",bad?"FAIL":"PASS",cases,cases*W*H,bad);
+    if (!bad && argc==1) {
+        gbuffer_case=1;
+        unsigned side_bad=gpu_case(5,1,0)+gpu_case(6,1,0);
+        if (side_bad) return 1;
+        puts("GPU PASS packed surface: 4096 checked pixels across colour-only and depth clears");
+    }
     return bad != 0;
 } }

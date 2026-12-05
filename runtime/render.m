@@ -16,15 +16,27 @@
 #include "render_internal.h"
 #include "blackbox_errors.h"
 #include "decal_depth.h"
+#include "night_barrier.h"
 #include "lampbatch.h"
 #include "alpha_to_coverage.h"
 #include "roadfilm.h"
 #include "rain_cover.h"
 #include "underglow_render.h"
 #include "headlights.h"
+#include "rt_native.h"
 #include "rt_scene.h"
+#include "rt_vehicles.h"
+#include "rt_world.h"
+#include "rt_bounce.h"
+#include "rt_sun.h"
+#include "render_gbuffer.h"
 #include "realworld_materials.h"
 #include "clearcoat.h"
+#if NFS_GAME == NFS_GAME_MW
+#include "car_shadow.h"
+#include "car_shadow_defer.h"
+#include "car_shadow_msl.h"
+#endif
 #if NFS_GAME == NFS_GAME_PRIVATE
 #include "carbon_ao_glow.h"
 #endif
@@ -38,6 +50,10 @@
 #endif
 #define HDRCLIP_COPY_TEST 1
 #include "hdrclip.m" // diagnostic counter module, owned by this translation unit
+#if NFS_GAME == NFS_GAME_PRIVATE
+#include "carbon_post_copy.h"
+static void carbon_post_replay_init(void);
+#endif
 #include "gen/x360_shader_lits.inc"   // X360F_KMAXDIST_WORLD (the X360 fog distance, from the player's ZZDATA0.BIN)
 
 // Pipelines and depth-stencil states by 64-bit key: open addressing, objects retained for the process lifetime.
@@ -79,13 +95,63 @@ typedef struct {
     uint32_t *tokens, ntokens;   // own copy (the game may release the shader meanwhile)
     SmOptions opt;
     int mat;                     // materials.m replacement (table index + 1), 0 = the translation
+    GBufferStage *gb_surface, *gb_hole;
+    uint64_t bounce_hash;        // identity before the second image rewrites its bytecode
+    unsigned bounce_kind;
     uint32_t variant;             // R27: 0 PC; 1..5 Grass/Shell0..4; 6..10 GrassTransition/Shell0..4
 } ShaderEntry;
+
+// Scene side-buffer integration. Replay and auxiliary targets keep their own
+// render pass and pipeline formats. Pending exports use the base shader with
+// the side attachment masked off.
+static id<MTLTexture> gbuffer_encoder_texture;
+static Map gbuffer_fallbacks;
+static unsigned gbuffer_stage(ShaderEntry *shader, unsigned mode, BOOL wait) {
+    GBufferStage **slot = mode == GBUFFER_INVALIDATE ? &shader->gb_hole : &shader->gb_surface;
+    GBufferStage *stage = __atomic_load_n(slot,__ATOMIC_ACQUIRE);
+    if (!stage) {
+        GBufferStage *allocated = calloc(1,sizeof *allocated);
+        if (!allocated) return GBUFFER_STAGE_FAILED;
+        if (__atomic_compare_exchange_n(slot,&stage,allocated,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+            stage = allocated;
+        else
+            free(allocated);
+    }
+    unsigned status = __atomic_load_n(&stage->status,__ATOMIC_ACQUIRE);
+    if (status == GBUFFER_STAGE_NEW || (wait && status == GBUFFER_STAGE_PENDING)) {
+        NSString *source = hdrclip_world_source(@(shader->refl.msl),shader->key,shader->mat,shader->variant);
+        status = render_gbuffer_compile(stage,&shader->refl,source,mode,wait);
+    }
+    return status;
+}
+static int gbuffer_ready(ShaderEntry *v, ShaderEntry *p, id<MTLTexture> buffer, int mode) {
+    if (mode == GBUFFER_SURFACE) {
+        unsigned vs = gbuffer_stage(v,mode,NO), ps = gbuffer_stage(p,mode,NO);
+        if (vs == GBUFFER_STAGE_READY && ps == GBUFFER_STAGE_READY) return mode;
+        if (vs != GBUFFER_STAGE_FAILED && ps != GBUFFER_STAGE_FAILED) {
+            render_gbuffer_incomplete(buffer);
+            return GBUFFER_PRESERVE;
+        }
+        mode = GBUFFER_INVALIDATE;
+    }
+    if (mode == GBUFFER_INVALIDATE && gbuffer_stage(p,mode,NO) != GBUFFER_STAGE_READY) {
+        render_gbuffer_incomplete(buffer);
+        mode = GBUFFER_PRESERVE;
+    }
+    return mode;
+}
+static void gbuffer_pipeline(MTLRenderPipelineDescriptor *pd, const ShaderEntry *vs,
+                             const ShaderEntry *ps, int side) {
+    if (side == GBUFFER_SURFACE) pd.vertexFunction = vs->gb_surface->function;
+    if (side >= GBUFFER_INVALIDATE)
+        pd.fragmentFunction = (side == GBUFFER_SURFACE ? ps->gb_surface : ps->gb_hole)->function;
+    if (side) render_gbuffer_formats(pd,side);
+}
 
 id<MTLTexture> backbuffer_tex, present_tex, autodepth_tex;
 static id<MTLTexture> zero_tex2d, zero_texcube, zero_tex3d, zero_depth, probe_depth, probe_magenta;
 RenderTex bb_rt, ad_rt;               // the back buffer and auto depth buffer as render targets (.ms with AA on)
-static id<MTLBuffer> ring[3];
+static id<MTLBuffer> ring[UPLOAD_RING_COUNT];
 uint32_t ring_off, ring_idx;
 #define RING_SIZE (128u << 20)
 static uint32_t ring_size = RING_SIZE;
@@ -94,6 +160,24 @@ id<MTLCommandBuffer> cmd;
 id<MTLRenderCommandEncoder> enc;
 id<MTLBuffer> vis_buf;                 // occlusion query counts (see occlusion queries)
 #define VIS_SLOTS 4096u
+#if NFS_GAME == NFS_GAME_MW
+enum { TREE_SAMPLE_DRAWS = 512, TREE_SAMPLE_FRAMES = 4 };
+static unsigned tree_sample_count[2];
+static int tree_samples_enabled;
+extern int postfx_look_listed(const char *v);
+extern const char *postfx_look_tree_bench(void);
+extern const char *postfx_look_tree_proof(void);
+static int tree_perf_enabled(void) {
+    static int enabled = -1;
+    int on = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+    if (on < 0) {
+        const char *s = getenv("NFS_TREES_PERF");
+        on = !s || (strcasecmp(s, "off") && strcmp(s, "0"));
+        __atomic_store_n(&enabled, on, __ATOMIC_RELAXED);
+    }
+    return on;
+}
+#endif
 int pass_dirty = 1;
 #define MAX_SAMPLERS 256     // was 64: later combinations were rebuilt on every bind (audit 1)
 static id<MTLSamplerState> samplers[MAX_SAMPLERS];
@@ -116,12 +200,19 @@ static id<MTLSamplerState> blit_linear, blit_point;
 static uint64_t stat_ff_skipped, stat_ff_drawn, stat_draws, stat_fail;
 static uint32_t pending_clear_flags, pending_clear_color, pending_clear_stencil;
 static float pending_clear_z;
+static struct {
+    uint32_t flags, color, stencil;
+    float depth;
+    id<MTLTexture> gbuffer;
+} frame_clear;
+static uint64_t frame_clear_serial;
+static void open_game_pass(uint32_t flags, uint32_t color, float depth, uint32_t stencil,
+                           int swapchain, id<MTLTexture> clear_gbuffer);
 static RenderTex fs_world_rt, fs_display_rt, fs_composite_rt;
 static int fs_active, fs_composing, fs_hud, fs_toned;
 static float fs_headroom = 1;
 static uint64_t fs_serial;
 static void float_scene_copy(uint32_t dst,MTLPixelFormat format);
-void render_float_scene_final(int preserve);
 // Exact flare replay needs the scene's depth dimensions and sample count. This
 // full-resolution scratch attachment is reduced to quarter-res before blur;
 // attaching full-res scene depth to a quarter-res colour target is invalid Metal.
@@ -133,6 +224,7 @@ extern id rt_render_list_new(void);
 extern unsigned rt_render_list_ops(id);
 extern void rt_render_list_replay(id,id<MTLRenderCommandEncoder>);
 extern int x360_post_ssao_enabled(void);
+extern int render_ao_fold_enabled(void);
 extern int x360_post_chain_on(void);
 static RenderTex ssao_mask,ssao_reference_mask,ssao_cpu_reference_mask;
 static id<MTLTexture> ssao_half_depth;
@@ -634,7 +726,6 @@ static const char *blit_src =
 
 // Startup-only hidden EDR transport; SDR composition remains the default.
 void render_hdr_output_init(void);
-int render_hdr_output_enabled(void);
 
 static void render_lazy_warm(void);
 static void render_clear_warm(unsigned first);
@@ -646,15 +737,25 @@ static id<MTLTexture> water_port_tex;
 void render_init(void) {
     if (!mtl) return;
     render_hdr_output_init();
+    render_gbuffer_init();
     hdrclip_init();
+#if NFS_GAME == NFS_GAME_PRIVATE
+    carbon_post_replay_init();
+#endif
     const char *test_ring = getenv("NFS_TEST_RING_SIZE");   // test only, bytes; force spills without a huge scene
     if (test_ring) {
         unsigned long n = strtoul(test_ring, NULL, 10);
         if (n >= 256 && n <= RING_SIZE) ring_size = (uint32_t)n & ~255u;
     }
-    for (int i = 0; i < 3; ++i) ring[i] = [mtl newBufferWithLength:ring_size options:MTLResourceStorageModeShared];
+    for (int i = 0; i < UPLOAD_RING_COUNT; ++i) ring[i] = [mtl newBufferWithLength:ring_size options:MTLResourceStorageModeShared];
     zero_buf = [mtl newBufferWithLength:256 options:MTLResourceStorageModeShared];
-    vis_buf = [mtl newBufferWithLength:VIS_SLOTS * 8 options:MTLResourceStorageModeShared];
+    NSUInteger vis_slots = VIS_SLOTS;
+#if NFS_GAME == NFS_GAME_MW
+    tree_samples_enabled = diag_on && (postfx_look_listed("treeraster") || postfx_look_listed("treealpha") ||
+                                      postfx_look_listed("treevisible"));
+    if (tree_samples_enabled) vis_slots += 2 * TREE_SAMPLE_DRAWS * TREE_SAMPLE_FRAMES;
+#endif
+    vis_buf = [mtl newBufferWithLength:vis_slots * 8 options:MTLResourceStorageModeShared];
     gpt_init();                                        // BOOT_DIAG_GPUPASS=1 (gpupass.m)
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1 height:1 mipmapped:NO];
     zero_tex2d = [mtl newTextureWithDescriptor:d];
@@ -707,6 +808,7 @@ void render_init(void) {
     }
     uint64_t pipeline_load_start = diag_on ? host_ticks() : 0;
 #if NFS_GAME == NFS_GAME_MW
+    car_shadow_init();
     materials_ripples_prepare();
     if (mat_water_port()) {                // the authored water's wave kernel and maps, before any frame
         NSError *err = nil;
@@ -728,16 +830,53 @@ void render_init(void) {
     dispatch_async(shader_workers[0], ^{ @autoreleasepool { render_post_prewarm(); }});
     dispatch_async(shader_workers[1], ^{ @autoreleasepool { render_lazy_warm(); render_present_warm(); }});
     dispatch_async(shader_workers[2], ^{ @autoreleasepool { render_post_lazy_warm(); }});
+    if (rt_vehicles_enabled())
+        dispatch_async(shader_workers[2], ^{ @autoreleasepool { rt_vehicles_warm(); }});
+    if (rt_bounce_enabled() && rt_world_enabled() && rt_vehicles_enabled())
+        dispatch_async(shader_workers[2], ^{ @autoreleasepool { rt_bounce_warm(); }});
+    if (rt_sun_requested())
+        dispatch_async(shader_workers[3], ^{ @autoreleasepool { rt_sun_warm(); }});
     dispatch_async(shader_workers[3], ^{ @autoreleasepool { render_clear_warm(0); }});
     dispatch_async(shader_workers[1], ^{ @autoreleasepool { render_clear_warm(1); }});
     // Device construction is the load boundary, before the first scene frame.
-    // Join source/effect preparation before publishing their immutable functions.
-    // Scene PSOs then continue on the same pool while game loading advances.
+    // Join source/effect preparation before publishing their immutable functions,
+    // then prewarm the game's scene catalogue on the same pool.
     for (int i = 0; i < 4; ++i) dispatch_sync(shader_workers[i], ^{});
     for (int i = 0; i < nshaders; ++i) pipeline_register_shader(shaders[i]->key, shaders[i]->fn);
-#if NFS_GAME == NFS_GAME_MW
-    pipeline_history_open(userdata_dir());
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (render_gbuffer_on)
 #endif
+        pipeline_history_open(userdata_dir());
+#if NFS_GAME == NFS_GAME_MW
+    BOOL warm_car_contact = car_shadow_enabled && mtl.supportsRaytracingFromRender && rt_vehicles_enabled();
+#else
+    BOOL warm_car_contact = NO;
+#endif
+    if ((render_gbuffer_on || warm_car_contact) && pipeline_prewarm_enabled()) {
+        NSMutableDictionary<NSNumber *, NSValue *> *entries = [NSMutableDictionary new];
+        for (int i = 0; i < nshaders; ++i)
+            if (shaders[i]->fn) entries[@(shaders[i]->key)] = [NSValue valueWithPointer:shaders[i]];
+        NSDictionary *loaded = [entries copy];
+        if (render_gbuffer_on) pipeline_gbuffer_register(^id<MTLFunction>(uint64_t key, unsigned mode) {
+            ShaderEntry *entry = [loaded[@(key)] pointerValue];
+            if (!entry || gbuffer_stage(entry,mode,YES) != GBUFFER_STAGE_READY) return nil;
+            return (mode == GBUFFER_INVALIDATE ? entry->gb_hole : entry->gb_surface)->function;
+        });
+#if NFS_GAME == NFS_GAME_MW
+        if (warm_car_contact) pipeline_car_contact_register(^id<MTLFunction>(uint64_t key) {
+            const ShaderEntry *entry = [loaded[@(key)] pointerValue];
+            if (!entry || !entry->refl.msl) return nil;
+            NSString *source = car_shadow_source(entry->refl.msl);
+            if (!source) return nil;
+            source = hdrclip_world_source(source, key, entry->mat, entry->variant);
+            NSError *error = nil;
+            id<MTLFunction> fragment = [pipeline_library_source(source, "ray car contact", &error) newFunctionWithName:@"sm_main"];
+            if (!fragment && diag_on) diag_event("pipeline_prewarm: ray car contact shader: %s",
+                error.localizedDescription.UTF8String ?: "no fragment");
+            return fragment;
+        }, float_scene_on);
+#endif
+    }
     pipeline_prewarm(shader_workers, bb_rt.ms ? bb_rt.ms.sampleCount : 1);
     if (diag_on) diag_event("pipeline_prewarm: loading_ms=%.3f", (host_ticks()-pipeline_load_start)/1e6);
 #if NFS_GAME == NFS_GAME_MW
@@ -748,9 +887,28 @@ void render_init(void) {
     if (diag_on) diag_event("shader_compile: load_ready=%d frame_sync=%llu", nshaders, stat_sync_shader);
 }
 
+#if NFS_GAME == NFS_GAME_MW
+void f_00662950_orig(Cpu *c);
+void f_00662950(Cpu *c) { // BeginWorldLoad initializes the simulation.
+    if (pipeline_catalogue_ready()) {
+        f_00662950_orig(c);
+        return;
+    }
+    // GameFlowManager::Service clears the callback before calling it and yields
+                                                                                    
+    // Waiting in FinishedGameLoading lets the simulation advance under that screen.
+    M32(0x00925E70u) = 0x00662950u;
+    M32(0x00925E78u) = 0x008A8D0Cu; // "BeginWorldLoad", as queued by TrackLoader::FinishedLoading
+    c->esp += 4;
+}
+#endif
+
 void render_resize(void) {
     if (!mtl) return;
-    if (rt_scene_enabled()) rt_scene_reset();
+    if (frame_clear.flags) end_pass();
+    if (rt_scene_enabled() || rt_vehicles_enabled()) rt_scene_reset();
+    if (rt_bounce_enabled()) rt_bounce_reset();
+    if (rt_sun_requested()) rt_sun_reset();
     if(fs_active)render_float_scene_final(0);
     render_float_scene_present_end();
     drop_ms_texture(&fs_composite_rt);fs_composite_rt=(RenderTex){0};
@@ -799,14 +957,8 @@ void render_resize(void) {
 // bb_rt always describes the currently bound phase. End encoders before swapping
 // it so enc_ms pointers, on-store resolves, pending clears and read histories keep
 // their original contract.
-void render_float_scene_begin(void) {
-#if NFS_GAME == NFS_GAME_PRIVATE
-#include "game_hdr_begin.h"
-#endif
-    if(fs_active || fs_serial==frame_serial)return;
-    int floating=float_scene_on && !(diag_on && postfx_look_variant("floatoff"));
-    if(!floating)return;
-    fs_headroom=render_hdr_headroom();
+static void render_float_backbuffer_begin(float headroom) {
+    fs_headroom=headroom;
     fs_hud=0;
     end_pass();
     if(!fs_world_rt.tex) {
@@ -826,10 +978,19 @@ void render_float_scene_begin(void) {
     bb_rt=fs_world_rt;backbuffer_tex=bb_rt.tex;
     fs_active=1;fs_serial=frame_serial;pass_dirty=1;
 }
-void render_float_scene_final(int preserve) {
 #if NFS_GAME == NFS_GAME_PRIVATE
 #include "game_hdr_compose.h"
 #endif
+void render_float_scene_begin(void) {
+#if NFS_GAME == NFS_GAME_PRIVATE
+#include "game_hdr_begin.h"
+#endif
+    if(fs_active || fs_serial==frame_serial)return;
+    int floating=float_scene_on && !(diag_on && postfx_look_variant("floatoff"));
+    if(!floating)return;
+    render_float_backbuffer_begin(render_hdr_headroom());
+}
+void render_float_scene_final(int preserve) {
     if(preserve && fs_composing) {
         if(!fs_toned) {
             // A guest/untreated fallback also finishes its world tone before
@@ -884,6 +1045,11 @@ void render_float_scene_present_end(void) {
     if(!fs_composing)return;
     fs_composite_rt=bb_rt;bb_rt=fs_display_rt;backbuffer_tex=bb_rt.tex;
     fs_composing=fs_hud=0;pass_dirty=1;
+}
+id<MTLTexture> render_primary_world_attachment(void) {
+    // Post-processing may already have restored the display backbuffer.
+    RenderTex *world = fs_serial == frame_serial && fs_world_rt.tex && !fs_active ? &fs_world_rt : &bb_rt;
+    return world->ms ?: world->tex;
 }
 static unsigned float_scene_store_policy(MTLPixelFormat format,uint32_t target) {
     if(format!=MTLPixelFormatRGBA16Float)return 0;
@@ -968,7 +1134,7 @@ static void float_scene_ramp(void) {
 // Reset whenever a new encoder starts. Object pointers are only compared while the encoder (whose command buffer
 // retains everything bound) is alive.
 enum { EB_STENCILREF = 1, EB_CULL = 2, EB_VIEWPORT = 4, EB_SCISSOR = 8, EB_BIAS = 16, EB_VSI = 32, EB_VSB = 64, EB_PSI = 128,
-       EB_PSB = 256, EB_VSAUX = 512, EB_PSAUX = 1024, EB_BLENDC = 2048 };
+       EB_PSB = 256, EB_VSAUX = 512, EB_PSAUX = 1024, EB_BLENDC = 2048, EB_BOUNCE = 4096 };
 static struct {
     uint32_t have;
     void *pso, *dss, *ftex[16], *fsamp[16], *vtex[4], *vsamp[4], *cbuf[2];
@@ -981,6 +1147,8 @@ static struct {
     MTLScissorRect sc;
     SmVSAux va;
     SmPSAux pa;
+    float bounce_raster[2];
+    uint32_t bounce_rect[4];
 } eb;
 void ensure_cmd(void) {
     if (!cmd) { cmd = rt_command_buffer(); }
@@ -1013,7 +1181,10 @@ static RenderTex *lamp_saved_ms[5];
 static uint8_t lamp_saved_resolve[5];
 static int lamp_saved_dirty;
 static uint32_t lamp_saved_samples;
-void end_pass(void) {
+void end_encoder(void) {
+#if NFS_GAME == NFS_GAME_MW
+    render_tree_batch_flush();
+#endif
     if (ssao_replay==2) {
         if (ssao_saved_enc) { [ssao_saved_enc endEncoding];ssao_saved_enc=nil; }
         for (int i=0;i<5;++i) if (ssao_saved_resolve[i]&&ssao_saved_ms[i]) ssao_saved_ms[i]->stale=0;
@@ -1032,6 +1203,43 @@ void end_pass(void) {
     memset(enc_ms, 0, sizeof enc_ms); memset(enc_resolve, 0, sizeof enc_resolve);
     pass_dirty = 1;
     if (lamp_n && !lamp_flushing) lamp_flush(0);
+}
+#if NFS_GAME == NFS_GAME_MW
+// car_shadow_defer.h: the waiting ray contact strips of one scene encoder, replayed into it before a draw that may
+// not pass them, a clear, an occlusion query and the encoder's end (render_tree_batch_flush). The stencil bit is
+// free only from a stencil clear to the frame's first replay.
+static id car_defer_list;
+static __strong id<MTLRenderCommandEncoder> car_defer_enc;
+static __strong id<MTLTexture> car_defer_clean;
+static uint64_t car_defer_clean_frame;
+static uint32_t car_defer_write;
+static unsigned car_defer_strips, car_defer_covers;
+static void car_defer_flush(void) {
+    if (!car_defer_enc) return;
+    id<MTLRenderCommandEncoder> target = car_defer_enc;
+    car_defer_enc = nil;
+    rt_render_list_replay(car_defer_list, target);
+    car_defer_list = nil;
+    car_defer_clean_frame = 0;
+    if (diag_on && !(frame_serial % 240))
+        diag_event("car_shadow_defer: frame=%llu strips=%u covers=%u", (unsigned long long)frame_serial, car_defer_strips, car_defer_covers);
+    memset(&eb, 0, sizeof eb); memset(&lamp_saved_eb, 0, sizeof lamp_saved_eb); memset(&ssao_saved_eb, 0, sizeof ssao_saved_eb);
+}
+#endif
+void end_pass(void) {
+    if (frame_clear.flags) {
+        // A host operation can observe either swapchain attachment. Materialize
+        // on the original pair, regardless of the guest's current bindings.
+        typeof(frame_clear) clear = frame_clear;
+        frame_clear.flags = 0;
+        frame_clear.gbuffer = nil;
+        end_encoder();
+        open_game_pass(clear.flags, clear.color, clear.depth, clear.stencil, 1, clear.gbuffer);
+    }
+    end_encoder();
+}
+void render_flush_frame_clear(void) {
+    if (frame_clear.flags) end_pass();
 }
 // The lamp target's encoder: lamp_rt colour (cleared by the frame's first lamp pass), the scene depth/stencil z.
 static void lamp_open(id<MTLTexture> z, unsigned owner) {
@@ -1064,7 +1272,7 @@ static void lamp_flush(int why) {
 }
 #if NFS_GAME == NFS_GAME_MW
 static int ssao_can_record(void) {
-    return x360_post_ssao_enabled() && x360_post_chain_on() && M32(0x00925E90u)==6 &&
+    return !rt_sun_active() && x360_post_ssao_enabled() && x360_post_chain_on() && M32(0x00925E90u)==6 &&
         M32(0x00901828u) && M32(0x00982AF0u) && M8(0x008F9B5Cu);
 }
 #else
@@ -1107,7 +1315,7 @@ static int ssao_prepare(id<MTLTexture> z) {
     if(ssao_proof())ssao_cpu_reference_mask.ms=ssao_mask.ms;
     return ssao_mask.tex&&ssao_mask.ms&&ssao_half_depth&&(!ssao_proof()||ssao_reference_mask.tex);
 }
-static id<MTLRenderPipelineState> ssao_depth_pipeline;
+static id<MTLRenderPipelineState> ssao_depth_pipeline, ssao_coverage_depth_pipeline;
 static id<MTLDepthStencilState> ssao_write_depth;
 static int ssao_depth_warm(void) {
     if (!ssao_depth_pipeline) {
@@ -1115,10 +1323,19 @@ static int ssao_depth_warm(void) {
         MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];d.vertexFunction=[library newFunctionWithName:@"coverage_vs"];d.fragmentFunction=[library newFunctionWithName:@"coverage_fs"];
         d.rasterSampleCount=4;d.depthAttachmentPixelFormat=MTLPixelFormatDepth16Unorm;
         ssao_depth_pipeline=pipeline_build(d, "ao_depth", &error);
+#if NFS_GAME == NFS_GAME_MW
+        d.colorAttachments[0].pixelFormat=MTLPixelFormatR8Unorm;
+        d.colorAttachments[0].writeMask=MTLColorWriteMaskNone;
+        ssao_coverage_depth_pipeline=pipeline_build(d, "ao_coverage_depth", NULL);
+#endif
         MTLDepthStencilDescriptor *dd=[MTLDepthStencilDescriptor new];dd.depthCompareFunction=MTLCompareFunctionAlways;dd.depthWriteEnabled=YES;ssao_write_depth=[mtl newDepthStencilStateWithDescriptor:dd];
         if (!ssao_depth_pipeline) {fprintf(stderr,"boot: SSAO depth downsample: %s\n",error.localizedDescription.UTF8String);return 0;}
     }
     return ssao_depth_pipeline != nil;
+}
+static void ssao_write_half_depth(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> pipeline, id<MTLTexture> z) {
+    [e setRenderPipelineState:pipeline];[e setDepthStencilState:ssao_write_depth];[e setFragmentTexture:z atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
 static int ssao_depth_prepare(id<MTLTexture> z) {
     if (!ssao_depth_warm()) return 0;
@@ -1129,23 +1346,32 @@ static int ssao_depth_prepare(id<MTLTexture> z) {
     blackbox_render_host(frame_serial, BB_HOST_DEPTH);
     if(gpt_on)gpt_render_auto(rp,"ssao half depth");
     id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:rp];if(gpt_on)gpt_name(e);
-    [e setRenderPipelineState:ssao_depth_pipeline];[e setDepthStencilState:ssao_write_depth];[e setFragmentTexture:z atIndex:0];
-    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];ssao_half_serial=frame_serial;return 1;
+    ssao_write_half_depth(e,ssao_depth_pipeline,z);
+    [e endEncoding];ssao_half_serial=frame_serial;return 1;
 }
-static void ssao_open(id<MTLTexture> z, int allow_cuts) {
+static void ssao_open(id<MTLTexture> z, int allow_cuts, id<MTLTexture> resolved_depth) {
     end_pass();ensure_cmd();RenderTex *target=ssao_target();
+    unsigned ops=rt_render_list_ops(ssao_rec);
     unsigned cuts=allow_cuts?post_cuts_ao(ssao_proof(),target==&ssao_mask && z==ssao_half_depth,
-                               ssao_cleared==frame_serial,rt_render_list_ops(ssao_rec)==0):0;
+                               ssao_cleared==frame_serial,ops==0):0;
     MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture=target->ms?target->ms:target->tex;
     rp.colorAttachments[0].loadAction=ssao_reference_record||ssao_cpu_reference_record||ssao_cleared!=frame_serial?MTLLoadActionClear:MTLLoadActionLoad;
     rp.colorAttachments[0].clearColor=MTLClearColorMake(1,1,1,1);rp.colorAttachments[0].storeAction=MTLStoreActionStore;
     if(target->ms){rp.colorAttachments[0].resolveTexture=target->tex;rp.colorAttachments[0].storeAction=(cuts&POST_CUTS_AO_MS)?MTLStoreActionMultisampleResolve:MTLStoreActionStoreAndMultisampleResolve;[rp setSamplePositions:ssao_samples count:4];}
     rp.depthAttachment.texture=z;rp.depthAttachment.loadAction=MTLLoadActionLoad;rp.depthAttachment.storeAction=(cuts&POST_CUTS_AO_DEPTH)?MTLStoreActionDontCare:MTLStoreActionStore;
+    if (resolved_depth) {
+        // Initialize the same D16 samples in tile memory before replay. A
+        // clear-only coverage mask needs no depth attachment.
+        rp.depthAttachment.texture=ops?z:nil;
+        rp.depthAttachment.loadAction=MTLLoadActionDontCare;
+        rp.depthAttachment.storeAction=MTLStoreActionDontCare;
+    }
     if(z.pixelFormat==MTLPixelFormatDepth32Float_Stencil8){rp.stencilAttachment.texture=z;rp.stencilAttachment.loadAction=MTLLoadActionDontCare;rp.stencilAttachment.storeAction=MTLStoreActionDontCare;}
-    if(gpt_on)gpt_render_auto(rp,ssao_reference_record?"ssao reference coverage":"ssao half coverage");
+    if(gpt_on)gpt_render_auto(rp,ssao_reference_record?"ssao reference coverage":resolved_depth?"ssao depth + coverage":"ssao half coverage");
     blackbox_render_host(frame_serial, BB_HOST_COVERAGE);
     enc=[cmd renderCommandEncoderWithDescriptor:rp];if(gpt_on)gpt_name(enc);enc_samples=(uint32_t)rp.colorAttachments[0].texture.sampleCount;
+    if(resolved_depth && ops) ssao_write_half_depth(enc,ssao_coverage_depth_pipeline,resolved_depth);
     memset(&eb,0,sizeof eb);pass_dirty=0;if(!ssao_reference_record)ssao_cleared=frame_serial;
     // A discarded all-white MS mask can be reconstructed by the next Clear.
     // Leave nonempty/reused masks and proof bookkeeping on the original path.
@@ -1154,21 +1380,34 @@ static void ssao_open(id<MTLTexture> z, int allow_cuts) {
 id<MTLTexture> render_ssao_coverage(id<MTLTexture> depth, int allow_cuts) {
     if (!x360_post_ssao_enabled() || !ssao_mask.tex || ssao_serial!=frame_serial || ssao_depth!=depth) return nil;
     uint64_t t0=ssao_cpu_diag?host_ticks():0;
-    if (!ssao_depth_prepare(depth)) return nil;
-    if (ssao_cleared!=frame_serial || rt_render_list_ops(ssao_rec)) {
-        ssao_open(ssao_half_depth,allow_cuts);rt_render_list_replay(ssao_rec,enc);end_pass();memset(&ssao_eb,0,sizeof ssao_eb);
+    int fused=0;
+#if NFS_GAME == NFS_GAME_MW
+    fused=allow_cuts && !ssao_proof() && render_ao_fold_enabled() &&
+        ssao_depth_warm() && ssao_coverage_depth_pipeline;
+#endif
+    if (!fused) {
+        if (!ssao_depth_prepare(depth)) return nil;
     }
-    if(ssao_proof()&&ssao_reference_rec){ssao_reference_record=1;ssao_open(depth,0);lamprec_replay(ssao_reference_rec,enc);end_pass();ssao_reference_record=0;memset(&ssao_reference_eb,0,sizeof ssao_reference_eb);}
-    if(ssao_proof()&&ssao_cpu_reference_rec){ssao_cpu_reference_record=1;ssao_open(ssao_half_depth,0);lamprec_replay(ssao_cpu_reference_rec,enc);end_pass();ssao_cpu_reference_record=0;memset(&ssao_cpu_reference_eb,0,sizeof ssao_cpu_reference_eb);}
+    if (ssao_cleared!=frame_serial || rt_render_list_ops(ssao_rec)) {
+        ssao_open(ssao_half_depth,allow_cuts,fused?depth:nil);rt_render_list_replay(ssao_rec,enc);end_pass();memset(&ssao_eb,0,sizeof ssao_eb);
+    }
+    if(ssao_proof()&&ssao_reference_rec){ssao_reference_record=1;ssao_open(depth,0,nil);lamprec_replay(ssao_reference_rec,enc);end_pass();ssao_reference_record=0;memset(&ssao_reference_eb,0,sizeof ssao_reference_eb);}
+    if(ssao_proof()&&ssao_cpu_reference_rec){ssao_cpu_reference_record=1;ssao_open(ssao_half_depth,0,nil);lamprec_replay(ssao_cpu_reference_rec,enc);end_pass();ssao_cpu_reference_record=0;memset(&ssao_cpu_reference_eb,0,sizeof ssao_cpu_reference_eb);}
     if(ssao_cpu_diag)ssao_diag_replay_ns+=host_ticks()-t0;
     return ssao_mask.tex;
 }
 id<MTLTexture> render_ssao_cpu_reference_coverage(void){return ssao_proof()?ssao_cpu_reference_mask.tex:nil;}
 id<MTLTexture> render_ssao_reference_coverage(void){return ssao_proof()?ssao_reference_mask.tex:nil;}
+// The EDR composition target holds the treated frame and the HUD, never world surface data. Attaching the sidecar
+// to its passes made a third (colour, depth) key for the two sidecar slots and, with MSAA, left the HUD pass's
+// resolve-on-store wrong in every tile the HUD touches (stale picture around the gauges, map and mirror).
+static id<MTLTexture> gbuffer_for_target(id<MTLTexture> rt0, id<MTLTexture> ds) {
+    return fs_composing ? nil : render_gbuffer_prepare(rt0, ds);
+}
 static void begin_pass(void) {
     if(headlights_casting()) {
         if(enc&&!pass_dirty)return;
-        end_pass();ensure_cmd();enc=headlights_encoder(cmd);
+        end_encoder();ensure_cmd();enc=headlights_encoder(cmd);
         enc_samples=1;memset(&eb,0,sizeof eb);pass_dirty=0;return;
     }
     if (ssao_replay==2) return;
@@ -1176,22 +1415,43 @@ static void begin_pass(void) {
     if (lamp_replay == 2) return;    // recording: enc is the recorder (lamp_record)
     if (lamp_replay) { NSUInteger lv, sl; lamp_open(surface_target(dev.ds, &lv, &sl), lampglow_owner()); return; }
     if (enc && !pass_dirty && !pending_clear_flags) return;
-    end_pass();
+    if (frame_clear.flags) {
+        int backbuffer = dev.rt[0] == dev.backbuffer;
+        int autodepth = dev.ds == dev.autodepth;
+        if (backbuffer && autodepth && !dev.rt[1] && !dev.rt[2] && !dev.rt[3] && !pending_clear_flags) {
+            pending_clear_flags = frame_clear.flags;
+            pending_clear_color = frame_clear.color;
+            pending_clear_z = frame_clear.depth;
+            pending_clear_stencil = frame_clear.stencil;
+            frame_clear.flags = 0;
+            frame_clear.gbuffer = nil;
+        } else if (backbuffer || autodepth || dev.rt[1] == dev.backbuffer ||
+                   dev.rt[2] == dev.backbuffer || dev.rt[3] == dev.backbuffer) {
+            end_pass();
+        }
+    }
+    end_encoder();
+    open_game_pass(pending_clear_flags, pending_clear_color, pending_clear_z, pending_clear_stencil, 0, nil);
+    pending_clear_flags = 0;
+}
+static void open_game_pass(uint32_t flags, uint32_t color, float depth, uint32_t stencil,
+                           int swapchain, id<MTLTexture> clear_gbuffer) {
     ensure_cmd();
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     id<MTLTexture> rt0 = nil;
     for (int i = 0; i < 4; ++i) {
         NSUInteger lv, sl;
-        id<MTLTexture> t = surface_target(dev.rt[i], &lv, &sl);
+        uint32_t target = swapchain ? (i == 0 ? dev.backbuffer : 0) : dev.rt[i];
+        id<MTLTexture> t = surface_target(target, &lv, &sl);
         if (!t) continue;
         if (!rt0) rt0 = t;
         rp.colorAttachments[i].texture = t;
         rp.colorAttachments[i].level = lv;
         rp.colorAttachments[i].slice = sl;
         rp.colorAttachments[i].storeAction = MTLStoreActionStore;
-        if (t.sampleCount > 1) ms_attach(rp.colorAttachments[i], surface_rt(dev.rt[i]), i);
-        if (i == 0 && (pending_clear_flags & 1)) {
-            uint32_t c = pending_clear_color;
+        if (t.sampleCount > 1) ms_attach(rp.colorAttachments[i], surface_rt(target), i);
+        if (i == 0 && (flags & 1)) {
+            uint32_t c = color;
             rp.colorAttachments[i].loadAction = MTLLoadActionClear;
             rp.colorAttachments[i].clearColor = MTLClearColorMake(((c >> 16) & 255) / 255.0, ((c >> 8) & 255) / 255.0, (c & 255) / 255.0, (c >> 24) / 255.0);
         } else {
@@ -1199,28 +1459,39 @@ static void begin_pass(void) {
         }
     }
     NSUInteger lv, sl;
-    id<MTLTexture> ds = pass_depth(rt0, surface_target(dev.ds, &lv, &sl));
+    uint32_t depth_target = swapchain ? dev.autodepth : dev.ds;
+    id<MTLTexture> ds = pass_depth(rt0, surface_target(depth_target, &lv, &sl));
     if (ds) {
         rp.depthAttachment.texture = ds;
         rp.depthAttachment.storeAction = MTLStoreActionStore;
-        if (ds.sampleCount > 1) ms_attach(rp.depthAttachment, surface_rt(dev.ds), 4);
-        rp.depthAttachment.loadAction = (pending_clear_flags & 2) ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.depthAttachment.clearDepth = pending_clear_z;
+        if (ds.sampleCount > 1) ms_attach(rp.depthAttachment, surface_rt(depth_target), 4);
+        rp.depthAttachment.loadAction = (flags & 2) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.depthAttachment.clearDepth = depth;
         rp.stencilAttachment.texture = ds;
         rp.stencilAttachment.storeAction = MTLStoreActionStore;
-        rp.stencilAttachment.loadAction = (pending_clear_flags & 4) ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.stencilAttachment.clearStencil = pending_clear_stencil;
+        rp.stencilAttachment.loadAction = (flags & 4) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.stencilAttachment.clearStencil = stencil;
+#if NFS_GAME == NFS_GAME_MW
+        if ((flags & 4) && !(stencil & CAR_DEFER_STENCIL)) { car_defer_clean = ds; car_defer_clean_frame = frame_serial; }
+#endif
     }
-    pending_clear_flags = 0;
+    if (render_gbuffer_on) {
+        gbuffer_encoder_texture = swapchain ? clear_gbuffer : gbuffer_for_target(rt0, ds);
+        render_gbuffer_attach(rp, gbuffer_encoder_texture, flags & 2);
+    }
     rp.visibilityResultBuffer = vis_buf;           // occlusion queries (below); slots a pass doesn't count into are left alone
     if (gpt_on) gpt_render_auto(rp, soft_smoke_encoding ? "soft smoke" : gpt_phase);
     if (soft_smoke_encoding) blackbox_render_host(frame_serial, BB_HOST_SMOKE);
     enc = [cmd renderCommandEncoderWithDescriptor:rp];
+#if NFS_GAME == NFS_GAME_MW
+    if ((flags & 3) == 3 && rt0 == bb_rt.ms && ds == ad_rt.ms && !swapchain &&
+        diag_on && postfx_look_variant("worldproof")) rt_world_compare_clear(cmd);
+#endif
     if (gpt_on) gpt_name(enc);
     enc_samples = rt0 ? (uint32_t)rt0.sampleCount : ds ? (uint32_t)ds.sampleCount : 1;
     memset(&eb, 0, sizeof eb);
     pass_dirty = 0;
-    if (q_active) query_segment();
+    if (q_active && !swapchain) query_segment();
 }
 // Called by the device when render targets change.
 void render_targets_changed(void) { pass_dirty = 1; soft_depth_valid = 0; }
@@ -1478,7 +1749,15 @@ void render_soft_smoke_proof_finish(void) {
     for(int i=0;i<5;++i)soft_proof_shot(soft_proof_rt[i].tex,names[i],soft_proof_frame);
     soft_proof_active=0;soft_proof_z=nil;
 }
-void render_soft_smoke_late(id<MTLTexture> scene) {
+#if NFS_GAME == NFS_GAME_MW
+id<MTLTexture> render_soft_smoke_late_depth_target(id<MTLTexture> scene, id<MTLTexture> depth) {
+    if (soft_late_serial!=frame_serial || !soft_late_draws.count || !soft_late_half ||
+        soft_late_broken.count || soft_smoke_half_ab_on() || depth!=ad_rt.tex ||
+        depth.width!=scene.width || depth.height!=scene.height) return nil;
+    return soft_smoke_half_depth_target(soft_late_layer);
+}
+#endif
+void render_soft_smoke_late(id<MTLTexture> scene, int depth_prepared) {
     soft_late_done=frame_serial;
     if(soft_late_serial!=frame_serial || !soft_late_draws.count)return;
     if(soft_smoke_cost_enabled())diag_event("particle replay count: frame %llu draws %lu",(unsigned long long)frame_serial,(unsigned long)soft_late_draws.count);
@@ -1498,7 +1777,7 @@ void render_soft_smoke_late(id<MTLTexture> scene) {
     }
     if(soft_smoke_half_ab_on() && !proof)soft_smoke_half_ab(soft_late_draws,soft_late_layer,soft_late_half);
     if(soft_late_half && !proof){
-        soft_smoke_half_replay(soft_late_draws,soft_late_layer);soft_late_merge_ready=2;
+        soft_smoke_half_replay(soft_late_draws,soft_late_layer,depth_prepared);soft_late_merge_ready=2;
         [soft_late_draws removeAllObjects];return;
     }
     soft_late_replay(soft_late_draws);
@@ -1544,8 +1823,10 @@ static NSString *clear_source(unsigned mask) {
     if (!mask) { [s appendString:@"fragment void clear_fs() {}\n"]; return s; }
     [s appendString:@"struct ClearOut {\n"];
     for (unsigned i = 0; i < 4; ++i) if (mask & (1u << i)) [s appendFormat:@"float4 c%u [[color(%u)]];\n", i, i];
+    if (mask & 16) [s appendString:@"uint2 side [[color(4)]];\n"];
     [s appendString:@"};\nfragment ClearOut clear_fs(constant float4 &c [[buffer(0)]]) { ClearOut o;\n"];
     for (unsigned i = 0; i < 4; ++i) if (mask & (1u << i)) [s appendFormat:@"o.c%u = c;\n", i];
+    if (mask & 16) [s appendString:@"o.side = uint2(0);\n"];
     [s appendString:@"return o; }\n"];
     return s;
 }
@@ -1557,13 +1838,14 @@ typedef struct ClearPipeline {
     struct ClearPipeline *next;
 } ClearPipeline;
 static ClearPipeline *clear_pipelines;
-static id<MTLLibrary> clear_libs[16];   // one per colour-attachment mask, all compiled at load (render_lazy_warm)
+static id<MTLLibrary> clear_libs[32];   // one per colour-attachment mask, all compiled at load (render_lazy_warm)
 static ClearPipeline *clear_pipeline(id<MTLDevice> device, const MTLPixelFormat *color, MTLPixelFormat depth, uint32_t samples, uint32_t flags) {
     for (ClearPipeline *p = clear_pipelines; p; p = p->next)
         if (!memcmp(p->color, color, sizeof p->color) && p->depth == depth && p->samples == samples && p->flags == flags) return p;
     id<MTLLibrary> __strong *libs = clear_libs;
     unsigned mask = 0;
     for (unsigned i = 0; i < 4; ++i) if (color[i]) mask |= 1u << i;
+    if (flags & 8) mask |= 16;
     NSError *err = nil;
     if (!libs[mask]) libs[mask] = pipeline_library_source(clear_source(mask), "clear", &err);
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
@@ -1573,6 +1855,10 @@ static ClearPipeline *clear_pipeline(id<MTLDevice> device, const MTLPixelFormat 
     for (unsigned i = 0; i < 4; ++i) {
         pd.colorAttachments[i].pixelFormat = color[i];
         pd.colorAttachments[i].writeMask = (flags & 1) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+    }
+    if (flags & 8) {
+        pd.colorAttachments[4].pixelFormat = MTLPixelFormatRG32Uint;
+        pd.colorAttachments[4].writeMask = (flags & 2) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
     }
     pd.depthAttachmentPixelFormat = depth;
     int has_stencil = depth == MTLPixelFormatDepth32Float_Stencil8;
@@ -1628,8 +1914,46 @@ static void render_clear_warm(unsigned first) {
 }
 
 static void mf_pass_log(const char *what, uint32_t w, uint32_t h);
+static int queue_frame_clear(uint32_t flags, uint32_t color, float depth, uint32_t stencil) {
+    if ((flags & 3) != 3 || dev.rt[0] != dev.backbuffer || !dev.autodepth || dev.ds != dev.autodepth ||
+        dev.rt[1] || dev.rt[2] || dev.rt[3] || frame_clear_serial == frame_serial ||
+        q_active || lamp_replay || ssao_replay || headlights_casting() || float_scene_on) return 0;
+#if NFS_GAME == NFS_GAME_MW
+    if (temporal_state_requested && !render_gbuffer_on) return 0;
+#else
+    if (render_gbuffer_on || temporal_state_requested) return 0;
+#endif
+    frame_clear_serial = frame_serial;
+    if (diag_on) {
+        static int mode = -1;
+        if (mode < 0) {
+            const char *e = getenv("NFS_TEST_FRAME_CLEAR");
+            mode = e && !strcmp(e, "split") ? 1 : e && !strcmp(e, "alt") ? 2 : 0;
+        }
+        if (mode == 1 || postfx_look_variant("clearsplit")) return 0;
+        if (mode == 2 && (frame_serial / 240) % 2 && !postfx_look_variant("clearfold")) return 0;
+    }
+#if NFS_GAME == NFS_GAME_MW
+    if (render_gbuffer_on) {
+        // A read or a pass sharing only one attachment can force the clear
+        // while a different guest target is bound. Keep its original sidecar.
+        NSUInteger level, slice;
+        id<MTLTexture> color_target = surface_target(dev.backbuffer, &level, &slice);
+        id<MTLTexture> depth_target = surface_target(dev.autodepth, &level, &slice);
+        frame_clear.gbuffer = gbuffer_for_target(color_target, pass_depth(color_target, depth_target));
+    }
+#endif
+    frame_clear.flags = flags;
+    frame_clear.color = color;
+    frame_clear.depth = depth;
+    frame_clear.stencil = stencil;
+    return 1;
+}
 void render_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) {
     if (!mtl) return;
+#if NFS_GAME == NFS_GAME_MW
+    render_tree_batch_flush();
+#endif
     if (flags & 2) soft_depth_valid = 0;
     flags &= 7;
     NSUInteger lv, sl;
@@ -1664,7 +1988,7 @@ void render_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color
             if (t) formats[i] = t.pixelFormat;
         }
         id<MTLTexture> ds = pass_depth(rt0, surface_target(dev.ds, &lv, &sl));
-        ClearPipeline *p = clear_pipeline(mtl, formats, ds ? ds.pixelFormat : MTLPixelFormatInvalid, enc_samples, flags);
+        ClearPipeline *p = clear_pipeline(mtl, formats, ds ? ds.pixelFormat : MTLPixelFormatInvalid, enc_samples, flags | (gbuffer_encoder_texture ? 8 : 0));
         [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
         for (uint32_t i = 0; i < (count ? count : 1); ++i) {
             ClearRect r = clear_rect(bounds, count ? (const int32_t *)(G + rects + (size_t)i * 16) : NULL);
@@ -1674,9 +1998,9 @@ void render_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color
         if (q_active) query_segment();
         return;
     }
-    // Full-target fast path: the same encoder end/start and load actions as before.
     if (rt0) { char what[64]; snprintf(what, sizeof what, "CLEAR flags %u", flags & 7); mf_pass_log(what, w, h); }
-    end_pass();
+    end_encoder();
+    if (queue_frame_clear(flags, color, z, stencil)) return;
     pending_clear_flags = flags & 7;
     pending_clear_color = color;
     pending_clear_z = z;
@@ -1703,6 +2027,8 @@ static void *ring_alloc(NSUInteger n, uint32_t *off, id<MTLBuffer> __unsafe_unre
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)[spill length]; }];
         return spill.contents;
     }
+    // Another guest thread can start encoding while Present waits with the GIL released.
+    if (!ring_off && frame_serial > UPLOAD_RING_COUNT) wait_serial(frame_serial - UPLOAD_RING_COUNT);
     *off = ring_off;
     ring_off += (uint32_t)n;
     *buffer = ring[ring_idx];
@@ -1903,7 +2229,10 @@ static char *shader_replacement(ShaderEntry *e) {
     pthread_mutex_lock(&shader_source_mu);
     ShaderEntry *owner=e, base=*e;
     unsigned headlight=e->variant & HL_VARIANTS;
-    if(headlight) { base.variant &= ~HL_VARIANTS; e=&base; }
+    if (e->variant & (HL_VARIANTS|RT_BOUNCE_VARIANTS)) {
+        base.variant &= ~(HL_VARIANTS|RT_BOUNCE_VARIANTS);
+        e=&base;
+    }
     char *source =
 #if NFS_GAME == NFS_GAME_PRIVATE
                    e->variant == MAT_VARIANT_AO_GLOW ? carbon_ao_glow_shader(e->refl.msl) :
@@ -1912,6 +2241,9 @@ static char *shader_replacement(ShaderEntry *e) {
                    : e->variant == MAT_VARIANT_WATER ? mat_water_shader(&e->refl, e->refl.shader_type, e->opt.vs_input_int, e->opt.vs_input_uint)
                    : e->variant == MAT_VARIANT_GLASS ? mat_glass_shader(e->tokens, e->ntokens, &e->refl, e->refl.shader_type, e->opt.vs_input_int, e->opt.vs_input_uint)
                    : e->variant == MAT_VARIANT_TREES ? mat_trees_shader(e->tokens, e->ntokens, &e->refl, e->refl.shader_type, e->opt.vs_input_int, e->opt.vs_input_uint)
+#if NFS_GAME == NFS_GAME_MW
+                   : (e->variant & ~MAT_TREES_VARIANTS) == MAT_VARIANT_TREES ? mat_trees_shader_variant(e->tokens, e->ntokens, &e->refl, e->refl.shader_type, e->opt.vs_input_int, e->opt.vs_input_uint, e->variant)
+#endif
                    : e->variant == MAT_VARIANT_BONE ? mat_bone_shader(e->tokens, e->ntokens, &e->refl, e->refl.shader_type, e->opt.vs_input_int, e->opt.vs_input_uint)
                    : e->variant == MAT_VARIANT_SOFT_SMOKE ? mat_soft_smoke_shader(e->tokens, e->ntokens, &e->refl, &e->mat)
                    : e->variant == MAT_VARIANT_SOFT_SMOKE_RESOLVED ? mat_soft_smoke_resolved_shader(e->tokens, e->ntokens, &e->refl, &e->mat)
@@ -1930,7 +2262,11 @@ static char *shader_replacement(ShaderEntry *e) {
             for(int i=0;i<e->refl.n_constants;++i)
                 if(!strcmp(e->refl.constants[i].name,"LocalColourMatrix"))material=4;
         }
-        char *patched=headlights_shader(source?source:e->refl.msl,&e->refl,headlight==HL_CASTER,material);
+        char *patched=NULL;
+#if NFS_GAME == NFS_GAME_MW
+        if(source&&headlight!=HL_CASTER)patched=mat_headlights_shader(source,e->refl.shader_type);
+#endif
+        if(!patched)patched=headlights_shader(source?source:e->refl.msl,&e->refl,headlight==HL_CASTER,material);
         free(source);source=patched;owner->mat=e->mat;
     }
 #if NFS_GAME == NFS_GAME_MW
@@ -1938,6 +2274,7 @@ static char *shader_replacement(ShaderEntry *e) {
         e->tokens, e->ntokens, e->refl.shader_type == SM_VERTEX);
     if (neutral_fog) { free(source); source = neutral_fog; }
 #endif
+    owner->mat=e->mat;
     pthread_mutex_unlock(&shader_source_mu);
     return source;
 }
@@ -1961,6 +2298,22 @@ static void compile_entry(ShaderEntry *e) {
         char *rep = shader_replacement(e);
         char *edge = sm_shadow_edge_patch(rep ? rep : e->refl.msl,e->tokens,e->ntokens,&e->refl);
         if(edge) {free(rep);rep=edge;}
+        if (e->bounce_hash) {
+            uint64_t hash=e->bounce_hash;
+            unsigned kind=(e->variant&RT_BOUNCE_VARIANTS)>>RT_BOUNCE_VARIANT_SHIFT;
+            const char *source=rep ?: e->refl.msl;
+            if (kind) {
+                char *bounce=rt_bounce_shader(source,hash,e->refl.shader_type,kind);
+                free(rep);
+                rep=bounce;
+                if (!rep) {
+                    err=[NSError errorWithDomain:@"Diffuse probe shader" code:1
+                        userInfo:@{NSLocalizedDescriptionKey:@"unsupported diffuse probe shader signature"}];
+                    if (diag_on) diag_event("ray bounce shader: base=%016llx stage=%u material=%x kind=%u",
+                        (unsigned long long)hash,e->refl.shader_type,e->variant&~RT_BOUNCE_VARIANTS,kind);
+                }
+            } else e->bounce_kind=rt_bounce_stage_kind(hash,e->refl.shader_type,source);
+        }
         id<MTLLibrary> lib = nil;
         if (rep) {
             lib = shader_library(hdrclip_world_source([NSString stringWithUTF8String:rep],e->key,e->mat,e->variant), co, &err, e->key);
@@ -1988,7 +2341,7 @@ static void compile_entry(ShaderEntry *e) {
     }
     if (e->variant == MAT_VARIANT_WATER && !e->ok) mat_water_failure(0);
     if (e->variant == MAT_VARIANT_GLASS && !e->ok) mat_glass_failure(0);
-    if (e->variant == MAT_VARIANT_TREES && !e->ok) mat_trees_failure(0);
+    if ((e->variant & ~(MAT_TREES_VARIANTS | HL_VARIANTS)) == MAT_VARIANT_TREES && !e->ok) mat_trees_failure(0);
     if (e->variant == MAT_VARIANT_BONE && !e->ok) mat_bone_failure(0);
     uint64_t dt = host_ticks() - t0;
     if (diag_on && dt > 20000000ull) diag_event("render: shader %016llX translated and compiled in %.0f ms%s", (unsigned long long)e->key, dt / 1e6,
@@ -2010,6 +2363,7 @@ static ShaderEntry *new_entry(uint64_t key, const uint32_t *tokens, uint32_t n, 
     e->ntokens = n;
     e->opt = *opt;
     e->variant = variant;
+    if (rt_bounce_enabled()) e->bounce_hash=fnv(tokens,4*(size_t)n,1469598103934665603ull);
     return e;
 }
 // BEGIN offline shader scheduling test
@@ -2049,21 +2403,34 @@ static void cache_path(char *out, size_t n) {
 #include "game_shader_cache_policy.h"
 #endif
 }
+static int shader_headlight_base_valid(uint32_t base) {
+    return base==0 || base==MAT_VARIANT_ROAD_FILM || base==MAT_VARIANT_REAL_CHROME ||
+        base==MAT_VARIANT_CLEARCOAT || base==MAT_VARIANT_RAIN_COVER || base==MAT_VARIANT_RAIN_COVER_FILM;
+}
 static int shader_cache_variant_valid(uint32_t variant) {
 #if NFS_GAME == NFS_GAME_PRIVATE
     if (variant == MAT_VARIANT_AO_GLOW) return 1;
+#endif
+#if NFS_GAME == NFS_GAME_MW
+    if (variant & MAT_TREES_VARIANTS) {
+        if ((variant & MAT_TREES_DEPTH) && (variant & HL_VARIANTS)) return 0;
+        variant &= ~MAT_TREES_VARIANTS;
+        if ((variant & ~HL_VARIANTS) != MAT_VARIANT_TREES) return 0;
+    }
 #endif
     // Accept composable headlight variants only over supported base materials.
     unsigned headlight=variant & HL_VARIANTS;
     if(headlight) {
         unsigned base=variant & ~HL_VARIANTS;
         return (headlight==HL_RECEIVER || headlight==HL_CASTER) &&
-            (base==0 || base==MAT_VARIANT_ROAD_FILM || base==MAT_VARIANT_REAL_CHROME);
+            (shader_headlight_base_valid(base) ||
+             (headlight!=HL_CASTER && ((base>=1&&base<=10)||base==MAT_VARIANT_GLASS||base==MAT_VARIANT_TREES)));
     }
     // Accept only known material variants; reject unknown flags.
     return !(variant > 10 && variant != MAT_VARIANT_WATER && variant != MAT_VARIANT_GLASS && variant != MAT_VARIANT_TREES && variant != MAT_VARIANT_BONE && variant != MAT_VARIANT_CARBON_LAMP && variant != MAT_VARIANT_HEADLAMP_CLEAR && variant != MAT_VARIANT_AUX && variant != MAT_VARIANT_SOFT_SMOKE && variant != MAT_VARIANT_SOFT_SMOKE_RESOLVED && variant != MAT_VARIANT_SOFT_SMOKE_LATE && variant != MAT_VARIANT_ROAD_FILM && variant != MAT_VARIANT_REAL_GLASS && variant != MAT_VARIANT_REAL_CHROME && variant != MAT_VARIANT_CLEARCOAT && variant != MAT_VARIANT_RAIN_COVER && variant != MAT_VARIANT_RAIN_COVER_FILM);
 }
 static void cache_append(const ShaderEntry *e) {
+    if (e->variant&RT_BOUNCE_VARIANTS) return;
     char path[1024];
     cache_path(path, sizeof path);
     // The record-size header distinguishes legacy options-only records. Warm can
@@ -2106,14 +2473,19 @@ static void shader_cache_warm(void) {
                 if (fseek(f, 4 * (long)n, SEEK_CUR)) break;
                 continue;
             }
-            if((variant & HL_VARIANTS) && !headlights_enabled()) {
+            unsigned base_variant=variant & ~HL_VARIANTS;
+            if((variant & HL_VARIANTS) && (!headlights_enabled()
+#if NFS_GAME == NFS_GAME_MW
+               || (!shader_headlight_base_valid(base_variant) && !headlights_night_enabled())
+#endif
+               )) {
                 if(fseek(f,4*(long)n,SEEK_CUR))break;
                 continue; // Off does not allocate or compile cached feature programs.
             }
             // Keep optional shelter records on disk without allocating tokens
             // or shader entries while Off. A live On toggle uses the normal
             // asynchronous lookup path when its first ripple draw arrives.
-            if ((variant == MAT_VARIANT_RAIN_COVER || variant == MAT_VARIANT_RAIN_COVER_FILM) && !rain_cover_on()) {
+            if ((base_variant == MAT_VARIANT_RAIN_COVER || base_variant == MAT_VARIANT_RAIN_COVER_FILM) && !rain_cover_on()) {
                 if (fseek(f, 4 * (long)n, SEEK_CUR)) break;
                 continue;
             }
@@ -2224,14 +2596,28 @@ static void shader_preload_variant(Obj *s, const SmOptions *opt, uint32_t varian
     e.opt = shader_options(shader_shape(s->tokens, s->ntokens, s->tokens_hash), opt); e.variant = variant;
     if (!sm_translate(e.tokens, e.ntokens, &e.opt, &e.refl)) {
         char *source = shader_replacement(&e);
-        if (source) get_shader_variant(s, opt, variant);
+        if (source) {
+            get_shader_variant(s, opt, variant);
+            // A draw composes headlights after selecting its material. Prepare
+            // the same supported compositions before publishing shader functions.
+            if (!(variant & HL_VARIANTS) && headlights_enabled()) {
+                int shared_base = shader_headlight_base_valid(variant);
+                if (shared_base || (headlights_night_enabled() && shader_cache_variant_valid(variant | HL_RECEIVER)))
+                    shader_preload_variant(s, opt, variant | HL_RECEIVER);
+                if (shared_base && e.refl.shader_type == SM_VERTEX)
+                    shader_preload_variant(s, opt, variant | HL_CASTER);
+            }
+        }
         free(source);
     }
     sm_result_free(&e.refl);
 }
+static void tree_preload_variants(Obj *shader, const SmOptions *options);
 static void shader_preload_blob(const uint32_t *words, uint32_t count, const char *name) {
     if (count < 2 || words[0] != 0xFEFF0901u) return;
     int world = !strcmp(name, "IDI_WORLD_FX") || !strcmp(name, "IDI_WORLDNORMALMAP_FX");
+    int glass = !strcmp(name, "IDI_GLOSSYWINDOW_FX"), trees = !strcmp(name, "IDI_TREE_FX");
+    int night_base = headlights_night_enabled() && (glass || trees);
     // Reflective-world draws can use the same additive AUX pass.
     int aux = world || !strcmp(name, "IDI_WORLDREFLECT_FX");
     for (uint32_t i = 2; i < count; ++i) {
@@ -2247,7 +2633,7 @@ static void shader_preload_blob(const uint32_t *words, uint32_t count, const cha
             for (int shadow = 0; shadow <= (shape->shadow != 0); ++shadow) {
                 opt.shadow_samplers = shadow ? shape->shadow : 0;
                 get_shader(&s, &opt);
-                if(headlights_enabled() && (aux || !strcmp(name,"IDI_CAR_FX"))) {
+                if(headlights_enabled() && (aux || night_base || !strcmp(name,"IDI_CAR_FX"))) {
                     shader_preload_variant(&s,&opt,HL_RECEIVER);
                     if(v>>16==0xFFFE)shader_preload_variant(&s,&opt,HL_CASTER);
                     if(roadfilm_shader_hash(s.tokens_hash)&&roadfilm_enabled())shader_preload_variant(&s,&opt,MAT_VARIANT_ROAD_FILM|HL_RECEIVER);
@@ -2255,6 +2641,10 @@ static void shader_preload_blob(const uint32_t *words, uint32_t count, const cha
                 }
                 if (world) for (uint32_t shell = 1; shell <= 10; ++shell) shader_preload_variant(&s, &opt, shell);
                 if (aux) shader_preload_variant(&s, &opt, MAT_VARIANT_AUX);
+                if (aux && rain_cover_on()) {
+                    shader_preload_variant(&s, &opt, MAT_VARIANT_RAIN_COVER);
+                    if (roadfilm_enabled()) shader_preload_variant(&s, &opt, MAT_VARIANT_RAIN_COVER_FILM);
+                }
                 if (world) shader_preload_variant(&s, &opt, MAT_VARIANT_WATER);
                 if (roadfilm_shader_hash(s.tokens_hash) && roadfilm_enabled())
                     shader_preload_variant(&s, &opt, MAT_VARIANT_ROAD_FILM);
@@ -2264,8 +2654,11 @@ static void shader_preload_blob(const uint32_t *words, uint32_t count, const cha
                 }
                 if (!strcmp(name, "IDI_CAR_FX")) { shader_preload_variant(&s, &opt, MAT_VARIANT_CARBON_LAMP); shader_preload_variant(&s, &opt, MAT_VARIANT_HEADLAMP_CLEAR); }
                 if (!strcmp(name, "IDI_CAR_FX") && clearcoat_shader_hash(s.tokens_hash)) shader_preload_variant(&s, &opt, MAT_VARIANT_CLEARCOAT);
-                if (!strcmp(name, "IDI_GLOSSYWINDOW_FX")) shader_preload_variant(&s, &opt, MAT_VARIANT_GLASS);
-                if (!strcmp(name, "IDI_TREE_FX")) shader_preload_variant(&s, &opt, MAT_VARIANT_TREES);
+                if (glass) shader_preload_variant(&s, &opt, MAT_VARIANT_GLASS);
+                if (trees) {
+                    shader_preload_variant(&s, &opt, MAT_VARIANT_TREES);
+                    if (v >> 16 == 0xFFFF) tree_preload_variants(&s, &opt);
+                }
                 if (!strcmp(name, "IDI_WORLDBONE_FX")) shader_preload_variant(&s, &opt, MAT_VARIANT_BONE);
                 if (!strcmp(name, "IDI_PARTICLES_FX")) {
                     shader_preload_variant(&s, &opt, MAT_VARIANT_SOFT_SMOKE);
@@ -2302,6 +2695,18 @@ static void shader_catalogue_warm(void) {
         }
     }
     if (diag_on) diag_event("shader_compile: preloaded=%d frame_sync=%llu", nshaders - before, stat_sync_shader);
+}
+
+int render_tree_variants_enabled(void) {
+    return tree_perf_enabled() ||
+        (diag_on && (postfx_look_listed("treeproofexact") || postfx_look_listed("treeproofbreak")));
+}
+
+static void tree_preload_variants(Obj *shader, const SmOptions *options) {
+    if (!render_tree_variants_enabled()) return;
+    shader_preload_variant(shader, options, MAT_VARIANT_TREES | MAT_TREES_DEPTH);
+    shader_preload_variant(shader, options, MAT_VARIANT_TREES | MAT_TREES_EARLY);
+    shader_preload_variant(shader, options, MAT_VARIANT_TREES | MAT_TREES_ZERO);
 }
 
 #else
@@ -2630,9 +3035,13 @@ static MTLViewport mirror_composite_viewport(MTLViewport vp, uint64_t shader) {
     double ky = carbon_fe_ky();
     if (ky < 1.0) {   // the notch-safe race HUD uses a smaller centered canvas
         double width = vp.width * carbon_fe_kx(), height = vp.height * ky;
-        vp.originX += (vp.width - width) * 0.5;
-        vp.originY += (vp.height - height) * 0.5;
-        vp.width = width; vp.height = height;
+        // The two frame halves span 256 FE units around x = 320.625.
+        // Fit the 260-unit mask quad to that width and lower it one FE
+        // unit so its filtered upper edge stays inside the frame art.
+        double mirror_width = width * (256.0 / 260.0);
+        vp.originX += (vp.width - mirror_width) * 0.5 + width * (0.625 / 640.0);
+        vp.originY += (vp.height - height) * 0.5 + height / 480.0;
+        vp.width = mirror_width; vp.height = height;
         return vp;
     }
     double width = vp.height * (4.0 / 3.0);
@@ -2666,6 +3075,7 @@ static int lamp_writes_depth_stencil(void) {
 // they are. draw_impl runs exactly as for an immediate replay (lamp_replay != 0: no depth/stencil writes, no aux).
 static void lamp_record(uint32_t type, uint32_t prims, int indexed, int32_t base_vertex, uint32_t min_index, uint32_t num_vertices,
                         uint32_t start, uint32_t up_vertices, uint32_t up_stride, uint32_t up_indices, uint32_t up_index_fmt) {
+    render_flush_frame_clear(); // Keep the queued clear out of the replay recorder.
     NSUInteger lv, sl;
     id<MTLTexture> z = surface_target(dev.ds, &lv, &sl);
     unsigned owner = lampglow_owner();
@@ -2694,6 +3104,7 @@ static void lamp_record(uint32_t type, uint32_t prims, int indexed, int32_t base
 // its bindings. The recorder already retains buffer/texture/constant lifetimes.
 static void ssao_record(uint32_t type,uint32_t prims,int indexed,int32_t base_vertex,uint32_t min_index,uint32_t num_vertices,
                         uint32_t start,uint32_t up_vertices,uint32_t up_stride,uint32_t up_indices,uint32_t up_index_fmt) {
+    render_flush_frame_clear();
     uint64_t t0=ssao_cpu_diag?host_ticks():0;
     MatTreesDraw saved_tree=mat_trees_draw;
     ssao_saved_enc=enc;ssao_saved_eb=eb;ssao_saved_dirty=pass_dirty;ssao_saved_samples=enc_samples;
@@ -2718,6 +3129,8 @@ static void ssao_record(uint32_t type,uint32_t prims,int indexed,int32_t base_ve
 void render_draw(uint32_t type, uint32_t prims, int indexed, int32_t base_vertex, uint32_t min_index, uint32_t num_vertices,
 #if NFS_GAME == NFS_GAME_MW
                  uint32_t start, uint32_t up_vertices, uint32_t up_stride, uint32_t up_indices, uint32_t up_index_fmt) {
+    if (diag_on && mat_trees_draw.mesh && dev.rt[0] == dev.backbuffer && dev.ds == dev.autodepth &&
+        !q_active && !headlights_casting() && (postfx_look_variant("treeno") || postfx_look_variant("treebenchoff"))) return;
     // A covered curtain leaves before any per-draw recording (lamp flush, AO list), so nothing replays it later.
     if (rain_cover_enabled && rain_cover_curtain()) return;
     static float sign_saved_psc[224][4], sign_saved_vsc[256][4];
@@ -2993,7 +3406,7 @@ static int bind_floats(int st, const float *src, uint32_t ver, uint32_t n, uint3
         up[st] = (typeof(up[0])){ver, n, off, frame_serial};
         if (buffers[st] != b) buffers[st] = b;
     }
-    id<MTLBuffer> b = buffers[st];
+    __unsafe_unretained id<MTLBuffer> b = buffers[st];  // the upload cache owns it through this binding
     if (eb.cbuf[st] != (__bridge void *)b) {
         if (st) [enc setFragmentBuffer:b offset:up[st].off atIndex:0]; else [enc setVertexBuffer:b offset:up[st].off atIndex:16];
         eb.cbuf[st] = (__bridge void *)b;
@@ -3092,13 +3505,29 @@ static const DrawInputLayout *draw_input_layout(const DrawDeclaration *decl, con
     return &last;
 }
 
-static void bind_static_vertex_buffer(unsigned s) {
+static void bind_static_vertex_buffer(unsigned s, Obj *vb) {
     // Always resolve first: a dirty buffer can be renamed even when the D3D stream binding did not change.
-    id<MTLBuffer> b = gpu_buf(obj(dev.stream[s]));
+    id<MTLBuffer> b = gpu_buf(vb);
     if (eb.vbuf[s] != (__bridge void *)b || eb.voff[s] != dev.stream_off[s]) {
         [enc setVertexBuffer:b offset:dev.stream_off[s] atIndex:s];
         eb.vbuf[s] = (__bridge void *)b; eb.voff[s] = dev.stream_off[s];
     }
+}
+
+static int bind_static_vertex_streams(uint32_t streams) {
+    Obj *buffers[16];
+    streams &= 0xffffu;
+    for (uint32_t mask = streams; mask; mask &= mask - 1) {
+        unsigned s = __builtin_ctz(mask);
+        Obj *vb = obj(dev.stream[s]);
+        if (!vb || (vb->usage & 0x200)) return 0;
+        buffers[s] = vb;
+    }
+    for (uint32_t mask = streams; mask; mask &= mask - 1) {
+        unsigned s = __builtin_ctz(mask);
+        bind_static_vertex_buffer(s, buffers[s]);
+    }
+    return 1;
 }
 typedef struct {
     int n;
@@ -3187,7 +3616,7 @@ static void grass_pso_drain(void) {
     grass_pso_ndone = 0;
     pthread_mutex_unlock(&grass_pso_mu);
 }
-static int grass_pso_async(uint64_t key, MTLRenderPipelineDescriptor *pd) {
+static int grass_pso_async(uint64_t key, MTLRenderPipelineDescriptor *pd, uint64_t vertex, uint64_t fragment) {
     static int on = -1;
     if (on < 0) on = !(getenv("NFS_ASYNC_SHADERS") && !strcmp(getenv("NFS_ASYNC_SHADERS"), "0")) && !getenv("NFS_TEST_GRASS_SYNC");
     if (!on || !shader_q) return 0;
@@ -3196,7 +3625,8 @@ static int grass_pso_async(uint64_t key, MTLRenderPipelineDescriptor *pd) {
     grass_pso_pend[grass_pso_npend++] = key;
     dispatch_async(shader_q, ^{ @autoreleasepool {
         NSError *err = nil;
-        id<MTLRenderPipelineState> pso = pipeline_build(pd, __func__, &err);
+        id<MTLRenderPipelineState> pso = vertex ? pipeline_cached(pd, vertex, fragment, "beam_grass", &err)
+                                               : pipeline_build(pd, __func__, &err);
         if (!pso) fprintf(stderr, "boot: render: grass pipeline failed: %s\n", err.localizedDescription.UTF8String);
         pthread_mutex_lock(&grass_pso_mu);
         if (grass_pso_ndone < 16) grass_pso_done[grass_pso_ndone++] = (GrassPsoDone){key, (__bridge_retained void *)pso};
@@ -3204,9 +3634,9 @@ static int grass_pso_async(uint64_t key, MTLRenderPipelineDescriptor *pd) {
     } });
     return 1;
 }
-static void grass_prepare(GrassDraw *g, Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions *po, const ShaderEntry *pcvs, const ShaderEntry *pcps,
+static void grass_prepare(GrassDraw *g, Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions *po, const ShaderEntry *pcvs, const ShaderEntry *pcps, unsigned beam,
                                const DrawAttr *attr, int nattr, const uint32_t *strides, uint32_t streams, int need_zero,
-                               uint64_t vkey, id<MTLTexture> rt, id<MTLTexture> ds) {
+                               uint64_t vkey, id<MTLTexture> rt, id<MTLTexture> ds, id<MTLTexture> gbuffer, int side) {
     // Filled in place: zeroing (and returning) the 1.1 KB struct for every draw cost ~0.04 us/draw. Everything but
     // k is zeroed (grass_emit reads nil normal/specular/opacity as "use zero_tex2d"); k is only read when n != 0,
     // and mat_grass_constants clears all of it before n can be set.
@@ -3256,8 +3686,8 @@ static void grass_prepare(GrassDraw *g, Obj *vs, Obj *ps, const SmOptions *vo, c
     int ready = 1;
     for (int i = 0; i < n; ++i) {
         uint32_t variant = (uint32_t)i + 1 + (mat_grass_draw.transition ? 5 : 0);
-        v[i] = get_shader_variant(vs, vo, variant);
-        p[i] = get_shader_variant(ps, po, variant);
+        v[i] = get_shader_variant(vs, vo, variant|beam);
+        p[i] = get_shader_variant(ps, po, variant|beam);
         if (__atomic_load_n(&v[i]->pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&p[i]->pending, __ATOMIC_ACQUIRE)) ready = 0;
         else if (!v[i]->ok || !p[i]->ok) ready = 0;
     }
@@ -3275,7 +3705,8 @@ static void grass_prepare(GrassDraw *g, Obj *vs, Obj *ps, const SmOptions *vo, c
     int missing = 0;
     grass_pso_drain();
     for (int i = 0; i < n; ++i) {
-        uint32_t effective[5] = {(uint32_t)rt.pixelFormat, (uint32_t)ds.pixelFormat, (uint32_t)rt.sampleCount, dev.rs[168] & 15, i != 0};
+        int export = i && side ? GBUFFER_PRESERVE : gbuffer_ready(v[i],p[i],gbuffer,side);
+        uint32_t effective[5] = {(uint32_t)rt.pixelFormat, (uint32_t)ds.pixelFormat, (uint32_t)rt.sampleCount, dev.rs[168] & 15, (i != 0) | ((uint32_t)export << 1)};
         uint64_t key = fnv(effective, sizeof effective, fnv(&v[i]->key, 8, fnv(&p[i]->key, 8, vkey)));
         id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)map_get(&pipelines, key);
         if (!pso && grass_pso_failed(key)) return;
@@ -3295,10 +3726,13 @@ static void grass_prepare(GrassDraw *g, Obj *vs, Obj *ps, const SmOptions *vo, c
             pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
             pd.depthAttachmentPixelFormat = ds.pixelFormat;
             if (ds.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) pd.stencilAttachmentPixelFormat = ds.pixelFormat;
-            if (grass_pso_async(key, pd)) { missing = 1; continue; }    // built off the frame; this draw stays PC until it lands
+            gbuffer_pipeline(pd, v[i], p[i], export);
+            if (!side && grass_pso_async(key, pd, beam ? v[i]->key : 0, p[i]->key)) { missing = 1; continue; }
             NSError *err = nil;
             uint64_t t0 = diag_on ? host_ticks() : 0;
-            pso = pipeline_build(pd, __func__, &err);
+            if (export) pso = pipeline_cached_gbuffer(pd, v[i]->key, p[i]->key, export, "gbuffer grass", &err);
+            else if (beam) pso = pipeline_cached(pd, v[i]->key, p[i]->key, "beam_grass", &err);
+            else pso = pipeline_build(pd, __func__, &err);
             if (diag_on) { ++stat_sync_grass; stat_sync_grass_ns += host_ticks() - t0; }
             if (!pso) return;
             map_put(&pipelines, key, pso);
@@ -3315,7 +3749,7 @@ static void grass_prepare(GrassDraw *g, Obj *vs, Obj *ps, const SmOptions *vo, c
     g->n = n;
 }
 
-static void grass_emit(GrassDraw *g, void (^geometry)(void)) {
+static void grass_emit(GrassDraw *g, void (^ __unsafe_unretained NS_NOESCAPE geometry)(void)) {
     if (!g->n) { geometry(); return; }
     [enc setFragmentTexture:g->volume atIndex:1]; [enc setFragmentTexture:g->noise atIndex:2]; [enc setFragmentTexture:g->shadow atIndex:3];
     [enc setFragmentTexture:g->normal ?: zero_tex2d atIndex:4];
@@ -3344,7 +3778,7 @@ typedef struct {
 static Map aux_pipeline_errors;
 static AuxDraw aux_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions *po, const ShaderEntry *pcvs,
                           const DrawAttr *attr, int nattr, const uint32_t *strides, uint32_t streams, int need_zero,
-                          uint64_t vkey, id<MTLTexture> rt, id<MTLTexture> ds) {
+                          uint64_t vkey, id<MTLTexture> rt, id<MTLTexture> ds, int side) {
     AuxDraw a = {0};
     if (!auxlights_enabled() || !mat_aux_draw.valid || mat_aux_draw.emitted || mat_aux_ab_held()) return a;
     int reason = AUX_STATE;
@@ -3384,7 +3818,7 @@ static AuxDraw aux_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOption
     reason = AUX_PIPELINE;
     // Every effective PSO property is in this key. Blend is always ONE/ONE ADD.
     uint32_t effective[8] = {(uint32_t)rt.pixelFormat,(uint32_t)ds.pixelFormat,(uint32_t)rt.sampleCount,dev.rs[168]&15,1,1,1,1};
-    uint64_t key = fnv(effective,sizeof effective,fnv(&v->key,8,fnv(&p->key,8,vkey)));
+    uint64_t key = fnv(effective,sizeof effective,fnv(&v->key,8,fnv(&p->key,8,vkey ^ (side ? 0x17D9A2CBull : 0))));
     a.pso = (__bridge id<MTLRenderPipelineState>)map_get(&pipelines,key);
     if (!a.pso) {
         if (map_get(&aux_pipeline_errors,key)) { mat_aux_fallback(reason); return (AuxDraw){0}; }
@@ -3408,7 +3842,8 @@ static AuxDraw aux_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOption
         pd.depthAttachmentPixelFormat = ds.pixelFormat;
         if (ds.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) pd.stencilAttachmentPixelFormat = ds.pixelFormat;
         NSError *err = nil;
-        id<MTLRenderPipelineState> pso = pipeline_cached(pd, v->key, p->key, "aux", &err);   // strong local: a.pso is unretained
+        if (side) render_gbuffer_formats(pd, GBUFFER_PRESERVE);
+        id<MTLRenderPipelineState> pso = side ? pipeline_cached_gbuffer(pd, v->key, p->key, GBUFFER_PRESERVE, "gbuffer aux", &err) : pipeline_cached(pd, v->key, p->key, "aux", &err);   // strong local: a.pso is unretained
         if (!pso) {
             if (diag_on) diag_event("auxlights: pipeline failed: %s",err.localizedDescription.UTF8String);
             map_put(&aux_pipeline_errors,key,@YES); { mat_aux_fallback(reason); return (AuxDraw){0}; }
@@ -3423,11 +3858,11 @@ static AuxDraw aux_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOption
     if (!a.depth) { mat_aux_fallback(reason); return (AuxDraw){0}; }
     return a;
 }
-static void aux_emit(AuxDraw *a, void (^geometry)(void)) {
+static void aux_emit(AuxDraw *a, void (^ __unsafe_unretained NS_NOESCAPE geometry)(void)) {
     if (!a->pso || mat_aux_draw.emitted) return;
     [enc setRenderPipelineState:a->pso]; [enc setDepthStencilState:a->depth];
     if (hdrclip_on) hdrclip_bind(enc, HC_WORLD);
-    if(float_scene_on){unsigned store=float_scene_store_policy(surface_target(dev.rt[0],&(NSUInteger){0},&(NSUInteger){0}).pixelFormat,dev.rt[0]);[enc setFragmentBytes:&store length:sizeof store atIndex:27];}
+    if(hdrclip_float_store_active()){unsigned store=float_scene_store_policy(surface_target(dev.rt[0],&(NSUInteger){0},&(NSUInteger){0}).pixelFormat,dev.rt[0]);[enc setFragmentBytes:&store length:sizeof store atIndex:27];}
     [enc setVertexBytes:a->k length:sizeof a->k atIndex:MAT_AUX_VS_BUF];
     [enc setFragmentBytes:a->k length:sizeof a->k atIndex:MAT_AUX_PS_BUF];
     for (int i = 0; i < 3; ++i) [enc setFragmentTexture:a->textures[i] atIndex:i];
@@ -3480,7 +3915,7 @@ static id<MTLTexture> water_port_waves(float t) {
 static WaterDraw water_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions *po, const ShaderEntry *pcvs,
                                const DrawAttr *attr, int nattr, const uint32_t *strides, uint32_t streams, int need_zero,
 #if NFS_GAME == NFS_GAME_MW
-                               uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds) {
+                               uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds, id<MTLTexture> gbuffer, int side) {
     WaterDraw w = {.matched = mat_water_draw.mesh != 0};
     if (!w.matched || !mat_water_enabled() || dev.rs[27] || !dev.rs[7] || !dev.rs[14]) return w;
     // No reflection recursion or stale offscreen target: records are main-view
@@ -3494,7 +3929,8 @@ static WaterDraw water_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOp
     if (!w.normal) return w;
     ShaderEntry *v = get_shader_variant(vs, vo, MAT_VARIANT_WATER), *p = get_shader_variant(ps, po, MAT_VARIANT_WATER);
     if (__atomic_load_n(&v->pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->pending, __ATOMIC_ACQUIRE) || !v->ok || !p->ok) return w;
-    uint64_t key = fnv(&v->key, 8, fnv(&p->key, 8, pc_key));
+    side = gbuffer_ready(v,p,gbuffer,side);
+    uint64_t key = fnv(&v->key, 8, fnv(&p->key, 8, pc_key ^ ((uint64_t)side<<61)));
     w.pso = (__bridge id<MTLRenderPipelineState>)map_get(&pipelines, key);
     if (w.pso) return w;
     if (map_get(&water_pipeline_errors, key)) return w;
@@ -3524,7 +3960,8 @@ static WaterDraw water_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOp
     NSError *err = nil;
     // A strong local: w.pso is __unsafe_unretained, so assigning the new (+1) pipeline straight to it let ARC free it
     // at once and map_put retained a dead object (crash in the first X360-water race, 2026-10-24).
-    id<MTLRenderPipelineState> pso = pipeline_cached(pd, v->key, p->key, "water", &err);
+    gbuffer_pipeline(pd, v, p, side);
+    id<MTLRenderPipelineState> pso = side ? pipeline_cached_gbuffer(pd, v->key, p->key, side, "gbuffer water", &err) : pipeline_cached(pd, v->key, p->key, "water", &err);
     if (!pso) {
         mat_water_failure(1);
         if (diag_on) diag_event("water: pipeline: %s", err.localizedDescription.UTF8String);
@@ -3534,7 +3971,7 @@ static WaterDraw water_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOp
     return w;
 }
 #else
-                               uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds) { return (WaterDraw){0}; }
+                               uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds, id<MTLTexture> gbuffer, int side) { return (WaterDraw){0}; }
 #endif
 // ---------------- R19 building glass: one draw, the PC material's own blend/depth/alpha-test state ----------------
 // Replacement pipeline = the PC draw's pipeline (vertex layout, blend, write mask, formats) with the glassreflect
@@ -3582,9 +4019,12 @@ static GlassUV1 *glass_uv1_for(Obj *vb) {
     g->glass_uv1 = u;
     return u;
 }
-static id<MTLRenderPipelineState> host_material_pipeline(const ShaderEntry *v, const ShaderEntry *p, const DrawAttr *attr, int nattr,
+static id<MTLRenderPipelineState> host_material_pipeline(ShaderEntry *v, ShaderEntry *p, const DrawAttr *attr, int nattr,
                           const uint32_t *strides, uint32_t streams, int need_zero, uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds,
-                          Map *errors, void (*failure)(int), const char *tag, int alpha_blend, int uv1) {
+                          Map *errors, void (*failure)(int), const char *tag, int alpha_blend, int uv1, id<MTLTexture> gbuffer, int side) {
+    const int trees_depth = (p->variant & MAT_TREES_DEPTH) != 0;
+    side = (alpha_blend || trees_depth) && side ? GBUFFER_PRESERVE : gbuffer_ready(v,p,gbuffer,side);
+    pc_key ^= (uint64_t)side<<61;
     uint64_t key = fnv(&v->key, 8, fnv(&p->key, 8, pc_key ^ (alpha_blend ? 0xB1E7D5A1C0FFEE01ull : 0) ^ (uv1 ? 0x6C455551ull : 0)));
     id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)map_get(&pipelines, key);
     if (!pso && !map_get(errors, key)) {
@@ -3607,6 +4047,7 @@ static id<MTLRenderPipelineState> host_material_pipeline(const ShaderEntry *v, c
         pd.rasterSampleCount = rt.sampleCount; pd.colorAttachments[0].pixelFormat = rt.pixelFormat;
         pd.colorAttachments[0].writeMask = ((rs[168] & 1) ? MTLColorWriteMaskRed : 0) | ((rs[168] & 2) ? MTLColorWriteMaskGreen : 0) |
             ((rs[168] & 4) ? MTLColorWriteMaskBlue : 0) | ((rs[168] & 8) ? MTLColorWriteMaskAlpha : 0);
+        if (trees_depth) pd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
         pd.alphaToCoverageEnabled = !ssao_replay && alpha_to_coverage_draw(rs, (unsigned)rt.sampleCount, alpha_blend || rs[27]);
         // The material's blend (824513F0 modes on X360, BlendState on PC): never forced by the effect name.
         // alpha_blend (R28 trees' second pass): SRCALPHA/INVSRCALPHA, ADD, whatever the PC draw set.
@@ -3625,7 +4066,9 @@ static id<MTLRenderPipelineState> host_material_pipeline(const ShaderEntry *v, c
         }
         if (ds) { pd.depthAttachmentPixelFormat = ds.pixelFormat; pd.stencilAttachmentPixelFormat = ds.pixelFormat==MTLPixelFormatDepth32Float_Stencil8?ds.pixelFormat:MTLPixelFormatInvalid; }
         NSError *err = nil;
-        pso = pipeline_cached(pd, v->key, p->key, ssao_replay ? "ao_material" : "material", &err);
+        const char *pass = ssao_replay ? "ao_material" : (v->variant & HL_RECEIVER) ? "beam_material" : "material";
+        gbuffer_pipeline(pd, v, p, side);
+        pso = side ? pipeline_cached_gbuffer(pd, v->key, p->key, side, "gbuffer material", &err) : pipeline_cached(pd, v->key, p->key, pass, &err);
         if (!pso) {
             failure(1);
             if (diag_on) diag_event("%s: pipeline: %s", tag, err.localizedDescription.UTF8String);
@@ -3634,9 +4077,9 @@ static id<MTLRenderPipelineState> host_material_pipeline(const ShaderEntry *v, c
     }
     return pso;
 }
-static void glass_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions *po, const ShaderEntry *pcvs, const ShaderEntry *pcps,
+static void glass_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions *po, const ShaderEntry *pcvs, const ShaderEntry *pcps, unsigned beam,
                           const DrawAttr *attr, int nattr, const uint32_t *strides, uint32_t streams, int need_zero,
-                          uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds) {
+                          uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds, id<MTLTexture> gbuffer, int side) {
     glass_now.pso = nil;
     if (!mat_glass_draw.mesh || mat_glass_draw.skip == GLASS_VIEW) return;
     mat_glass_draw.skip = GLASS_PC;
@@ -3646,21 +4089,21 @@ static void glass_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions
     mat_glass_draw.skip = GLASS_CONSTANTS;
     if (!mat_glass_constants(&pcvs->refl, &pcps->refl, (const float (*)[4])dev.vsc, (const float (*)[4])dev.psc, glass_now.k)) return;
     mat_glass_draw.skip = GLASS_SHADER;
-    ShaderEntry *v = get_shader_variant(vs, vo, MAT_VARIANT_GLASS), *p = get_shader_variant(ps, po, MAT_VARIANT_GLASS);
+    ShaderEntry *v = get_shader_variant(vs, vo, MAT_VARIANT_GLASS|beam), *p = get_shader_variant(ps, po, MAT_VARIANT_GLASS|beam);
     if (__atomic_load_n(&v->pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->pending, __ATOMIC_ACQUIRE) || !v->ok || !p->ok) return;
     mat_glass_draw.skip = GLASS_PIPELINE;
     // UV1.y side stream: the vertex buffer feeding the 36-byte glass layout (stream 0); without one the draw stays PC.
     GlassUV1 *u = (streams & 1) && strides[0] == 36 ? glass_uv1_for(obj(dev.stream[0])) : nil;
     if (!u) return;
     id<MTLRenderPipelineState> pso = host_material_pipeline(v, p, attr, nattr, strides, streams, need_zero, pc_key, rt, ds,
-                                                            &glass_pipeline_errors, mat_glass_failure, "glass", 0, 1);
+                                                            &glass_pipeline_errors, mat_glass_failure, "glass", 0, 1, gbuffer, side);
     if (!pso) return;
     glass_now.pso = pso; glass_now.blended = dev.rs[27] != 0;
     if (diag_on) ++ad1.glass_draws;
     glass_now.uv1 = u->buf; glass_now.uv1_off = dev.stream_off[0] / 36 * sizeof(float);
     mat_glass_uv_note(u->row >= 0, u->n, u->matched);
 }
-static int glass_emit(void (^geometry)(void)) {
+static int glass_emit(void (^ __unsafe_unretained NS_NOESCAPE geometry)(void)) {
     if (!glass_now.pso) return 0;
     [enc setRenderPipelineState:glass_now.pso];
     [enc setVertexBytes:glass_now.k length:sizeof glass_now.k atIndex:MAT_GLASS_VS_BUF];
@@ -3674,12 +4117,142 @@ static int glass_emit(void (^geometry)(void)) {
 }
 // ---------------- End R19 glass ----------------
 // ---------------- R28 tree shading: the PC tree draw's own state with the billboardshader functions ----------------
-static struct { __unsafe_unretained id<MTLRenderPipelineState> pso, pso1; float k[32][4]; } trees_now;
+static struct { __unsafe_unretained id<MTLRenderPipelineState> pso, pso1, fringe_base, depth, equal; float k[32][4]; } trees_now;
 static Map trees_pipeline_errors;
-static void trees_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions *po, const ShaderEntry *pcvs,
+#if NFS_GAME == NFS_GAME_MW
+enum { TREE_BATCH_LIMIT = 256, TREE_BATCH_MIN_DRAWS = 70 };
+static id<MTLRenderCommandEncoder> tree_batch_encoder;
+static id tree_colour_recordings[TREE_BATCH_LIMIT];
+static id tree_depth_recordings[TREE_BATCH_LIMIT];
+static id tree_baseline_recordings[TREE_BATCH_LIMIT];
+static unsigned tree_batch_count;
+static int tree_exact_batch, tree_batch_depth;
+static uint64_t tree_draw_serial;
+static unsigned tree_draws, tree_prev_draws, tree_batched_draws;
+
+static void tree_note_draw(void) {
+    if (tree_draw_serial != frame_serial) {
+        tree_prev_draws = tree_draw_serial + 1 == frame_serial ? tree_draws : 0;
+        tree_draws = 0;
+        tree_batched_draws = 0;
+        tree_draw_serial = frame_serial;
+    }
+    ++tree_draws;
+}
+
+int render_tree_depth_batched(uint64_t serial) {
+    return serial == tree_draw_serial && tree_batched_draws != 0;
+}
+
+void render_tree_gpu_draws(uint64_t serial, unsigned *draws, unsigned *batched, unsigned *previous) {
+    *draws = serial == tree_draw_serial ? tree_draws : 0;
+    *batched = serial == tree_draw_serial ? tree_batched_draws : 0;
+    *previous = serial == tree_draw_serial ? tree_prev_draws : (serial == tree_draw_serial + 1 ? tree_draws : 0);
+}
+
+static int tree_stencil_readonly(void) {
+    const uint32_t *rs = dev.rs;
+    return !rs[52] || !(rs[59] & 255) || (rs[53] == 1 && rs[54] == 1 && rs[55] == 1);
+}
+
+void render_tree_batch_flush(void) {
+    car_defer_flush();    // the waiting car shadow strips leave at the same points: encoder end, clear, query
+    if (!tree_batch_count) return;
+    id baseline = tree_exact_batch ? rt_render_list_new_compact() : nil;
+    id candidate = tree_exact_batch ? rt_render_list_new_compact() : nil;
+    id<MTLRenderCommandEncoder> dst = candidate ?: tree_batch_encoder;
+    // Populate depth for the whole batch before replaying colour and fringe in draw order.
+    if (tree_batch_depth) {
+        for (unsigned i = 0; i < tree_batch_count; ++i) {
+            rt_render_list_replay(tree_depth_recordings[i], dst);
+            tree_depth_recordings[i] = nil;
+        }
+    }
+    for (unsigned i = 0; i < tree_batch_count; ++i) {
+        rt_render_list_replay(tree_colour_recordings[i], dst);
+        tree_colour_recordings[i] = nil;
+        if (baseline) {
+            rt_render_list_replay(tree_baseline_recordings[i], baseline);
+            tree_baseline_recordings[i] = nil;
+        }
+    }
+    if (baseline) rt_render_list_choice(baseline, candidate, tree_batch_encoder);
+    if (tree_batch_depth) tree_batched_draws += tree_batch_count;
+    if (diag_on && tree_batch_depth) {
+        static int logged;
+        if (!logged) { logged = 1; diag_event("tree depth batch: first group %u draws", tree_batch_count); }
+    }
+    tree_batch_count = 0;
+    tree_batch_encoder = nil;
+    memset(&eb, 0, sizeof eb);
+}
+
+static id<MTLRenderCommandEncoder> tree_batch_begin(int exact, int with_depth) {
+    if (tree_batch_count == TREE_BATCH_LIMIT ||
+        (tree_batch_count && (tree_batch_encoder != enc || tree_batch_depth != with_depth))) render_tree_batch_flush();
+    tree_batch_encoder = enc;
+    tree_exact_batch = exact;
+    tree_batch_depth = with_depth;
+    unsigned i = tree_batch_count++;
+    tree_colour_recordings[i] = rt_render_list_new_compact();
+    enc = (id<MTLRenderCommandEncoder>)tree_colour_recordings[i];
+    memset(&eb, 0, sizeof eb);
+    return tree_batch_encoder;
+}
+
+static int tree_frame_comparison(void) {
+    const char *held = postfx_look_tree_proof();
+    if (!held) return 0;
+    if (!strcmp(held, "exact")) return 1;
+    if (!strcmp(held, "break")) return 2;
+    return 0;
+}
+
+static int tree_shader_ready(ShaderEntry *shader, int side) {
+    int held = diag_on && (postfx_look_tree_bench() || tree_frame_comparison());
+    if (held && __atomic_load_n(&shader->pending, __ATOMIC_ACQUIRE))
+        dispatch_semaphore_wait(shader->ready, dispatch_time(DISPATCH_TIME_NOW, 2000 * NSEC_PER_MSEC));
+    if (__atomic_load_n(&shader->pending, __ATOMIC_ACQUIRE) || !shader->ok) return 0;
+    return side < GBUFFER_INVALIDATE || gbuffer_stage(shader, side, held) == GBUFFER_STAGE_READY;
+}
+
+static unsigned tree_sample_slot(uint64_t serial, unsigned pass) {
+    return VIS_SLOTS + (2 * (serial % TREE_SAMPLE_FRAMES) + pass) * TREE_SAMPLE_DRAWS;
+}
+
+static void tree_sample_draw(unsigned pass, void (^ __unsafe_unretained NS_NOESCAPE geometry)(void)) {
+    unsigned n = tree_sample_count[pass]++;
+    if (n >= TREE_SAMPLE_DRAWS) { geometry(); return; }
+    unsigned slot = tree_sample_slot(frame_serial, pass) + n;
+    ((uint64_t *)vis_buf.contents)[slot] = 0;
+    [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(NSUInteger)slot * 8];
+    geometry();
+    [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+}
+
+void render_tree_samples_submit(id<MTLCommandBuffer> cb, uint64_t serial) {
+    unsigned opaque = tree_sample_count[0], fringe = tree_sample_count[1];
+    if (!opaque && !fringe) return;
+    tree_sample_count[0] = tree_sample_count[1] = 0;
+    id<MTLBuffer> buffer = vis_buf;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        if (b.status != MTLCommandBufferStatusCompleted) return;
+        uint64_t counts[2] = {0};
+        unsigned draws[2] = {opaque, fringe};
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            const uint64_t *samples = (const uint64_t *)buffer.contents + tree_sample_slot(serial, pass);
+            for (unsigned i = 0; i < draws[pass] && i < TREE_SAMPLE_DRAWS; ++i) counts[pass] += samples[i];
+        }
+        diag_event("tree samples frame=%llu opaque=%llu fringe=%llu draws=%u/%u%s", (unsigned long long)serial,
+                   (unsigned long long)counts[0], (unsigned long long)counts[1], opaque, fringe,
+                   opaque > TREE_SAMPLE_DRAWS || fringe > TREE_SAMPLE_DRAWS ? " truncated" : "");
+    }];
+}
+#endif
+static void trees_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions *po, const ShaderEntry *pcvs, unsigned beam,
                           const DrawAttr *attr, int nattr, const uint32_t *strides, uint32_t streams, int need_zero,
-                          uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds) {
-    trees_now.pso = trees_now.pso1 = nil;
+                          uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds, id<MTLTexture> gbuffer, int side) {
+    trees_now.pso = trees_now.pso1 = trees_now.fringe_base = trees_now.depth = trees_now.equal = nil;
     if (!mat_trees_draw.mesh || mat_trees_draw.skip != TREES_NO_DRAW) return;   // unmatched / other view: PC
     mat_trees_draw.skip = TREES_PC;
     if (!mat_trees_enabled()) return;
@@ -3688,29 +4261,101 @@ static void trees_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions
     mat_trees_draw.skip = TREES_CONSTANTS;
     if (!mat_trees_constants(&pcvs->refl, (const float (*)[4])dev.vsc, trees_now.k)) return;
     mat_trees_draw.skip = TREES_SHADER;
-    ShaderEntry *v = get_shader_variant(vs, vo, MAT_VARIANT_TREES), *p = get_shader_variant(ps, po, MAT_VARIANT_TREES);
+    ShaderEntry *v = get_shader_variant(vs, vo, MAT_VARIANT_TREES|beam), *p = get_shader_variant(ps, po, MAT_VARIANT_TREES|beam);
     if (__atomic_load_n(&v->pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->pending, __ATOMIC_ACQUIRE) || !v->ok || !p->ok) return;
     mat_trees_draw.skip = TREES_PIPELINE;
     trees_now.pso = host_material_pipeline(v, p, attr, nattr, strides, streams, need_zero, pc_key, rt, ds,
-                                           &trees_pipeline_errors, mat_trees_failure, "trees", 0, 0);
+                                           &trees_pipeline_errors, mat_trees_failure, "trees", 0, 0, gbuffer, side);
     // X360 8244F680 pass 1 (the PC draw has no such pass); without it the draw stays one pass as before.
     if (trees_now.pso && mat_trees_draw.alpha_ref)
         trees_now.pso1 = host_material_pipeline(v, p, attr, nattr, strides, streams, need_zero, pc_key, rt, ds,
-                                                &trees_pipeline_errors, mat_trees_failure, "trees", 1, 0);
+                                                &trees_pipeline_errors, mat_trees_failure, "trees", 1, 0, gbuffer, side);
+    trees_now.fringe_base = trees_now.pso1;
+#if NFS_GAME == NFS_GAME_MW
+    if (!trees_now.pso1 || ssao_replay || lamp_replay) return;
+    tree_note_draw();
+    if (!ds || dev.rt[0] != dev.backbuffer || dev.ds != dev.autodepth) return;
+    if (!(tree_perf_enabled() || (diag_on && tree_frame_comparison())) || !tree_stencil_readonly()) return;
+    const uint32_t *rs = dev.rs;
+    // The nearest opaque draw replaces every colour channel this batch uses.
+    // At low foliage coverage the depth pass can cost more than it saves.
+    if (tree_prev_draws >= TREE_BATCH_MIN_DRAWS && rs[7] && rs[14] && rs[23] == 4 && !rs[27] && rs[168] == 7 &&
+        !alpha_to_coverage_draw(rs, (unsigned)rt.sampleCount, 0)) {
+        ShaderEntry *depth = get_shader_variant(ps, po, MAT_VARIANT_TREES | MAT_TREES_DEPTH);
+        ShaderEntry *equal = get_shader_variant(ps, po, MAT_VARIANT_TREES | MAT_TREES_EARLY | beam);
+        if (tree_shader_ready(depth, 0) && tree_shader_ready(equal, side) && gbuffer_ready(v, p, gbuffer, side) == side) {
+            trees_now.depth = host_material_pipeline(v, depth, attr, nattr, strides, streams, need_zero, pc_key, rt, ds,
+                &trees_pipeline_errors, mat_trees_failure, "trees depth", 0, 0, gbuffer, side);
+            trees_now.equal = host_material_pipeline(v, equal, attr, nattr, strides, streams, need_zero, pc_key, rt, ds,
+                &trees_pipeline_errors, mat_trees_failure, "trees equal", 0, 0, gbuffer, side);
+        }
+    }
+    if (!rs[206] || !(rs[168] & 8)) {
+        ShaderEntry *fringe = get_shader_variant(ps, po, MAT_VARIANT_TREES | MAT_TREES_ZERO | beam);
+        if (tree_shader_ready(fringe, 0)) {
+            id<MTLRenderPipelineState> improved = host_material_pipeline(v, fringe, attr, nattr, strides, streams, need_zero,
+                pc_key, rt, ds, &trees_pipeline_errors, mat_trees_failure, "trees fringe", 1, 0, gbuffer, side);
+            if (improved) trees_now.pso1 = improved;
+        }
+    }
+#endif
 }
-static int trees_emit(void (^geometry)(void)) {
+static int trees_emit(void (^ __unsafe_unretained NS_NOESCAPE geometry)(void)) {
     if (!trees_now.pso) return 0;
     [enc setRenderPipelineState:trees_now.pso];
     [enc setVertexBytes:trees_now.k length:sizeof trees_now.k atIndex:MAT_TREES_VS_BUF];
     [enc setFragmentBytes:trees_now.k length:sizeof trees_now.k atIndex:MAT_TREES_PS_BUF];
     int blended = trees_now.pso1 != nil;
+#if NFS_GAME == NFS_GAME_MW
+    id<MTLRenderCommandEncoder> baseline_encoder = nil;
+    int samples = 0, raster = 0, unoccluded = 0;
+    if (tree_samples_enabled && blended && !ssao_replay && !lamp_replay && !mf_active &&
+        dev.rt[0] == dev.backbuffer && dev.ds == dev.autodepth) {
+        raster = postfx_look_variant("treeraster");
+        unoccluded = raster || postfx_look_variant("treealpha");
+        samples = unoccluded || postfx_look_variant("treevisible");
+    }
+#endif
     if (blended) {                       // 8244F680 pass 0: alpha test >= ref (D3DCMP_GREATEREQUAL), the PC draw's depth write
         SmPSAux pa = eb.pa;              // the PC draw's PS aux block, bound just before (> 95 on PC)
         pa.alpha_func = 7; pa.alpha_ref = mat_trees_draw.alpha_ref / 255.0f;
         [enc setFragmentBytes:&pa length:sizeof pa atIndex:3];
         eb.pa = pa;
     }
-    if (!ssao_replay || !blended || dev.rs[27]) geometry();
+    if (!ssao_replay || !blended || dev.rs[27]) {
+#if NFS_GAME == NFS_GAME_MW
+        if (tree_batch_count && enc == tree_colour_recordings[tree_batch_count - 1]) {
+            id<MTLRenderCommandEncoder> colour_encoder = enc;
+            unsigned i = tree_batch_count - 1;
+            if (tree_exact_batch) {
+                baseline_encoder = rt_render_list_clone(enc);
+                tree_baseline_recordings[i] = baseline_encoder;
+                enc = baseline_encoder;
+                geometry();
+                enc = colour_encoder;
+            }
+            if (tree_batch_depth) {
+                tree_depth_recordings[i] = rt_render_list_clone(enc);
+                enc = tree_depth_recordings[i];
+                [enc setRenderPipelineState:trees_now.depth];
+                geometry();
+                enc = colour_encoder;
+                uint32_t lr[256]; memcpy(lr, dev.rs, sizeof lr); lr[14] = 0; lr[23] = 3;
+                [enc setRenderPipelineState:trees_now.equal];
+                [enc setDepthStencilState:depth_state_for(lr)];
+            }
+        }
+        if (samples) {
+            if (unoccluded) {
+                uint32_t lr[256]; memcpy(lr, dev.rs, sizeof lr);
+                lr[14] = lr[52] = 0; lr[23] = 8;
+                [enc setDepthStencilState:depth_state_for(lr)];
+            }
+            if (!raster) tree_sample_draw(0, geometry);
+        } else
+#endif
+            geometry();
+    }
     if (blended) {                       // pass 1: SRCALPHA/INVSRCALPHA, alpha test < ref (D3DCMP_LESS), no depth write, same cull/depth test
         uint32_t lr[256]; memcpy(lr, dev.rs, sizeof lr); lr[14] = 0;
         if (ssao_replay) { lr[52]=lr[59]=0;if(lr[23]==2)lr[23]=4; }
@@ -3719,10 +4364,29 @@ static int trees_emit(void (^geometry)(void)) {
         pa.alpha_to_coverage = 0; // blended fringe retains its original alpha and discard
         float k1[32][4]; memcpy(k1, trees_now.k, sizeof k1); k1[20][1] = 1;
         [enc setRenderPipelineState:trees_now.pso1];
+#if NFS_GAME == NFS_GAME_MW
+        if (unoccluded) { lr[52] = 0; lr[23] = 8; }
+        if (raster) pa.alpha_func = 0;
+#endif
         [enc setDepthStencilState:depth_state_for(lr)];
         [enc setFragmentBytes:&pa length:sizeof pa atIndex:3];
         [enc setFragmentBytes:k1 length:sizeof k1 atIndex:MAT_TREES_PS_BUF];
+#if NFS_GAME == NFS_GAME_MW
+        if (samples) tree_sample_draw(1, geometry);
+        else if (!baseline_encoder || tree_exact_batch != 2) geometry();
+        if (baseline_encoder) {
+            id<MTLRenderCommandEncoder> candidate_encoder = enc;
+            enc = baseline_encoder;
+            [enc setRenderPipelineState:trees_now.fringe_base];
+            [enc setDepthStencilState:depth_state_for(lr)];
+            [enc setFragmentBytes:&pa length:sizeof pa atIndex:3];
+            [enc setFragmentBytes:k1 length:sizeof k1 atIndex:MAT_TREES_PS_BUF];
+            geometry();
+            enc = candidate_encoder;
+        }
+#else
         geometry();
+#endif
     }
     memset(&eb, 0, sizeof eb);           // host pipeline must not leak through the D3D binding cache
     if (!ssao_replay) { ssao_tree_fringe=blended;mat_trees_emit(blended); }
@@ -3742,7 +4406,7 @@ static id<MTLTexture> bone_tex(uint32_t guest, int cube) {
 }
 static void bone_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions *po,
                          const DrawAttr *attr, int nattr, const uint32_t *strides, uint32_t streams, int need_zero,
-                         uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds) {
+                         uint64_t pc_key, id<MTLTexture> rt, id<MTLTexture> ds, id<MTLTexture> gbuffer, int side) {
     bone_now.pso = nil;
     Obj *c1 = obj(dev.tex[1]);
     if (c1 && c1->kind == K_CUBE) mat_bone_car_cube(dev.tex[1]);   // the car env map, for the X360 worldbone's ENVIROMAP
@@ -3756,11 +4420,11 @@ static void bone_prepare(Obj *vs, Obj *ps, const SmOptions *vo, const SmOptions 
     ShaderEntry *v = get_shader_variant(vs, vo, MAT_VARIANT_BONE), *p = get_shader_variant(ps, po, MAT_VARIANT_BONE);
     if (__atomic_load_n(&v->pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->pending, __ATOMIC_ACQUIRE) || !v->ok || !p->ok) { mat_bone_skip(skip); return; }
     bone_now.pso = host_material_pipeline(v, p, attr, nattr, strides, streams, need_zero, pc_key, rt, ds,
-                                          &bone_pipeline_errors, mat_bone_failure, "arrestnm", 0, 0);
+                                          &bone_pipeline_errors, mat_bone_failure, "arrestnm", 0, 0, gbuffer, side);
     if (!bone_now.pso) { mat_bone_skip(BONE_PIPELINE); return; }
     bone_now.tex[0] = bone_tex(tex[0], 0); bone_now.tex[1] = bone_tex(tex[1], 0); bone_now.tex[2] = bone_tex(tex[2], 1);
 }
-static int bone_emit(void (^geometry)(void)) {
+static int bone_emit(void (^ __unsafe_unretained NS_NOESCAPE geometry)(void)) {
     if (!bone_now.pso) return 0;
     [enc setRenderPipelineState:bone_now.pso];
     [enc setVertexBytes:bone_now.k length:sizeof bone_now.k atIndex:MAT_BONE_VS_BUF];
@@ -3774,7 +4438,9 @@ static int bone_emit(void (^geometry)(void)) {
 }
 // ---------------- End X360 arrest worldbone ----------------
 static int headlight_receiver_encoding;
-static void material_emit(GrassDraw *g, WaterDraw *w, AuxDraw *a, const RTSceneDraw *rt1, void (^geometry)(void)) {
+// The caller's stack block is live through every material variant's synchronous draw.
+static void material_emit(GrassDraw *g, WaterDraw *w, AuxDraw *a, const RTSceneDraw *rt1,
+                          void (^ __unsafe_unretained NS_NOESCAPE geometry)(void)) {
     if(headlights_casting()){geometry();headlights_drawn(0);return;}
     if(headlight_receiver_encoding)headlights_drawn(1);
     if (ssao_replay) { if (!trees_emit(geometry)) geometry();return; }
@@ -3876,9 +4542,59 @@ static id<MTLRenderPipelineState> motion_object_pipeline(const ShaderEntry *v,co
     if(result)map_put(&cache,key,result);return result;
 }
 
+static MTLRenderPipelineDescriptor *draw_pipeline_descriptor(id<MTLFunction> vertex, id<MTLFunction> fragment,
+        const DrawAttr *attr, int nattr, const uint32_t *strides, uint32_t used_streams, int need_zero,
+        id<MTLTexture> rt0, id<MTLTexture> dst, const uint32_t *rs, int blend, int a2c) {
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+    for (int k = 0; k < nattr; ++k) {
+        MTLVertexAttributeDescriptor *a = vd.attributes[attr[k].reg];
+        int ai, au;
+        a.format = attr[k].zero ? MTLVertexFormatFloat4 : vfmt(attr[k].fmt_type, &ai, &au);
+        a.offset = attr[k].offset;
+        a.bufferIndex = attr[k].buf;
+    }
+    for (int s = 0; s < 16; ++s)
+        if (used_streams & (1u << s)) { vd.layouts[s].stride = strides[s]; vd.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex; }
+    if (need_zero) { vd.layouts[30].stride = 16; vd.layouts[30].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[30].stepRate = 0; }
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = vertex;
+    pd.fragmentFunction = fragment;
+    pd.vertexDescriptor = vd;
+    pd.rasterSampleCount = rt0.sampleCount;
+    pd.alphaToCoverageEnabled = a2c;
+    pd.colorAttachments[0].pixelFormat = rt0.pixelFormat;
+    MTLColorWriteMask wm = 0;
+    if (rs[168] & 1) wm |= MTLColorWriteMaskRed;
+    if (rs[168] & 2) wm |= MTLColorWriteMaskGreen;
+    if (rs[168] & 4) wm |= MTLColorWriteMaskBlue;
+    if (rs[168] & 8) wm |= MTLColorWriteMaskAlpha;
+    pd.colorAttachments[0].writeMask = wm;
+    if (blend) {
+        pd.colorAttachments[0].blendingEnabled = YES;
+        pd.colorAttachments[0].sourceRGBBlendFactor = blend_factor(rs[19]);
+        pd.colorAttachments[0].destinationRGBBlendFactor = blend_factor(rs[20]);
+        pd.colorAttachments[0].rgbBlendOperation = blend_op(rs[171]);
+        int sep = rs[206] != 0;
+        pd.colorAttachments[0].sourceAlphaBlendFactor = blend_factor(sep ? rs[207] : rs[19]);
+        pd.colorAttachments[0].destinationAlphaBlendFactor = blend_factor(sep ? rs[208] : rs[20]);
+        pd.colorAttachments[0].alphaBlendOperation = blend_op(sep ? rs[209] : rs[171]);
+    }
+    if (dst) { pd.depthAttachmentPixelFormat = dst.pixelFormat; pd.stencilAttachmentPixelFormat = dst.pixelFormat==MTLPixelFormatDepth32Float_Stencil8?dst.pixelFormat:MTLPixelFormatInvalid; }
+    return pd;
+}
+
+#if NFS_GAME == NFS_GAME_PRIVATE
+#include "carbon_post_replay.h"
+#endif
+
 static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_vertex, uint32_t min_index, uint32_t num_vertices,
                       uint32_t start, uint32_t up_vertices, uint32_t up_stride, uint32_t up_indices, uint32_t up_index_fmt) {
     if (!mtl || !prims) return;
+#if NFS_GAME == NFS_GAME_MW
+    int car_shadow_draw = car_shadow_enabled && decal_depth_car_shadow(dev.tex[0]);
+    int car_shadow = car_shadow_draw ? car_shadow_mode() : 0;
+    if (car_shadow < 0) return;
+#endif
     if (dev.rs[7] && dev.rs[14]) {
         if(soft_depth_valid && soft_depth_frame==frame_serial && soft_depth==ad_rt.tex && surface_rt(dev.ds)==&ad_rt)end_pass();
         soft_depth_valid = 0;
@@ -3986,7 +4702,7 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         if(!headlight && headlights_casting())return;
         if(headlight) {
             ShaderEntry *hv=get_shader_variant(vs,&vo,vse->variant|headlight);
-            ShaderEntry *hp=headlight==HL_RECEIVER?get_shader_variant(ps,&po,pse->variant|headlight):pse;
+            ShaderEntry *hp=headlight!=HL_CASTER?get_shader_variant(ps,&po,pse->variant|headlight):pse;
             if(!__atomic_load_n(&hv->pending,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&hp->pending,__ATOMIC_ACQUIRE)&&hv->ok&&hp->ok) {
                 vse=hv;pse=hp;
             } else { headlights_missed();if(headlight==HL_CASTER)return;headlight=0; }
@@ -4058,19 +4774,66 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
             rs[7]=rs[14]=rs[52]=0;rs[168]=15;rs[206]=1;rs[207]=rs[20]==6?2:1;rs[208]=rs[20]==6?6:2;rs[209]=1;
         }
     }
+#if NFS_GAME == NFS_GAME_PRIVATE
+    float bounce_fill[10][4];
+    extern int carbon_bounce_fill(const float full[10][4],float fill[10][4]);
+#endif
+    ShaderEntry *bounce_base_v=vse, *bounce_base_p=pse;
+    if (vse->bounce_kind && pse->bounce_kind && real_material!=MAT_VARIANT_REAL_GLASS &&
+        !blend && type>=4 && rs[7] && (rs[14] || rs[23]==3) && !ssao_replay && !lamp_replay && !late_draw &&
+        !headlights_casting() && !q_active && rt_bounce_receiver_ready()) {
+        unsigned kind=pse->bounce_kind;
+        unsigned vertex_kind=kind==RT_BOUNCE_ROAD ? RT_BOUNCE_WORLD : kind;
+        if (vertex_kind==vse->bounce_kind
+#if NFS_GAME == NFS_GAME_PRIVATE
+            && (kind!=RT_BOUNCE_CAR || carbon_bounce_fill(dev.vsc,bounce_fill))
+#endif
+            ) {
+            ShaderEntry *bv=get_shader_variant(vs,&vo,vse->variant|(vertex_kind<<RT_BOUNCE_VARIANT_SHIFT));
+            ShaderEntry *bp=get_shader_variant(ps,&po,pse->variant|(kind<<RT_BOUNCE_VARIANT_SHIFT));
+            if (!__atomic_load_n(&bv->pending,__ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&bp->pending,__ATOMIC_ACQUIRE) && bv->ok && bp->ok) {
+                vse=bv;
+                pse=bp;
+                if (diag_on) rt_bounce_note_draw(kind);
+            }
+        }
+    }
     if (diag_on) { extern void mat_cardraw_note(const uint32_t *rs); mat_cardraw_note(rs); }
     if (diag_on && sign_diag_on && !ssao_replay && !lamp_replay)
         sign_diag_draw(vse->key, pse->key, type, prims, indexed, base_vertex, start, &vse->refl, &pse->refl);
     id<MTLFunction> sign_direct = (diag_on && sign_diag_on && !ssao_replay && !lamp_replay) ? sign_diag_direct(pse->key, pse->mat ? NULL : pse->refl.msl) : nil;
     // Off: one integer request test; no temporal resources or shader bindings.
-    if (temporal_state_requested) temporal_render_scene(rt0,dst,frame_serial,dev.viewport,
+    if (temporal_state_requested && !render_gbuffer_on) temporal_render_scene(rt0,dst,frame_serial,dev.viewport,
         !ssao_replay && !lamp_replay && !q_active && rs[7] &&
         rt0==(bb_rt.ms?bb_rt.ms:bb_rt.tex) && dst==(ad_rt.ms?ad_rt.ms:ad_rt.tex));
+    id<MTLTexture> gbuffer = nil;
+    if (render_gbuffer_on && !ssao_replay && !lamp_replay && !late_draw && !headlights_casting()) {
+        gbuffer = gbuffer_for_target(rt0, dst);
+        if (enc && gbuffer != gbuffer_encoder_texture) pass_dirty = 1;
+    }
+    int requested_side = gbuffer ? (sign_direct ? GBUFFER_PRESERVE : render_gbuffer_draw_mode(rs, type)) : 0;
+    int side = gbuffer_ready(vse,pse,gbuffer,requested_side);
+    id<MTLFunction> car_fragment = nil;
+#if NFS_GAME == NFS_GAME_MW
+    CarShadowParams car_params;
+    static int car_pipeline_failed;
+    if (car_shadow_draw && !car_pipeline_failed && !sign_direct && !ssao_replay && !lamp_replay && !late_draw &&
+        rs[7] && !rs[14] && blend && rs[19] == 5 && rs[20] == 6 && side <= GBUFFER_PRESERVE) {
+        id<MTLFunction> fragment = pipeline_car_contact_fragment(pse->key);
+        if (!fragment) fragment = car_shadow_fragment(pse->key,pse->refl.msl,pse->mat,pse->variant);
+        RTSceneDraw strip = {.type=type,.prims=prims,.start=start,.base_vertex=base_vertex,.indexed=indexed,
+            .up_vertices=up_vertices,.up_stride=up_stride,.up_indices=up_indices,.up_index_fmt=up_index_fmt,
+            .elements=(const RTSceneElement *)el,.element_count=(unsigned)nel};
+        if (car_shadow && fragment && car_shadow_params(&car_params,car_shadow,&strip)) car_fragment = fragment;
+    }
+#endif
     int a2c = alpha_to_coverage_draw(rs, (unsigned)rt0.sampleCount, blend);
     struct { uint64_t ps, vs; uint32_t fmts[4], bstate[8]; } pk = {pse->key, vse->key,
         {(uint32_t)rt0.pixelFormat, dst ? (uint32_t)dst.pixelFormat : 0, rs[168] & 15, (uint32_t)rt0.sampleCount},
-        {(uint32_t)(blend | (a2c << 1)), rs[19], rs[20], rs[171], rs[206], rs[207], rs[208], rs[209]}};
+        {(uint32_t)(blend | (a2c << 1) | (side << 2)), rs[19], rs[20], rs[171], rs[206], rs[207], rs[208], rs[209]}};
     if (sign_direct) pk.ps ^= 0x5349474E44495245ull;
+    if (car_fragment) pk.ps ^= 0x434152534841444full;
     _Static_assert(sizeof pk == 64, "pipeline key bytes must have no padding");
     static typeof(pk) last_pk;
     static uint64_t last_pk_vkey, last_pkey;
@@ -4079,46 +4842,48 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     if (have_pk && last_pk_vkey == vkey && !memcmp(&pk, &last_pk, sizeof pk)) pkey = last_pkey;
     else { pkey = fnv(&pk, sizeof pk, vkey); last_pk = pk; last_pk_vkey = vkey; last_pkey = pkey; have_pk = 1; }
     id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)map_get(&pipelines, pkey);
+    if (side >= GBUFFER_INVALIDATE && map_get(&gbuffer_fallbacks,pkey))
+        render_gbuffer_incomplete(gbuffer);
     if (!pso) {
-        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-        for (int k = 0; k < nattr; ++k) {
-            MTLVertexAttributeDescriptor *a = vd.attributes[attr[k].reg];
-            int ai, au;
-            a.format = attr[k].zero ? MTLVertexFormatFloat4 : vfmt(attr[k].fmt_type, &ai, &au);
-            a.offset = attr[k].offset;
-            a.bufferIndex = attr[k].buf;
-        }
-        for (int s = 0; s < 16; ++s)
-            if (used_streams & (1u << s)) { vd.layouts[s].stride = strides[s]; vd.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex; }
-        if (need_zero) { vd.layouts[30].stride = 16; vd.layouts[30].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[30].stepRate = 0; }
-        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = vse->fn;
-        pd.fragmentFunction = sign_direct ?: pse->fn;
-        pd.vertexDescriptor = vd;
-        pd.rasterSampleCount = rt0.sampleCount;
-        pd.alphaToCoverageEnabled = a2c;
-        pd.colorAttachments[0].pixelFormat = rt0.pixelFormat;
-        MTLColorWriteMask wm = 0;
-        if (rs[168] & 1) wm |= MTLColorWriteMaskRed;
-        if (rs[168] & 2) wm |= MTLColorWriteMaskGreen;
-        if (rs[168] & 4) wm |= MTLColorWriteMaskBlue;
-        if (rs[168] & 8) wm |= MTLColorWriteMaskAlpha;
-        pd.colorAttachments[0].writeMask = wm;
-        if (blend) {
-            pd.colorAttachments[0].blendingEnabled = YES;
-            pd.colorAttachments[0].sourceRGBBlendFactor = blend_factor(rs[19]);
-            pd.colorAttachments[0].destinationRGBBlendFactor = blend_factor(rs[20]);
-            pd.colorAttachments[0].rgbBlendOperation = blend_op(rs[171]);
-            int sep = rs[206] != 0;
-            pd.colorAttachments[0].sourceAlphaBlendFactor = blend_factor(sep ? rs[207] : rs[19]);
-            pd.colorAttachments[0].destinationAlphaBlendFactor = blend_factor(sep ? rs[208] : rs[20]);
-            pd.colorAttachments[0].alphaBlendOperation = blend_op(sep ? rs[209] : rs[171]);
-        }
-        if (dst) { pd.depthAttachmentPixelFormat = dst.pixelFormat; pd.stencilAttachmentPixelFormat = dst.pixelFormat==MTLPixelFormatDepth32Float_Stencil8?dst.pixelFormat:MTLPixelFormatInvalid; }
-        if (diag_on && sign_diag_on && !ssao_replay && !lamp_replay) sign_diag_pipeline(pkey, pd, pse->mat ? NULL : pse->refl.msl);
+        MTLRenderPipelineDescriptor *pd = draw_pipeline_descriptor(vse->fn, car_fragment ?: sign_direct ?: pse->fn,
+            attr, nattr, strides, used_streams, need_zero, rt0, dst, rs, blend, a2c);
+        gbuffer_pipeline(pd, vse, pse, side);
+        if (diag_on && sign_diag_on && !side && !ssao_replay && !lamp_replay) sign_diag_pipeline(pkey, pd, pse->mat ? NULL : pse->refl.msl);
         NSError *err = nil;
         uint64_t t0 = host_ticks();
-        pso = pipeline_cached(pd, vse->key, pk.ps, ssao_replay ? "ao" : "draw", &err);
+#if NFS_GAME == NFS_GAME_MW
+        if (car_fragment) pso = pipeline_cached_car_contact(pd, vse->key, pse->key, side, &err);
+        else
+#endif
+        if (side && !sign_direct) pso = pipeline_cached_gbuffer(pd, vse->key, pse->key, side, "gbuffer draw", &err);
+        else if (side) pso = pipeline_build(pd, "gbuffer draw", &err);
+        else pso = pipeline_cached(pd, vse->key, pk.ps, ssao_replay ? "ao" : "draw", &err);
+#if NFS_GAME == NFS_GAME_MW
+        if (!pso && car_fragment) {
+            fprintf(stderr,"ray car contact pipeline: %s\n",err.localizedDescription.UTF8String);
+            car_pipeline_failed = 1;
+            car_fragment = nil;
+            pd.fragmentFunction = pse->fn;
+            pso = side ? pipeline_cached_gbuffer(pd,vse->key,pse->key,side,"gbuffer draw",&err) :
+                        pipeline_cached(pd,vse->key,pse->key,"draw",&err);
+        }
+#endif
+        if (!pso && side >= GBUFFER_INVALIDATE) {
+            map_put(&gbuffer_fallbacks,pkey,@YES);
+            render_gbuffer_incomplete(gbuffer);
+            pd.vertexFunction = vse->fn; pd.fragmentFunction = pse->fn;
+            render_gbuffer_formats(pd, GBUFFER_PRESERVE);
+            pso = pipeline_cached_gbuffer(pd, vse->key, pse->key, GBUFFER_PRESERVE, "gbuffer fallback", &err);
+        }
+        if (!pso && (pse->variant&RT_BOUNCE_VARIANTS)) {
+            pd.vertexFunction=bounce_base_v->fn;
+            pd.fragmentFunction=bounce_base_p->fn;
+            if (side) {
+                render_gbuffer_incomplete(gbuffer);
+                render_gbuffer_formats(pd,GBUFFER_PRESERVE);
+            }
+            pso=pipeline_build(pd,"diffuse probe fallback",&err);
+        }
         uint64_t dt = host_ticks() - t0;
 
         if (diag_on && dt > 20000000ull) {
@@ -4140,20 +4905,24 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
 
     if (diag_on && !ssao_replay && !lamp_replay && underglow_render_observing())
         underglow_scene_mesh(el, nel, type, prims, indexed, base_vertex, start, up_vertices, &vse->refl, ps->tokens_hash);
+    unsigned surface_beam=0;
+#if NFS_GAME == NFS_GAME_MW
+    if(headlights_night_enabled())surface_beam=headlight;
+#endif
     GrassDraw grass={0};
-    if (!ssao_replay && !headlights_casting()) grass_prepare(&grass, vs, ps, &vo, &po, vse, pse, attr, nattr, strides, used_streams, need_zero, vkey, rt0, dst);
-    WaterDraw water = ssao_replay || headlights_casting() ? (WaterDraw){0} : water_prepare(vs, ps, &vo, &po, vse, attr, nattr, strides, used_streams, need_zero, pkey, rt0, dst);
-    AuxDraw aux = ssao_replay || headlights_casting() ? (AuxDraw){0} : aux_prepare(vs, ps, &vo, &po, vse, attr, nattr, strides, used_streams, need_zero, vkey, rt0, dst);
-    if (!ssao_replay && !headlights_casting()) glass_prepare(vs, ps, &vo, &po, vse, pse, attr, nattr, strides, used_streams, need_zero, pkey, rt0, dst);
-    if(!headlights_casting()) trees_prepare(vs, ps, &vo, &po, vse, attr, nattr, strides, used_streams, need_zero, pkey, rt0, dst);
-    if (!ssao_replay && !headlights_casting()) bone_prepare(vs, ps, &vo, &po, attr, nattr, strides, used_streams, need_zero, pkey, rt0, dst);
+    if (!ssao_replay && !headlights_casting()) grass_prepare(&grass, vs, ps, &vo, &po, vse, pse, surface_beam, attr, nattr, strides, used_streams, need_zero, vkey, rt0, dst, gbuffer, requested_side);
+    WaterDraw water = ssao_replay || headlights_casting() ? (WaterDraw){0} : water_prepare(vs, ps, &vo, &po, vse, attr, nattr, strides, used_streams, need_zero, pkey, rt0, dst, gbuffer, requested_side);
+    AuxDraw aux = ssao_replay || headlights_casting() ? (AuxDraw){0} : aux_prepare(vs, ps, &vo, &po, vse, attr, nattr, strides, used_streams, need_zero, vkey, rt0, dst, side);
+    if (!ssao_replay && !headlights_casting()) glass_prepare(vs, ps, &vo, &po, vse, pse, surface_beam, attr, nattr, strides, used_streams, need_zero, pkey, rt0, dst, gbuffer, requested_side);
+    if(!headlights_casting()) trees_prepare(vs, ps, &vo, &po, vse, surface_beam, attr, nattr, strides, used_streams, need_zero, pkey, rt0, dst, gbuffer, requested_side);
+    if (!ssao_replay && !headlights_casting()) bone_prepare(vs, ps, &vo, &po, attr, nattr, strides, used_streams, need_zero, pkey, rt0, dst, gbuffer, requested_side);
     id<MTLRenderPipelineState> proof_original = nil;
     id<MTLRenderPipelineState> proof_reference = nil;
-    if (diag_on && smoke_draw && postfx_look_variant("softon")) {
+    if (diag_on && smoke_draw && !side && postfx_look_variant("softon")) {
         static unsigned reports;
         if (reports++ < 4) diag_event("soft smoke proof: flags %d stencil %u ops %u/%u/%u mask %u", soft_smoke_diag_enabled(), rs[52],rs[53],rs[54],rs[55],rs[168]);
     }
-    if (diag_on && smoke_draw && !late_draw && soft_smoke_diag_enabled() && postfx_look_variant("softon") &&
+    if (diag_on && smoke_draw && !side && !late_draw && soft_smoke_diag_enabled() && postfx_look_variant("softon") &&
         (!rs[52] || !rs[59] || (rs[53]==1 && rs[54]==1 && rs[55]==1 && (!rs[185] || (rs[186]==1 && rs[187]==1 && rs[188]==1))))) {
         ShaderEntry *copy=get_shader_variant(ps,&po,MAT_VARIANT_SOFT_SMOKE);
         if(!__atomic_load_n(&copy->pending, __ATOMIC_ACQUIRE)&&copy->ok){
@@ -4163,16 +4932,56 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
                 soft_proof_reference_depth=soft_depth;soft_depth=saved;
             }
             proof_reference=host_material_pipeline(vse,copy,attr,nattr,strides,used_streams,need_zero,pkey,rt0,dst,
-                &soft_proof_errors,soft_proof_failure,"soft smoke proof reference",0,0);
+                &soft_proof_errors,soft_proof_failure,"soft smoke proof reference",0,0,nil,0);
         }
     }
     if (proof_reference && soft_proof_begin(rt0, dst))
         proof_original = host_material_pipeline(vse, smoke_original, attr, nattr, strides, used_streams, need_zero, pkey, rt0, dst,
-            &soft_proof_errors, soft_proof_failure, "soft smoke proof original", 0, 0);
+            &soft_proof_errors, soft_proof_failure, "soft smoke proof original", 0, 0, nil, 0);
     if (gpt_on == 2 && gpt_split_due()) pass_dirty = 1;     // BOOT_DIAG_GPUPASS=2: a sampled frame splits passes every N draws
+#if NFS_GAME == NFS_GAME_PRIVATE
+    CarbonPostEncoder *post_capture = nil;
+    id<MTLTexture> post_references[2] = {nil, nil};
+    if (carbon_post_replay_on && !lamp_replay && !ssao_replay && !q_active && !side && !late_draw && !dev.rt[1] && !dev.rt[2] && !dev.rt[3]) {
+        const char *name = carbon_post_effect();
+        unsigned checkpoint = name ? carbon_post_frame() : 0;
+        if (checkpoint) {
+            post_capture = carbon_post_begin(checkpoint, name, rt0, pso, post_references);
+            if (post_capture) carbon_post_draw_state(post_capture->capture, vs, ps, vse, pse, attr, nattr, strides, used_streams,
+                type, prims, indexed, base_vertex, min_index, num_vertices, start, up_vertices, up_stride, up_indices, up_index_fmt, ff);
+        }
+    }
+#endif
+#if NFS_GAME == NFS_GAME_MW
+    int car_role = 0;
+    if (!ssao_replay && !lamp_replay) {
+        // The motion tee of a moving part forwards depth and stencil state to the scene encoder alone.
+        int plain = !late_draw && !proof_original && !headlights_casting() && !(diag_on && sign_diag_on) && dst;
+        if (rs[52]) car_defer_clean_frame = 0;
+        int strip = car_fragment && plain && car_defer_clean_frame == frame_serial && car_defer_clean == dst &&
+            !car_shadow_direct();
+        car_role = car_shadow_defer_step(strip, rs, blend, car_defer_enc ? car_defer_write : rs[168]);
+        if (car_role == CAR_DEFER_COVER && !plain) car_role = CAR_DEFER_FLUSH;
+        if (car_role == CAR_DEFER_FLUSH) { car_defer_flush(); car_role = 0; }
+    }
+#endif
     soft_smoke_encoding = smoke_draw && !late_draw;
     begin_pass();
     soft_smoke_encoding = 0;
+#if NFS_GAME == NFS_GAME_MW
+    id<MTLRenderCommandEncoder> tree_scene_encoder = nil;
+    if (!ssao_replay && !lamp_replay) {
+        int with_depth = trees_now.depth && trees_now.equal;
+        int comparison = diag_on && trees_now.fringe_base ? tree_frame_comparison() : 0;
+        if ((with_depth || (comparison && trees_now.pso1 != trees_now.fringe_base)) &&
+            !proof_original && !late_draw && !sign_diag_on && !headlights_casting() &&
+            !(temporal_state_requested && temporal_draw_target && temporal_pose_draw(temporal_draw_view)))
+            tree_scene_encoder = tree_batch_begin(comparison, with_depth);
+        if (!tree_scene_encoder && tree_batch_count) render_tree_batch_flush();
+        if (tree_scene_encoder && car_defer_enc) { car_defer_flush(); car_role = 0; }   // a batched tree sets its own depth state
+    }
+    if (car_role == CAR_DEFER_COVER && !car_defer_enc) car_role = 0;   // nothing waits (any more: the pass changed)
+#endif
     id<MTLRenderCommandEncoder> proof_real = enc;
     SoftSmokeTee *proof_tee = nil;
     id late_record=nil;
@@ -4188,8 +4997,19 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         proof_tee->lists=@[rt_render_list_new(),rt_render_list_new(),rt_render_list_new(),rt_render_list_new(),rt_render_list_new()];
         enc=(id<MTLRenderCommandEncoder>)proof_tee;memset(&eb,0,sizeof eb);
     }
+#if NFS_GAME == NFS_GAME_MW
+    id<MTLRenderCommandEncoder> car_real = nil;
+    if (car_role == CAR_DEFER_STRIP) {
+        if (!car_defer_enc) {
+            car_defer_enc = enc; car_defer_list = rt_render_list_new(); car_defer_write = rs[168];
+            car_defer_strips = car_defer_covers = 0;
+        }
+        ++car_defer_strips;
+        car_real = enc; enc = (id<MTLRenderCommandEncoder>)car_defer_list; memset(&eb, 0, sizeof eb);
+    } else if (car_role == CAR_DEFER_COVER) ++car_defer_covers;
+#endif
     id<MTLRenderCommandEncoder> sign_real = enc, sign_tee = nil;
-    if (diag_on && sign_diag_on && sign_diag_active() && !ssao_replay && !lamp_replay && !proof_tee && !late_draw) {
+    if (diag_on && sign_diag_on && sign_diag_active() && !side && !ssao_replay && !lamp_replay && !proof_tee && !late_draw) {
         uint32_t sr[256]; memcpy(sr, rs, sizeof sr); sr[14] = sr[59] = 0; if (sr[23] == 2) sr[23] = 4;
         id<MTLRenderCommandEncoder> proxy = sign_diag_tee(enc, pkey, rt0, dst, depth_state_for(sr));
         if (proxy != enc) { sign_tee = proxy; enc = proxy; memset(&eb, 0, sizeof eb); }
@@ -4208,6 +5028,13 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
             if(motion){enc=motion_tee=temporal_render_record(enc,temporal_draw_target,temporal_draw_view,motion,&aux);memset(&eb,0,sizeof eb);}
         }
     }
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (post_capture) {
+        post_capture->live = enc;
+        enc = (id<MTLRenderCommandEncoder>)post_capture;
+        memset(&eb, 0, sizeof eb);
+    }
+#endif
     @try {
     if (gpt_on == 2 && !soft_smoke_cost_enabled()) {
         extern char diag_fx_pass[];
@@ -4217,7 +5044,7 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     }
     if (eb.pso != (__bridge void *)pso) { [enc setRenderPipelineState:pso]; eb.pso = (__bridge void *)pso; }
     if (hdrclip_on) hdrclip_bind(enc, !lamp_replay && !ssao_replay && surface_rt(dev.rt[0])==&bb_rt ? HC_WORLD:HC_OTHER);
-    if(float_scene_on){unsigned store=float_scene_store_policy(rt0.pixelFormat,dev.rt[0]);[enc setFragmentBytes:&store length:sizeof store atIndex:27];}
+    if(hdrclip_float_store_active()){unsigned store=float_scene_store_policy(rt0.pixelFormat,dev.rt[0]);[enc setFragmentBytes:&store length:sizeof store atIndex:27];}
     id<MTLDepthStencilState> dss = headlights_casting()?depth_state_for(rs):depth_state();
     if(late_draw)dss=depth_state_for(rs);
     if (lamp_replay || ssao_replay) {
@@ -4226,8 +5053,15 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         dss = depth_state_for(lr);   // no second depth/stencil write
     }
     if (mf_active && mf_nodepth) { uint32_t lr[256]; memcpy(lr, rs, sizeof lr); lr[7] = 0; dss = depth_state_for(lr); ++mfs[1].zoff; }
+    uint32_t stencil_ref = rs[57] & 255;
+#if NFS_GAME == NFS_GAME_MW
+    if (car_role) {
+        uint32_t lr[256]; memcpy(lr, rs, sizeof lr); car_shadow_defer_states(lr, car_role);
+        dss = depth_state_for(lr); stencil_ref = lr[57];
+    }
+#endif
     if (eb.dss != (__bridge void *)dss) { [enc setDepthStencilState:dss]; eb.dss = (__bridge void *)dss; }
-    if (!(eb.have & EB_STENCILREF) || eb.stencil_ref != (rs[57] & 255)) { [enc setStencilReferenceValue:rs[57] & 255]; eb.stencil_ref = rs[57] & 255; eb.have |= EB_STENCILREF; }
+    if (!(eb.have & EB_STENCILREF) || eb.stencil_ref != stencil_ref) { [enc setStencilReferenceValue:stencil_ref]; eb.stencil_ref = stencil_ref; eb.have |= EB_STENCILREF; }
     uint32_t cull = rs[22];
     if (!(eb.have & EB_CULL) || eb.cull != cull) {
         if (!(eb.have & EB_CULL)) [enc setFrontFacingWinding:MTLWindingClockwise];
@@ -4240,7 +5074,7 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
 #if NFS_GAME == NFS_GAME_PRIVATE
     vp = mirror_composite_viewport(vp, vs->tokens_hash);
 #endif
-    if(headlights_casting())vp=(MTLViewport){0,0,HL_MAP_SIZE,HL_MAP_SIZE,0,1};
+    if(headlights_casting())vp=(MTLViewport){0,0,rt0.width,rt0.height,0,1};
     if(ssao_replay&&!ssao_reference_record){vp.originX*=.5;vp.originY*=.5;vp.width*=.5;vp.height*=.5;}
     if (!(eb.have & EB_VIEWPORT) || memcmp(&eb.vp, &vp, sizeof vp)) { [enc setViewport:vp]; eb.vp = vp; eb.have |= EB_VIEWPORT; }
     NSUInteger scw = late_draw ? late_w : rt0.width, sch = late_draw ? late_h : rt0.height;
@@ -4255,6 +5089,27 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         if (x1 <= x0 || y1 <= y0) return;
         sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
     }
+#if NFS_GAME == NFS_GAME_PRIVATE
+    /* The matrix fits the 16:9 HUD, but off-canvas geometry still needs its
+       original screen-edge clip. Keep the guest scissor and split HUD bounds. */
+    extern int carbon_fe_scope;
+    extern float carbon_fe_ky(void);
+    extern int carbon_splithud_transform(float *);
+    bool hud_canvas_clip = false;
+    if (carbon_fe_scope && dev.rt[0] == dev.backbuffer &&
+        !dev.viewport[0] && !dev.viewport[1] && dev.viewport[2] == scw && dev.viewport[3] == sch &&
+        9 * scw < 16 * sch && carbon_fe_ky() < 1.0f) {
+        float split[4];
+        if (!carbon_splithud_transform(split)) {
+            NSUInteger inset = (16 * sch - 9 * scw + 31) / 32;
+            NSUInteger bottom = MIN(sc.y + sc.height, sch - inset);
+            sc.y = MAX(sc.y, inset);
+            if (bottom <= sc.y) return;
+            sc.height = bottom - sc.y;
+            hud_canvas_clip = true;
+        }
+    }
+#endif
     if (!(eb.have & EB_SCISSOR) || memcmp(&eb.sc, &sc, sizeof sc)) { [enc setScissorRect:sc]; eb.sc = sc; eb.have |= EB_SCISSOR; }
     if (!(eb.have & EB_BIAS) || eb.bias != rs[195] || eb.slope != rs[175] ||
         eb.decal_back != decal_depth_tagged(dev.tex[0])) {   // decal_depth.m: glow behind a sign
@@ -4275,11 +5130,16 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         eb.blend_color = b; eb.have |= EB_BLENDC;
     }
 
-    if(headlight)headlights_bind(enc,&headlight_constants,headlight==HL_RECEIVER);
-    headlight_receiver_encoding=headlight==HL_RECEIVER;
+    if(headlight)headlights_bind(enc,&headlight_constants,headlight!=HL_CASTER);
+#if NFS_GAME == NFS_GAME_MW
+    if (car_fragment) car_shadow_bind(enc,&car_params);
+#endif
+    headlight_receiver_encoding=headlight && headlight!=HL_CASTER;
     // constants: float constants go through the upload ring, only the registers the shader reads, and only when
     // they changed since the last upload; small arrays and the aux blocks are set when they differ from the bound ones
-    if (!bind_floats(0, ff ? ff_vsc[0] : dev.vsc[0], ff ? 0 : dev.ver_vsc, vse->refl.float_rel ? 256 : vse->refl.float_max, 256) ||
+    // night_barrier.h: a self-lit barrier keeps its authored light at night (version 0: uploaded for this draw only)
+    const float *barrier_vsc = ff ? NULL : night_barrier_constants(dev.tex[0], vse->refl.constants, vse->refl.n_constants, dev.vsc);
+    if (!bind_floats(0, ff ? ff_vsc[0] : barrier_vsc ? barrier_vsc : dev.vsc[0], ff || barrier_vsc ? 0 : dev.ver_vsc, vse->refl.float_rel ? 256 : vse->refl.float_max, 256) ||
         !bind_floats(1, ff ? ff_psc[0] : dev.psc[0], ff ? 0 : dev.ver_psc, pse->refl.float_rel ? 256 : pse->refl.float_max, 224)) return;
     if (!(eb.have & EB_VSI) || eb.ver_vsi != dev.ver_vsi) { [enc setVertexBytes:dev.vsi length:sizeof dev.vsi atIndex:17]; eb.ver_vsi = dev.ver_vsi; eb.have |= EB_VSI; }
     if (!(eb.have & EB_VSB) || eb.ver_vsb != dev.ver_vsb) { [enc setVertexBytes:dev.vsb length:sizeof dev.vsb atIndex:18]; eb.ver_vsb = dev.ver_vsb; eb.have |= EB_VSB; }
@@ -4292,6 +5152,20 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     if (enc_ms[0] && enc_ms[0]->resolve_pass) va.pos_fixup[0] = va.pos_fixup[1] = 0;
     memcpy(&va.point_size, &rs[154], 4);
     if (!(eb.have & EB_VSAUX) || memcmp(&eb.va, &va, sizeof va)) { [enc setVertexBytes:&va length:sizeof va atIndex:19]; eb.va = va; eb.have |= EB_VSAUX; }
+    if ((pse->variant&RT_BOUNCE_VARIANTS) && !sign_direct) {
+        if (!(eb.have&EB_BOUNCE) || memcmp(eb.bounce_rect,dev.viewport,sizeof eb.bounce_rect) ||
+            memcmp(eb.bounce_raster,va.pos_fixup,sizeof eb.bounce_raster)) {
+            rt_bounce_bind(enc,va.pos_fixup);
+            memcpy(eb.bounce_rect,dev.viewport,sizeof eb.bounce_rect);
+            memcpy(eb.bounce_raster,va.pos_fixup,sizeof eb.bounce_raster);
+            eb.have|=EB_BOUNCE;
+        }
+#if NFS_GAME == NFS_GAME_PRIVATE
+        if ((vse->variant&RT_BOUNCE_VARIANTS)==(RT_BOUNCE_CAR<<RT_BOUNCE_VARIANT_SHIFT))
+            [enc setVertexBytes:bounce_fill length:sizeof bounce_fill atIndex:26];
+#endif
+    }
+    if (requested_side == GBUFFER_SURFACE) render_gbuffer_bind(enc, gbuffer, &va, &vse->refl, requested_side);
     SmPSAux pa;
     memset(&pa, 0, sizeof pa);
     pa.alpha_func = rs[15] ? rs[25] : 0;
@@ -4398,7 +5272,8 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     if (pse->mat && mat_extra_texture(pse->mat) == MAT_TEX_RIPPLES) {   // materials.m: the X360 rain ripple frames
         id<MTLTexture> tx = ripple_texture();
         if (eb.ftex[MAT_TEX_SLOT] != (__bridge void *)tx) { [enc setFragmentTexture:tx atIndex:MAT_TEX_SLOT]; eb.ftex[MAT_TEX_SLOT] = (__bridge void *)tx; }
-        if (pse->variant == MAT_VARIANT_RAIN_COVER || pse->variant == MAT_VARIANT_RAIN_COVER_FILM) {
+        unsigned material_variant=pse->variant&~RT_BOUNCE_VARIANTS;
+        if (material_variant == MAT_VARIANT_RAIN_COVER || material_variant == MAT_VARIANT_RAIN_COVER_FILM) {
             rain_cover_bind(enc, &vse->refl);
             eb.ftex[10] = NULL; // the next ordinary draw rebinds its own slot
         }
@@ -4462,6 +5337,9 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
             Obj *private_target=obj(dev.rt[0]);
             fprintf(df,"  PRIVATE target d3dfmt=%u metalfmt=%lu samples=%lu srgb_write=%u\n",
                     private_target?private_target->fmt:0,(unsigned long)rt0.pixelFormat,(unsigned long)rt0.sampleCount,dev.rs[194]);
+            if (hud_canvas_clip)
+                fprintf(df, "  PRIVATE HUD scissor: %lu,%lu %lux%lu\n",
+                        (unsigned long)sc.x, (unsigned long)sc.y, (unsigned long)sc.width, (unsigned long)sc.height);
             extern char diag_fx_pass[];
             if (up_vertices && up_stride == 24 && strstr(diag_fx_pass, "IDI_RVMPIP_FX/rvm/")) {
                 fprintf(df, "  RVM viewport: %.9g %.9g %.9g %.9g shader %016llX\n",
@@ -4586,14 +5464,8 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     static int nofast = -1;
     if (nofast < 0) nofast = getenv("BOOT_NOFAST") != NULL;
     if (!up_vertices && type != 6 && !nofast) {
-        int all_static = 1;
-        for (int s = 0; s < 16 && all_static; ++s)
-            if (used_streams & (1u << s)) { Obj *vb = obj(dev.stream[s]); if (!vb || (vb->usage & 0x200)) all_static = 0; }
         Obj *ib = indexed ? obj(dev.indices) : NULL;
-        if (indexed && (!ib || (ib->usage & 0x200))) all_static = 0;
-        if (all_static) {
-            for (int s = 0; s < 16; ++s)
-                if (used_streams & (1u << s)) bind_static_vertex_buffer((unsigned)s);
+        if ((!indexed || (ib && !(ib->usage & 0x200))) && bind_static_vertex_streams(used_streams)) {
             if (need_zero) [enc setVertexBuffer:zero_buf offset:0 atIndex:30];
 #if NFS_GAME == NFS_GAME_MW
             if (daynight_stream_wanted(dev.frames)) {
@@ -4719,6 +5591,14 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         }
     }
     } @finally {
+#if NFS_GAME == NFS_GAME_PRIVATE
+        if (post_capture) {
+            enc = post_capture->live;
+            carbon_post_finish(post_capture, rt0, dst, post_references, vs, ps, vse, pse, pkey,
+                               attr, nattr, strides, used_streams, need_zero, rs, blend, a2c);
+            memset(&eb, 0, sizeof eb);
+        }
+#endif
         if(motion_tee){enc=motion_real;memset(&eb,0,sizeof eb);}
         if (sign_tee) { enc = sign_real; sign_diag_replay(sign_tee); memset(&eb, 0, sizeof eb); }
         if(late_draw){
@@ -4736,8 +5616,54 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
             }
             memset(&eb,0,sizeof eb);
         }
+#if NFS_GAME == NFS_GAME_MW
+        if (car_real) { enc = car_real; memset(&eb, 0, sizeof eb); }
+        if (tree_scene_encoder) { enc = tree_scene_encoder; memset(&eb, 0, sizeof eb); }
+#endif
     }
 }
+
+#if NFS_GAME == NFS_GAME_MW
+int render_mw_world_resolve_enabled(void) {
+    if (!diag_on) return 1;
+    static int mode = -1;
+    if (mode < 0) {
+        const char *option = getenv("BOOT_DIAG_WORLD_RESOLVE");
+        mode = option && !strcmp(option, "reference") ? 1 : option && !strcmp(option, "alt") ? 2 : 0;
+    }
+    return mode != 1 && !(mode == 2 && (frame_serial / 240) % 2);
+}
+
+int render_mw_world_copy(uint32_t src, uint32_t dst) {
+    if (!mtl || src != dev.backbuffer || dst == src || float_scene_on || hdrclip_on ||
+        frame_clear.flags || !enc || enc_ms[0] != &bb_rt || !enc_resolve[0] || !bb_rt.stale ||
+        bb_rt.ms.sampleCount != 2 || bb_rt.ms.width != 3840 || bb_rt.ms.height != 2160 ||
+        bb_rt.tex.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+        !render_mw_world_resolve_enabled()) return 0;
+    Obj *surface = obj(dst);
+    if (!surface || surface->lockable_rt || !surface->parent) return 0;
+    NSUInteger level, slice;
+    id<MTLTexture> output = surface_target(dst, &level, &slice);
+    if (level || slice || output.parentTexture || output.textureType != MTLTextureType2D ||
+        output.sampleCount != 1 || output.mipmapLevelCount != 1 ||
+        output.width != bb_rt.ms.width || output.height != bb_rt.ms.height ||
+        output.pixelFormat != bb_rt.tex.pixelFormat ||
+        !(output.usage & MTLTextureUsageRenderTarget) ||
+        !rt_redirect_color_resolve(cmd, bb_rt.ms, bb_rt.tex, output)) return 0;
+    int compare = diag_on && postfx_look_variant("worldproof");
+    if (compare) rt_world_compare_resolve(cmd, bb_rt.tex);
+    msaa_resolve(&bb_rt);
+    if (compare) {
+        MTLRegion full = MTLRegionMake2D(0, 0, output.width, output.height);
+        blit_quad(bb_rt.tex, full, output, 0, 0, full, 0);
+        rt_world_compare_copy(cmd);
+    }
+    // The guest copy is current. Other readers of the back buffer still
+    // resolve its existing samples if they ask for it before the treatment.
+    bb_rt.stale = 1;
+    return 1;
+}
+#endif
 
 // ---------------- copies ----------------
 void blit_quad(id<MTLTexture> src, MTLRegion sr, id<MTLTexture> dst, NSUInteger level, NSUInteger slice, MTLRegion dr, int linear) {
@@ -4831,6 +5757,21 @@ void render_stretch(uint32_t src, uint32_t src_rect, uint32_t dst, uint32_t dst_
     blit_quad(s, sr, d, dl, ds_, dr, filter >= 2);
     if(hdrclip_on && src==dev.backbuffer && !src_rect && !dst_rect)hdrclip_pair(s,d,1);
     if (hdrclip_on && src==dev.backbuffer) hdrclip_scan(d, HC_COPY);
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (carbon_post_replay_on && !src_rect && !dst_rect && !sl0 && !ss0 &&
+        filter < 2 && sw == dw && sh == dh &&
+        (src == M32(0x00AB04F4u) || (dst == M32(0x00AB04D8u) && carbon_hdr_class(src) >= 0))) {
+        unsigned checkpoint = carbon_post_frame();
+        if (checkpoint) {
+            if (samples.sampleCount > 1) carbon_post_copy_reference(checkpoint, @"world resolve", samples, s, 0, 0);
+            int destination = carbon_hdr_class(dst);
+            NSString *name = src != M32(0x00AB04F4u) ? @"post copy to display" :
+                dst == M32(0x00AB04D8u) ? @"world copy to display" :
+                [NSString stringWithFormat:@"world copy to target %d", destination];
+            carbon_post_copy_reference(checkpoint, name, s, d, dl, ds_);
+        }
+    }
+#endif
     // Marked after the copy: blit_quad's end_pass clears the stale mark of a resolve-on-store attachment, which would
     // lose this copy's samples (a read before the next draw returned the pre-copy pixels).
     if (dr_rt) {

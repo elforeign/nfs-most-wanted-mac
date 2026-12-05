@@ -41,6 +41,7 @@ NATIVE = r'''
 static unsigned io_calls;
 static int track_peak;
 static int deny_tmp;
+static const char *temp_scope;
 static unsigned peak_fds;
 static int tracked(int fd) {
     if (track_peak) {
@@ -65,6 +66,9 @@ static int counted_openat(int fd,const char *p,int flags,...) {
 }
 static int counted_mkstemp(char *path) {
     if (deny_tmp) { errno=ENOSPC; return -1; }
+    if (temp_scope && (strncmp(path,temp_scope,strlen(temp_scope)) || path[strlen(temp_scope)]!='/')) {
+        errno=EPERM; return -1;
+    }
     return tracked(mkstemp(path));
 }
 static int counted_dup(int fd) { return tracked(dup(fd)); }
@@ -110,6 +114,7 @@ int main(int argc,char **argv) {
     }
     if (argc<3) return 2;
     track_peak=argc>3 && !strcmp(argv[3],"limited");
+    if (argc>3 && !strcmp(argv[3],"scoped-temp")) temp_scope=getenv("TMPDIR");
     int rc=car_catalog_init(argv[1],atoi(argv[2]));
     if (track_peak) {
         deny_tmp=1;
@@ -476,16 +481,48 @@ class NativeCatalogTests(unittest.TestCase):
                        cc.PRE_PROSTREET_AUDIO_POLICY_SHA256, cc.PRE_TORQUE_SPLINE_POLICY_SHA256,
                        cc.PRE_CACHE_RENAME_POLICY_SHA256, cc.PRE_STOCK_PLAYER_AUDIO_POLICY_SHA256,
                        cc.PRE_UC_TORQUE_POLICY_SHA256, cc.PRE_SNR_READER_POLICY_SHA256,
-                       cc.PRE_UC_DISC_POLICY_SHA256):
+                       cc.PRE_UC_DISC_POLICY_SHA256, cc.PRE_471_RESTORE_POLICY_SHA256,
+                       cc.PRE_UC_BRAKE_POLICY_SHA256, cc.PRE_PROSTREET_SWTN_POLICY_SHA256,
+                       cc.PRE_PROSTREET_SHIFT_POLICY_SHA256,
+                       cc.PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256,
+                       cc.PRE_SIBLING_DRIVETRAIN_POLICY_SHA256,
+                       cc.PRE_SOURCE_DIAGNOSTICS_POLICY_SHA256):
             self.rewrite(lambda doc: doc.update(policy_sha256=digest))
             self.good_result()
             self.assertEqual(len(cc.verify_current(self.store, policy=self.policy).selected), 3)
-        # Disc-input policy migration: old reader admits 0/3; fixed admits 3/3.
-        mutant = SOURCE.read_text().replace(' && strcmp(claimed,PRE_UC_DISC_POLICY_SHA256)', '')
+        # Source diagnostics policy migration: old reader admits 0/3; fixed admits 3/3.
+        mutant = SOURCE.read_text().replace(' &&\n         strcmp(claimed,PRE_SOURCE_DIAGNOSTICS_POLICY_SHA256)', '')
         self.assertNotEqual(mutant, SOURCE.read_text())
         self.zero(self.native(exe=self.compile(source=mutant)))
         self.rewrite(lambda doc: doc['cars'][0]['display'].update(name='Changed name'))
         self.zero()
+
+    def test_published_471_catalog_envelope(self):
+        """The previous reader admits 0/3; the released digest admits 3/3."""
+        digest = '6abf1306f3b5a1f2595604df25ab1539c6a0d0ecf0469aedcd7f6aada1b299c2'
+        self.rewrite(lambda doc: doc.update(policy_sha256=digest))
+        self.good_result()
+        self.assertEqual(len(cc.verify_current(self.store, policy=self.policy).selected), 3)
+
+        mutant = SOURCE.read_text().replace(' && strcmp(claimed,RELEASE_471_POLICY_SHA256)', '')
+        self.assertNotEqual(mutant, SOURCE.read_text())
+        self.zero(self.native(exe=self.compile(source=mutant)))
+
+        self.rewrite(lambda doc: doc['cars'][0]['display'].update(name='Changed name'))
+        self.zero()
+        rejected = cc.verify_current(self.store, policy=self.policy)
+        self.assertEqual(rejected.selected, ())
+        self.assertIn('conversion contract is not approved', rejected.error)
+
+    def test_snapshot_uses_process_temporary_directory(self):
+        """A write scope restricted to TMPDIR admits 0/3 before the fix and 3/3 after."""
+        temp = self.store.parent / 'private-tmp'
+        temp.mkdir()
+        process = subprocess.run([str(self.exe), str(self.store), '1', 'scoped-temp'],
+                                 env=dict(os.environ, TMPDIR=str(temp)), check=True,
+                                 capture_output=True, text=True, timeout=30)
+        self.good_result(json.loads(process.stdout))
+        self.assertEqual(list(temp.iterdir()), [])
 
     def test_audio_sidecar_is_verified_and_streamed(self):
         row = self.rows[0]
@@ -532,21 +569,21 @@ class NativeCatalogTests(unittest.TestCase):
                 type(self).mutants += 1
 
     def test_prostreet_audio_versions_match_origin(self):
-        # Retained v4 and stock-player v5 headers admit; Carbon v3 refuses.
+        # The retained v4/v5/v8 and current v9 headers admit.
         row=self.rows[0]
         row['origin']['game']='prostreet'
         row['origin']['platform']='pc'
         row['identity']=cc.source_identity(**row['origin'])
         path=self.outputs[0]/'AUDIO.BIN'
         name=row['origin']['folder'].lower().encode()
-        for version in (4,5,3):
+        for version in (4,5,8,9,7,3):
             path.write_bytes(struct.pack('<4s4I16s32s',b'A7CA',version,68,2,1,name,bytes(32)))
             row['outputs'][path.name]=cc.fingerprint(path)
             self.approve_rows();self.policy=self.load_policy()
             cc.publish(self.store,self.rows,self.outputs,self.inputs,policy=self.policy)
             # Each generated policy needs its matching native trust root.
             result=self.native(exe=self.compile())
-            if version in (4,5):self.good_result(result)
+            if version in (4,5,8,9):self.good_result(result)
             else:self.zero(result)
 
     def test_undercover_audio_version_matches_origin(self):
@@ -556,7 +593,7 @@ class NativeCatalogTests(unittest.TestCase):
         row['identity']=cc.source_identity(**row['origin'])
         path=self.outputs[0]/'AUDIO.BIN'
         name=row['origin']['folder'].lower().encode()
-        for version in (6,7,5,3):
+        for version in (6,7,8,5,3):
             path.write_bytes(struct.pack('<4s4I16s32s',b'A7CA',version,68,2,1,name,bytes(32)))
             row['outputs'][path.name]=cc.fingerprint(path)
             self.approve_rows();self.policy=self.load_policy()
@@ -965,13 +1002,15 @@ class NativeCatalogTests(unittest.TestCase):
         valid = struct.pack('<4sI', b'CPF3', 344) + cpf2[8:] + struct.pack('<6f', 2., 3., 50., 30., 100., 50.)
         spline = (struct.pack('<4sI', b'CPF4', 356) + old[8:] +
                   struct.pack('<4fI6f', 800, 8000, 100, 200, 2, 0, 1, 0, 1, 0, 0))
+        axle = struct.pack('<4fI6f', 0, 150, 1000, 2000, 2, 0, 1, 0, 1, 0, 0)
+        uc_only = struct.pack('<4sI', b'CPF5', 356 + 2*len(axle)) + spline[8:] + axle*2
         bad_count = valid[:48] + struct.pack('<I', 65535) + valid[52:]
         bad_nos = valid[:-4] + struct.pack('<f', float('nan'))
         bad_magic = cpf2[:4] + valid[4:]
         other_car = performance(car ^ 1, donor)
         pin = self.outputs[0] / 'PERFORMANCE.BIN'
         for data, version in ((old, 1), (cpf2, 2), (valid, 3), (spline, 4), (spline[:-4], 0), (valid[:-1], 0),
-                              (bad_count, 0), (bad_nos, 0), (bad_magic, 0), (other_car, 0)):
+                              (bad_count, 0), (bad_nos, 0), (bad_magic, 0), (other_car, 0), (uc_only, 0)):
             with self.subTest(data=len(data), checksum=hashlib.sha256(data).hexdigest()[:8]):
                 pin.write_bytes(data)
                 row['outputs'][pin.name] = cc.fingerprint(pin)

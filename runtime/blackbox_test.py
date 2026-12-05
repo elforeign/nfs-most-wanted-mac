@@ -79,6 +79,7 @@ static void diag_flush(void) {}
 static void report_auto(const char *why,const char *path) { (void)why;(void)path;++auto_reports; }
 static void diag_idle(int i) { idle_now=i; }
 static void private_mix_frame(uint64_t f) { (void)f; }
+static void mem_sample(uint64_t frame, uint64_t now) { (void)frame; (void)now; }
 #define PERF_RING 1024
 static struct { float frame_ms,busy_ms;uint32_t draws,ticks; } perf_frames[PERF_RING];
 #define PerfFrame __typeof__(perf_frames[0])
@@ -154,7 +155,10 @@ def hooks(game, broken=False):
     report = (R / 'report.m').read_text()
     diag = (R / 'diag.c' if game == 'mw' else ROOT / 'recomp/private_runtime/game_diagnostics.h').read_text()
     capture = function(report, 'static ReportSnapshot *report_capture(')
-    export = capture[capture.index('    BlackboxTrigger blackbox_trigger'):capture.index('    if (fclose(f))', capture.index('    BlackboxTrigger blackbox_trigger'))]
+    start = capture.index('    r->blackbox_trigger =')
+    capture = capture[start:capture.index('    // Only copy paths', start)]
+    store = function(report, 'static int report_store(')
+    dump = re.search(r'blackbox_export_dump\(f, &r->blackbox, r->blackbox_trigger\);', store)[0]
     frame_start = report.index('    uint64_t head =', report.index('void report_frame('))
     frame_end = report.index('    static uint32_t prev_causes', frame_start)
     menu = function((R / 'portmenu.m').read_text(), 'static void set_open(')
@@ -162,12 +166,14 @@ def hooks(game, broken=False):
     stamp = function((ROOT / 'recomp/private_runtime/game_diagnostics.h').read_text(), 'void diag_frame(')
     stamp = stamp[stamp.index('    __atomic_store_n(&frame_now'):stamp.rindex('}')]
     text = (function(diag, 'void diag_report(') + '\n'
-            'static void fixture_f10(FILE *f) { const char *attach=NULL,*why=NULL;\n' + export + '\n}\n'
+            'static void fixture_f10(FILE *f) { const char *attach=NULL,*why=NULL;\n'
+            '    struct { BlackboxTrigger blackbox_trigger; BlackboxExport blackbox; } job, *r=&job;\n' +
+            capture + dump + '\n    blackbox_export_release(&r->blackbox);\n}\n'
             'static void fixture_frame(uint64_t frame,uint32_t flow) {\n' + report[frame_start:frame_end] + '\n}\n'
             'static void fixture_menu(int o) {\n' + menu + 'is_open=o;\n}\n'
             'static void fixture_stamp(uint64_t frame,uint64_t draws) { (void)draws;\n' + stamp + '\n}\n')
     if broken:
-        text = re.sub(r'blackbox_export\(f,.*?;', '(void)f;', text)
+        text = re.sub(r'blackbox_export(?:_dump)?\(f,.*?;', '(void)f;', text)
     return text
 
 

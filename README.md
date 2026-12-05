@@ -26,7 +26,7 @@ Watch it running live on a Mac: [YouTube live stream](https://www.youtube.com/wa
 ## Install
 
 1. Download the **Setup** disk image from the [latest release](https://github.com/elforeign/nfs-most-wanted-mac/releases/latest)
-   and open the Setup app inside it. The first time, macOS asks you to allow it once (System Settings > Privacy & Security > Open Anyway).
+   and open the Setup app inside it. The first time, macOS asks you to allow each new Setup (System Settings > Privacy & Security > Open Anyway).
 2. Choose your PC game using one of the options above, optionally add your Xbox 360 files, and click **Build**.
    Setup offers to install Apple's free Command Line Tools if you need them.
 3. Play **NFS Most Wanted Native** from Applications. Updating later keeps your career and settings.

@@ -4,15 +4,28 @@ Actual 16x16 GPU grid: both games, direct and recorded, second-frame wrong hit
 bits 0/256. Deliberately frozen old instance transform: 16/256 in all four cases.
 First frame: 16 hits, 0/256 incorrect bits. One BLAS/two TLAS builds per case.
 No game is launched. Off has zero scene allocations/native operations in 1000
-calls. Private shader bytes come from the local executable, never the repository.
+calls. The world fixture measures 8/8 casters and 1/0 solid/hole hits.
+Omitting the off-screen fence produces 7/8 and 0/0 hits in both paths.
+An owning lamp fixture transmits 1.000 for area and point rays. The same
+oracle fails at 0.000/0.000 when the fixture IDs are withheld. A wall just
+beyond the fixture transmits 0.000 in both cases.
+A race-barrier panel over the receiver is withheld from lamp shadows
+(beside=0.625); admitting it, as the old scene did, darkens it to 0.125.
+Private shader bytes come from the local executable, never the repository.
 Autodiscovered by offline_tests.sh; exit 3 without the private fixtures or Metal.
+Fixture sources rt_world.m, rt_world.h and tools_snapshot/rt_world.py.
+Beam ray-map rows: on a 1000 m sag the tap one row above a road receiver leaves
+the receiver plane's 2.5 cm lift (a false shadow) from 54.0 m with 384 rows;
+the earlier 96 rows gives 25.4 m and fails the 50 m limit.
 """
 from pathlib import Path
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +72,26 @@ def private_shader():
         offset += 4
 
 
+def beam_false_shadow_onset(rows, sag=1000.0, lamp=.65, lift=.025):
+    # Lamp .65 m above the road, rows uniform in tangent over +/-15 degrees. A receiver at d metres compares the
+    # hit of the next row up against its own plane raised by `lift`; on a sag that hit is L*L/(2*sag) above it.
+    step, reach = 2 * math.tan(math.radians(15)) / rows, math.sqrt(2 * sag * lift)
+    for tenth in range(50, 3000):
+        d = tenth * .1
+        if lamp / d <= step or lamp / (lamp / d - step) - d > reach:
+            return d
+    return 300.0
+
+
 def integration():
+    shadows = (RT / 'rt_shadow.m').read_text()
+    rows = int(re.search(r'BEAM_MAP_HEIGHT = (\d+)', shadows).group(1))
+    assert beam_false_shadow_onset(rows) >= 50, (rows, beam_false_shadow_onset(rows))
+    assert beam_false_shadow_onset(96) < 30   # the earlier map: dark bands on the lit road from 25 m
+    assert '#include "rt_shadow.h"' in shadows
+    assert '#include "rt_opacity_msl.h"' in (RT / 'rt_shadow_msl.h').read_text()
+    assert 'ready = rt_vehicles_prepare_shadows(cmd);' in shadows
+    assert 'rt_world_tlas()' in shadows and 'rt_vehicles_tlas()' in shadows
     header = (RT / 'rt_scene.h').read_text()
     assert 'uint64_t frame, view, target, target_generation;' in header
     source = (RT / 'rt_scene.m').read_text()
@@ -82,12 +114,74 @@ def integration():
     manifest = json.loads((RT / 'runtime_sources.json').read_text())
     assert manifest['sources']['rt_scene.m']['targets'] == ['mw-private', 'mw-public', 'private']
     assert 'rt_scene.m' in manifest['targets']['private']['units']
+    assert 'rt_vehicles.m' in manifest['targets']['private']['units']
+    assert '#include "rt_vehicles.h"' in present
     assert '    rt_scene.m \\' in (RT / 'build.sh').read_text()
     private = ROOT / 'recomp/private_runtime'
     feature = json.loads((private / 'features/rt_scene.json').read_text())
     assert feature['bindings']['game_rt_scene.h']['sha256'] == hashlib.sha256((private / 'game_rt_scene.h').read_bytes()).hexdigest()
     assert 'NFS_RT1\tdiag\toff\truntime/rt_scene.m\truntime/docs/rt_scene.md\tno' in (RT / 'switches.tsv').read_text()
+    shader_dir = ROOT / 'host/shaders/testdata'
+    depth_alpha = '7ef1a44ce3b6d98d678abb0a78555daec6d4b29a291167238b908a624cb5409b'
+    for effect in ('treedepth', 'worlddepth'):
+        ps = shader_dir / effect / 't0_depth_technique_alpha_p0_ps_2_0.bin'
+        assert hashlib.sha256(ps.read_bytes()).hexdigest() == depth_alpha
+    bone_vs = shader_dir / 'worldbone' / 't0_world_p0_vs_1_1.bin'
+    assert fnv(bone_vs.read_bytes()) == 0x112427A3B5E74D1E
     print('PASS integration: four base paths, shared registration, private camera binding, default Off', flush=True)
+
+
+def frontend_world(compiler, out, env):
+    """Build the secondary region with the production loader and Metal."""
+    image = json.loads((ROOT / 'recomp/out/carbon/image.json').read_text())
+    game = Path(image['exe']).parent
+    tracks = game / 'TRACKS'
+    index, stream = tracks / 'L5RB.BUN', tracks / 'STREAML5RB.BUN'
+    if not (index.is_file() and stream.is_file()):
+        return 'L5RB catalog fixture absent'
+    sys.path.insert(0, str(ROOT / 'tools_snapshot'))
+    import rt_world
+
+    driver = out / 'frontend.m'
+    driver.write_text(r'''
+#define main rt_scene_fixture_main
+#include "rt_scene_test.m"
+#undef main
+int main(int argc, char **argv) { @autoreleasepool {
+    if (argc < 4) return 2;
+    mtl = MTLCreateSystemDefaultDevice();
+    if (!rt_scene_supported(mtl)) return 3;
+    NSMutableArray *paths = [NSMutableArray new];
+    for (int i = 2; i < argc; ++i) [paths addObject:@(argv[i])];
+    RTWCatalog *c = rtw_read(@"L5RB",paths,nil);
+    rtw_build_catalog(c,mtl,(RTWOmission){0});
+    if (c->error || c->missing || c->unresolved.length) {
+        fprintf(stderr,"L5RB scene: %s missing=%lu\n",c->error.UTF8String ?: "-",
+                (unsigned long)c->missing);
+        return 1;
+    }
+    RTWGeneration *g = rtw_generation(c,c->overrides ?: [NSData data],1);
+    if (!g->tlas || g->error) return 1;
+    rtw_worker = dispatch_queue_create("secondary-region census",DISPATCH_QUEUE_SERIAL);
+    rtw_dump(g,@(argv[1]));
+    dispatch_sync(rtw_worker, ^{});
+    printf("L5RB Metal instances=%lu blas=%lu tlas=%lu\n",(unsigned long)g->instances,
+           (unsigned long)c->blas_bytes,(unsigned long)g->tlas.size);
+    return 0;
+}}
+''')
+    binary = out / 'frontend'
+    run([*compiler, '-DNFS_GAME=2', driver, '-o', binary])
+    global_root = game / 'GLOBAL'
+    packs = [p for p in rt_world.globals_in(global_root, None) if p]
+    row = run([binary, out, index, stream, *packs], env=env, allow_skip=True).strip()
+    census = out / 'rt-world-1.cas'
+    expected, unresolved, _, _, _ = rt_world.inventory(
+        tracks, 'L5RB', global_root, None, census.with_suffix('.flags').read_bytes())
+    total, covered, missing, excess = rt_world.compare(expected, census.read_bytes())
+    assert expected and not unresolved and total == covered and not missing and not excess, (
+        total, covered, unresolved, missing[:8], excess[:8])
+    return f'{row} coverage={sum(covered.values())}/{sum(total.values())}'
 
 
 def main():
@@ -99,7 +193,7 @@ def main():
     proof = []
     with tempfile.TemporaryDirectory(prefix='rt-scene-') as temp:
         out = Path(temp)
-        env = dict(os.environ, NFS_RT1='0')
+        env = dict(os.environ, NFS_RT1='0', NFS_RT_VEHICLES='0')
         compiler = ['clang', '-O1', '-fobjc-arc', '-I', RT, '-I', ROOT / 'recomp',
                     '-I', ROOT / 'recomp/private_runtime', '-framework', 'Foundation', '-framework', 'Metal',
                     '-framework', 'QuartzCore']
@@ -158,6 +252,55 @@ def main():
                 print('FROZEN ' + result.strip(), flush=True)
                 proof.append('FROZEN ' + result.strip())
             assert paths[0] == paths[1], 'direct/recorded hit bits differ'
+            for recorded in (0, 1):
+                shared_bytes = None
+                if game == 1:
+                    for control, values in enumerate((
+                        'under=0.125 beside=0.625 leak=0.000',
+                        'under=0.625 beside=0.625 leak=0.000',
+                        'under=0.125 beside=0.625 leak=0.500',
+                        'under=0.125 beside=0.125 leak=0.000',
+                        'OWN FIXTURE transmission area=0.000 point=0.000 wall=0.000',
+                        'under=0.125 beside=0.125 leak=0.000',
+                    )):
+                        local = run([good, 'local-shadows', recorded, control], env=env,
+                                    allow_skip=True, expected=int(control != 0)).strip()
+                        assert values in local, local
+                        if control == 0:
+                            assert 'OWN FIXTURE transmission area=1.000 point=1.000 wall=0.000' in local, local
+                        print(local, flush=True)
+                        proof.append(local)
+                for omitted in (0, 1):
+                    row = run([good, 'world', recorded, omitted], env=env, allow_skip=True).strip()
+                    assert f'casters={8-omitted}/8 fence_solid={1-omitted} fence_hole=0 glass=1' in row
+                    proof.append(row)
+                    print(row, flush=True)
+                    dynamic = run([good, 'dynamic', recorded, omitted], env=env, allow_skip=True).strip()
+                    assert f'casters={8-omitted}/8 hits={32-4*omitted},{32-4*omitted},28 refit=1 rebuild=1 wrong=0' in dynamic
+                    proof.append(dynamic)
+                    print(dynamic, flush=True)
+                    if not omitted:
+                        shared_bytes = int(re.search(r'bytes=(\d+)', dynamic)[1])
+                    opacity = run([good, 'dynamic-opacity', recorded, omitted], env=env, allow_skip=True).strip()
+                    assert f'replacement={1-omitted} solid=1 hole={omitted}' in opacity
+                    proof.append(opacity)
+                    print(opacity, flush=True)
+                unshared = run([good, 'dynamic', recorded, 2], env=env, allow_skip=True).strip()
+                assert 'casters=8/8 hits=32,32,28 refit=1 rebuild=1 wrong=0 blas=8' in unshared
+                assert int(re.search(r'bytes=(\d+)', unshared)[1]) == 8*shared_bytes
+                proof.append('NO SHARING ' + unshared)
+                print(proof[-1], flush=True)
+                deformation = [(3, 0, 1), (4, 16, 0)]
+                if game == 2:
+                    deformation += [(5, 0, 1), (6, 16, 0), (7, 0, 1)]
+                for mode, wrong, updates in deformation:
+                    skin = run([good, 'dynamic', recorded, mode], env=env, allow_skip=True).strip()
+                    assert f'refit=1 rebuild=1 wrong={wrong} blas=2' in skin and f'skin=1,{updates}' in skin
+                    proof.append(('MORPH ' if mode >= 5 else 'SKIN ') + skin)
+                    print(proof[-1], flush=True)
+        row = frontend_world(compiler, out, env)
+        proof.append(row)
+        print(row, flush=True)
         print('PASS RT1: both adapters, 0/256 wrong; frozen controls 16/256; direct/recorded readbacks identical', flush=True)
         artifact = ROOT / '.metal-cache/rt-scene-proof.txt'
         artifact.parent.mkdir(exist_ok=True)

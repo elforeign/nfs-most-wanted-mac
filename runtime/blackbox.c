@@ -58,7 +58,8 @@ static Ring rings[] = {
     {events, sizeof *events, sizeof(Event), EVENTS, 0, 0},
     {errors, sizeof *errors, sizeof(Event), ERRORS, 0, 0}
 };
-typedef struct {
+typedef struct BlackboxSnapshot {
+    _Atomic unsigned refs;
     uint64_t anchor, flow_since, frame, generation, captured_at, heads[4], lost[4], unavailable[4];
     uint32_t game, flow;
     Frame frames[FRAMES];
@@ -545,6 +546,7 @@ static void *snapshot_records(Snapshot *s, unsigned i) {
 static Snapshot *capture(void) {
     Snapshot *s = calloc(1, sizeof *s);
     if (!s) return NULL;
+    atomic_init(&s->refs, 1);
     s->anchor = atomic_load_explicit(&last_ns, memory_order_acquire);
     s->frame = atomic_load_explicit(&last_frame, memory_order_relaxed);
     s->flow = atomic_load_explicit(&current_flow, memory_order_relaxed);
@@ -589,6 +591,9 @@ static Snapshot *capture(void) {
     }
     return s;
 }
+static void release_snapshot(Snapshot *s) {
+    if (s && atomic_fetch_sub_explicit(&s->refs, 1, memory_order_acq_rel) == 1) free(s);
+}
 void blackbox_menu_at(int open, uint64_t now) {
     if (!blackbox_enabled()) return;
     event(BB_MENU, now, atomic_load_explicit(&last_frame, memory_order_relaxed), open != 0, 0);
@@ -597,7 +602,7 @@ void blackbox_menu_at(int open, uint64_t now) {
         atomic_fetch_add_explicit(&snapshot_losses, 1, memory_order_relaxed);
         return;
     }
-    free(frozen);
+    release_snapshot(frozen);
     frozen = open ? capture() : NULL;
     if (frozen) {
         frozen->generation = generation;
@@ -610,14 +615,17 @@ void blackbox_menu(int open) { blackbox_menu_at(open, blackbox_now_ns()); }
 static double seconds(uint64_t later, uint64_t earlier) {
     return later >= earlier ? (later - earlier) / 1e9 : -(double)(earlier - later) / 1e9;
 }
-static void dump(FILE *f, Snapshot *s, BlackboxTrigger trigger, uint64_t now, int saved) {
+static void dump(FILE *f, const BlackboxExport *history, BlackboxTrigger trigger) {
+    Snapshot *s = history->snapshot;
+    uint64_t now = history->now;
+    int saved = s->generation != 0;
     static const char *const triggers[] = {"F10", "hang", "stall", "crash"};
     uint64_t cutoff = s->anchor > WINDOW ? s->anchor - WINDOW : 0;
     fprintf(f, "blackbox v1 game=%s window=30.000s trigger=%s snapshot=%s snapshot_age=%.3fs no_frame=%.3fs\n",
             s->game == BLACKBOX_CARBON ? "carbon" : s->game == BLACKBOX_MW ? "mw" : "unknown",
             triggers[trigger <= BB_CRASH ? trigger : BB_CRASH], saved ? "menu" : "live",
-            seconds(now, s->anchor), seconds(now, atomic_load_explicit(&last_ns, memory_order_acquire)));
-    fprintf(f, "MENU_SNAPSHOT losses=%llu\n", (unsigned long long)atomic_load_explicit(&snapshot_losses, memory_order_relaxed));
+            seconds(now, s->anchor), seconds(now, history->last_ns));
+    fprintf(f, "MENU_SNAPSHOT losses=%llu\n", (unsigned long long)history->losses);
     fprintf(f, "OBSERVED f%llu flow=%u unchanged_for=%.3fs\n", (unsigned long long)s->frame, s->flow,
             seconds(s->anchor, s->flow_since));
     const char *fe = s->game == BLACKBOX_MW ? " fe package load fade movie nis" :
@@ -751,22 +759,36 @@ static void dump(FILE *f, Snapshot *s, BlackboxTrigger trigger, uint64_t now, in
                 first && oldest > cutoff + 100000000ull);
     }
 }
-void blackbox_export_at(FILE *f, BlackboxTrigger trigger, uint64_t now) {
-    if (!f) return;
-    if (!blackbox_enabled()) { fputs("blackbox v1 disabled NFS_BLACKBOX=0\n", f); return; }
+BlackboxExport blackbox_export_capture(BlackboxTrigger trigger, uint64_t now) {
+    BlackboxExport history = {.now = now, .enabled = blackbox_enabled()};
+    if (!history.enabled) return history;
     if (trigger == BB_F10 && !atomic_flag_test_and_set_explicit(&snapshot_gate, memory_order_acquire)) {
         if (frozen && frozen->generation == atomic_load_explicit(&menu_generation, memory_order_acquire)) {
-            dump(f, frozen, trigger, now, 1);
-            atomic_flag_clear_explicit(&snapshot_gate, memory_order_release);
-            return;
+            atomic_fetch_add_explicit(&frozen->refs, 1, memory_order_relaxed);
+            history.snapshot = frozen;
         }
         atomic_flag_clear_explicit(&snapshot_gate, memory_order_release);
     }
-    Snapshot *s = capture();
-    if (!s) { fputs("blackbox v1 snapshot_unavailable=allocation\n", f); return; }
-    if (trigger == BB_F10) fputs("blackbox menu_snapshot_unavailable=1\n", f);
-    dump(f, s, trigger, now, 0);
-    free(s);
+    if (!history.snapshot) history.snapshot = capture();
+    history.last_ns = atomic_load_explicit(&last_ns, memory_order_acquire);
+    history.losses = atomic_load_explicit(&snapshot_losses, memory_order_relaxed);
+    return history;
+}
+void blackbox_export_dump(FILE *f, const BlackboxExport *history, BlackboxTrigger trigger) {
+    if (!history->enabled) { fputs("blackbox v1 disabled NFS_BLACKBOX=0\n", f); return; }
+    if (!history->snapshot) { fputs("blackbox v1 snapshot_unavailable=allocation\n", f); return; }
+    if (trigger == BB_F10 && !history->snapshot->generation) fputs("blackbox menu_snapshot_unavailable=1\n", f);
+    dump(f, history, trigger);
+}
+void blackbox_export_release(BlackboxExport *history) {
+    release_snapshot(history->snapshot);
+    history->snapshot = NULL;
+}
+void blackbox_export_at(FILE *f, BlackboxTrigger trigger, uint64_t now) {
+    if (!f) return;
+    BlackboxExport history = blackbox_export_capture(trigger, now);
+    blackbox_export_dump(f, &history, trigger);
+    blackbox_export_release(&history);
 }
 void blackbox_export(FILE *f, BlackboxTrigger trigger) { blackbox_export_at(f, trigger, blackbox_now_ns()); }
 void blackbox_summary(FILE *f, BlackboxTrigger trigger) {

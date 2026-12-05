@@ -332,9 +332,11 @@ def _later_route(game):
     modules = [ps_namespace, v25_batch, v25_car]
     if game == 'prostreet':
         from . import (car_performance, ps_attrib, car_audio_prostreet, car_audio,
-                       car_audio_pack, car_audio_codec, car_audio_abi, car_audio_bank)
+                       car_audio_pack, car_audio_codec, car_audio_abi, car_audio_bank, car_audio_x360,
+                       car_audio_prostreet_shift)
         return ps_namespace, modules + [ps_attrib, car_performance, car_audio_prostreet,
-            car_audio, car_audio_pack, car_audio_codec, car_audio_abi, car_audio_bank]
+            car_audio, car_audio_pack, car_audio_codec, car_audio_abi, car_audio_bank, car_audio_x360,
+            car_audio_prostreet_shift]
     _require(game == 'undercover', 'unsupported PC converter')
     from . import (car_performance, ps_attrib, uc_attrib, uc_batch, ucpc_car,
                    car_audio_undercover, car_audio, car_audio_pack, car_audio_codec, car_audio_abi, car_audio_bank,
@@ -602,7 +604,7 @@ class CarImporter:
                 else:
                     mac_audio = (source_pins[attribute_id]['sha256'] in attributes_pins if game == 'carbon' else
                         platform == 'pc' and folder in car_audio_prostreet.CARS and
-                        source_pins[attribute_id]['sha256'] == car_audio_prostreet.ATTRIBUTES)
+                        source_pins[attribute_id]['sha256'] in car_audio_prostreet.ATTRIBUTES)
                 donor_export = mac_audio and x360 and _x360_donor_export(physical)
                 mac_audio = mac_audio and not donor_export
                 if mac_audio:
@@ -915,6 +917,11 @@ class CarImporter:
                 dict(sha256=catalog.PRE_STOCK_PLAYER_AUDIO_POLICY_SHA256, revision=18),
                 dict(sha256=catalog.PRE_UC_SECONDARY_POLICY_SHA256, revision=22),
                 dict(sha256=catalog.PRE_UC_PC_AUDIO_POLICY_SHA256, revision=23),
+                dict(sha256=catalog.PRE_UC_BRAKE_POLICY_SHA256, revision=catalog.PRE_UC_BRAKE_POLICY_REVISION),
+                dict(sha256=catalog.PRE_PROSTREET_SWTN_POLICY_SHA256, revision=27),
+                dict(sha256=catalog.PRE_PROSTREET_SHIFT_POLICY_SHA256, revision=28),
+                dict(sha256=catalog.PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256, revision=29),
+                dict(sha256=catalog.PRE_SIBLING_DRIVETRAIN_POLICY_SHA256, revision=30),
             )
             _require(retained_policy or identity['approval'] == dict(sha256=policy.sha256,
                 revision=catalog._policy(policy)['revision']), 'cache approval revision is stale')

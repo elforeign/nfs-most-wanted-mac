@@ -2,6 +2,7 @@
 // render_present.m, render_post.m). Not a public interface: host.h has that. Objects stay file-scope in render.m
 // (they were `static` there); this header names the ones the other files use.
 #pragma once
+#include "game_select.h"
 #include "blackbox_render.h"
 #import <ImageIO/ImageIO.h>
 #import <CoreServices/CoreServices.h>
@@ -16,7 +17,7 @@
 #include "temporal_render.h"
 
 // ---------------- GPU-side objects ----------------
-typedef struct {
+typedef struct RenderTex {
     id<MTLTexture> tex;
     uint32_t w, h, fmt;
     int rt;                      // created as a render target
@@ -35,9 +36,13 @@ static int is_depth_pf(MTLPixelFormat f) { return f == MTLPixelFormatDepth32Floa
 // ---------------- shared state (defined in render.m unless noted) ----------------
 extern id<MTLTexture> backbuffer_tex, present_tex, autodepth_tex;
 extern RenderTex bb_rt, ad_rt;               // the back buffer and auto depth buffer as render targets (.ms with AA on)
+#if NFS_GAME == NFS_GAME_MW
+int render_mw_world_resolve_enabled(void);
+#endif
 float render_hdr_headroom(void);            // frame-latched ceiling; Off returns 1
 float render_hdr_composition_headroom(void); // >1 only while composing a float world/HUD frame
 void render_hdr_world_copy(id<MTLTexture> src, id<MTLTexture> dst);
+void render_float_scene_final(int preserve);
 void render_float_scene_present_end(void);
 void render_hdr_scene_treated(void);        // host post already applied the complete world shoulder
 id<MTLTexture> render_lamp_source(void);      // current frame only; resolves selective flare replay
@@ -58,19 +63,30 @@ id<MTLBlitCommandEncoder> gpt_blit(id<MTLCommandBuffer> cb, const char *fmt, ...
 void gpt_frame(id<MTLCommandBuffer> cb, uint64_t serial);
 int gpt_split_due(void);
 void gpt_draw_note(const char *fmt, ...);
+#if NFS_GAME == NFS_GAME_MW
+void render_tree_batch_flush(void);
+int render_tree_depth_batched(uint64_t serial);
+void render_tree_gpu_draws(uint64_t serial, unsigned *draws, unsigned *batched, unsigned *previous);
+void render_tree_samples_submit(id<MTLCommandBuffer> cb, uint64_t serial);
+#endif
 extern id<MTLRenderCommandEncoder> enc;
 extern id<MTLBuffer> vis_buf;                // occlusion query counts (render_query.m)
 #define VIS_SLOTS 4096u
 extern int pass_dirty;
 extern uint64_t frame_serial;                // the frame being encoded
+id<MTLTexture> render_primary_world_attachment(void);
 int in_flight(uint64_t used);
 void wait_serial(uint64_t s);
 extern uint64_t done_serial;                 // the last frame whose GPU work completed
 extern pthread_mutex_t done_mu;
 extern pthread_cond_t done_cv;
+enum { UPLOAD_RING_COUNT = 3 };
 extern uint32_t ring_off, ring_idx;          // the upload ring (render.m): Present moves to the next one
 void ensure_cmd(void);
+// Close the active encoder before work that cannot observe the swapchain attachments.
+void end_encoder(void);
 void end_pass(void);
+void render_flush_frame_clear(void);
 FILE *dump_file(void);
 RenderTex *gpu_tex(Obj *t);
 extern int render_static_made;

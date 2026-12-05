@@ -16,7 +16,7 @@ Measured on `speed.exe` (Ghidra boundaries, capstone):
 | MMX / SSE2 integer | 10,391 (codecs: VP6, audio) |
 | SSE float | 231 |
 | String ops (`rep movs`…) | 2,032 |
-| Imports | 300 functions in 13 DLLs (KERNEL32 157, WS2_32 31, USER32 41, WINMM 24, D3DX9_26 13, GDI32 12, TAPI32 9, ADVAPI32 6, DSOUND 2, d3d9/DINPUT8/SHELL32/SHFOLDER/NETAPI32 1 each) |
+| Imports | 300 functions in 14 DLLs (KERNEL32 157, WS2_32 31, USER32 41, WINMM 24, D3DX9_26 13, GDI32 12, TAPI32 9, ADVAPI32 6, DSOUND 2, d3d9/DINPUT8/SHELL32/SHFOLDER/NETAPI32 1 each) |
 
 ## Layers
 

@@ -33,6 +33,7 @@ class Profile(C.Structure):
 
 def proof(lib, label):
     for name, args in [('hl_candela', [C.c_double, C.c_double]),
+                       ('hl_high_gain', [C.c_double, C.c_double]),
                        ('hl_cutoff_deg', [C.c_double]), ('hl_distance_fade', [C.c_double]),
                        ('hl_illuminance', [C.c_double] * 3),
                        ('hl_lamp_lux', [C.POINTER(Lamp), V, V]),
@@ -50,6 +51,15 @@ def proof(lib, label):
 
     def close(a, b):
         return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+
+    high = lib.hl_high_gain
+    check(high(0, 0) == 1, 'high-beam peak')
+    check(high(2.5, 0) >= .50 and high(5, 0) >= .126, 'high-beam horizontal anchors')
+    check(close(high(-2.5, 2.5), .55 * .45), 'high beam lights above the low cut-off')
+    check(close(high(3.75, -.5), (.55 + .15) * .5 * (1 + .85) * .5), 'separable interpolation')
+    check(high(3.75, -.5) == high(-3.75, .5), 'high beam symmetry')
+    for h, v in [(45, 0), (0, 7), (0, -7.1), (math.nan, 0), (0, math.inf)]:
+        check(high(h, v) == 0, 'high beam out of domain')
 
     # Independent numerical requirements: UN R112 section 6.2.4, Class B.
     check(intensity(1.15, -.57) >= 10100, '75R >= 10100 cd')

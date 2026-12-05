@@ -50,25 +50,33 @@ def remove(path):
 
 
 def digest_tree(root, *, source_files=False):
-    """Hash content, names and execute bits. Game sources must use regular, singly linked files."""
+    """Hash content, names and execute bits. Game sources need regular files and usable names."""
     root = Path(root)
     h = hashlib.sha256()
     paths = [root] if root.is_file() else sorted(root.rglob("*"))
+    name_fix = "Rename the file or folder, then choose the game folder again."
     for p in paths:
-        if p.is_symlink():
-            raise InstallError(f"Unexpected symbolic link: {p}", "Choose a regular installed game folder.")
-        if p.is_file():
-            info = p.stat()
+        name = str(p.relative_to(root)) if p != root else p.name
+        if source_files and any(c in name for c in "\r\n"):
+            raise InstallError(f"The game folder contains a name with a line break: {name!r}", name_fix)
+        try:
+            encoded_name = name.encode("utf-8")
+        except UnicodeEncodeError:
+            raise InstallError(f"The name is not valid UTF-8: {name!r}", name_fix) from None
+        info = p.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise InstallError(f"Unexpected symbolic link: {name!r}", "Choose a regular installed game folder.")
+        if stat.S_ISREG(info.st_mode):
             if source_files and info.st_nlink > 1:
                 raise InstallError(f"The game copy contains a file with more than one hard link: {p}",
                                    "Choose an installed game folder with regular copies of its files.")
-            h.update(str(p.relative_to(root) if p != root else p.name).encode())
+            h.update(encoded_name)
             h.update(b"\0" + str(info.st_mode & 0o111).encode() + b"\0")
             with p.open("rb") as f:
                 for block in iter(lambda: f.read(1024 * 1024), b""):
                     h.update(block)
             h.update(b"\0")
-        elif not p.is_dir():
+        elif not stat.S_ISDIR(info.st_mode):
             raise InstallError(f"Not a regular file: {p}")
     return h.hexdigest()
 
@@ -173,13 +181,19 @@ RUNNING_APP = re.compile(r"NFSMW\.app/Contents/MacOS/|NFS Most Wanted Native(?: 
 # Carbon's app (Setup's backend.CARBON_PRODUCT adds its data folder). Carbon numbers from 1.0.0.
 CARBON = dict(name="NFS Carbon Native", exec="NFSCarbon", bundle_id="io.github.nfs-carbon-native-mac")
 CARBON_RUNNING = re.compile(re.escape(CARBON["name"]) + r"\.app/Contents/MacOS/")
+COMBINED = dict(name="NFS Most Wanted + Carbon Native", exec="NFSCombined",
+                bundle_id="io.github.nfs-combined-native-mac", profile="Combined")
+COMBINED_BUNDLE = COMBINED["name"] + ".app"
+COMBINED_CHOICES = "source-choices.json"
+COMBINED_RUNNING = re.compile(re.escape(COMBINED_BUNDLE) + r"/Contents/MacOS/")
 # Each game's updatable app by bundle name: its id, executable and running-process pattern.
 PRODUCTS = {APP_BUNDLE: dict(bundle_id=PUBLIC_BUNDLE_ID, exec=EXEC_NAME, running=RUNNING_APP),
-            CARBON["name"] + ".app": dict(bundle_id=CARBON["bundle_id"], exec=CARBON["exec"], running=CARBON_RUNNING)}
+            CARBON["name"] + ".app": dict(bundle_id=CARBON["bundle_id"], exec=CARBON["exec"], running=CARBON_RUNNING),
+            COMBINED_BUNDLE: dict(bundle_id=COMBINED["bundle_id"], exec=COMBINED["exec"], running=COMBINED_RUNNING)}
 
 
 def product(app):
-    """The product an installed app path names (Most Wanted's or Carbon's); refuses any other name."""
+    """Resolve an installed app's product by its bundle name."""
     try:
         return PRODUCTS[Path(app).name]
     except KeyError:
@@ -280,7 +294,10 @@ def _plan(data_home, record):
     bundle = record.get("bundle", APP_BUNDLE)  # another product's journal names its app; Most Wanted's names none
     target = dest / bundle
     names = [(target, dest / f".{bundle}.new-{token}", dest / f".{bundle}.backup-{token}")]
-    for name in ("roots.txt", "app.txt"):
+    files = ("roots.txt", "app.txt")
+    if bundle == COMBINED_BUNDLE:
+        files += (COMBINED_CHOICES,)
+    for name in files:
         path = data_home / name
         names.append((path, path.with_name(f".{name}.new-{token}"), path.with_name(f".{name}.backup-{token}")))
     generation = data_home / "installs" / token
@@ -514,6 +531,8 @@ def referenced_generations(roots_text, data_home):
         key, eq, value = line.partition("=")
         value = value.strip()
         if not eq or not value or key.strip().startswith("#"):
+            continue
+        if Path(data_home).name == COMBINED["profile"] and key.strip() in ("instance_id", "profile"):
             continue
         values.append(value)
     try:
@@ -750,16 +769,25 @@ def recover_interrupted(data_home, log=None, held=None):
 
 
 def transactional_install(app, staged_data, roots, data_home, dest, verify, running=assert_not_running, on_commit=None,
-                          after_commit=None, move_data=False, log=None, product=None):
+                          after_commit=None, move_data=False, log=None, product=None, combined_choices=None):
     """Return installed app. verify(path) must reject an invalid/unsigned app.
 
     roots values point into staged_data and are relocated to a new permanent
     generation. Nothing at an existing manifest path is modified in place.
     product: another game's {"bundle", "bundle_id"} (None: Most Wanted); it is kept in the journal for recovery.
     """
+    from . import world_choice
+
     app, staged_data, data_home, dest = map(Path, (app, staged_data, data_home, dest))
     token = uuid.uuid4().hex
     target = public_app_path(dest, product["bundle"]) if product else public_app_path(dest)
+    instance = None
+    if target.name == COMBINED_BUNDLE:
+        if (data_home.name != COMBINED["profile"] or "combined_root" not in roots
+                or exists(data_home) and not real_dir(data_home)):
+            raise InstallError("Combined requires its own profile and world root.")
+        instance = world_choice.bundle_instance(app)
+        world_choice.validate_choices(combined_choices, target, instance)
     record = dict(token=token, dest=str(dest), state="preparing", keep_legacy=False, ids={}, **(product or {}))
     names, generation, generation_tmp = _plan(data_home, record)
     candidate = names[0][1]
@@ -769,6 +797,8 @@ def transactional_install(app, staged_data, roots, data_home, dest, verify, runn
         _recover(data_home, held=dest, log=log)  # an earlier interrupted install is resolved before anything new starts
         from .export import refuse_update
         refuse_update(target)
+        if instance is not None:
+            world_choice.install_instance(data_home, target, proposed=instance)
         running()
         try:
             dest.mkdir(parents=True, exist_ok=True)
@@ -808,14 +838,19 @@ def transactional_install(app, staged_data, roots, data_home, dest, verify, runn
             verify(candidate)
             sync_tree(candidate)
             # Prepare every replacement before moving any existing file.
-            for (path, new, backup), content in zip(names[1:], (
-                "".join(f"{k}={v}\n" for k, v in sorted(relocated.items())).encode(),
+            contents = (
+                world_choice.roots_body(relocated, instance),
                 updated_profile((data_home / "app.txt").read_bytes() if (data_home / "app.txt").exists() else b"",
                                 relocated["pc_root"]),
-            )):
+            )
+            if instance is not None:
+                contents += (json.dumps(combined_choices, sort_keys=True).encode(),)
+            for (path, new, backup), content in zip(names[1:], contents):
                 if path.is_symlink():
                     raise InstallError(f"Refusing to replace symbolic link: {path}")
-                write_synced(new, content, (path.stat().st_mode & 0o777) if path.exists() else 0o644)
+                mode = 0o600 if path.name == COMBINED_CHOICES else (
+                    path.stat().st_mode & 0o777 if path.exists() else 0o644)
+                write_synced(new, content, mode)
             if target.is_symlink():
                 raise InstallError("The destination app is a symbolic link.", "Choose a different install destination.")
             # A 4.x app is replaced (backup kept). Anything else there (3.x) is kept for good under a visible

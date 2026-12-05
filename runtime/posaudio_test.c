@@ -6,6 +6,8 @@
 
 uint8_t *G;
 int diag_on;
+int g4_capture_active;
+void g4_capture_vehicle(unsigned category, uint32_t object) { (void)category; (void)object; abort(); }
 static unsigned checks, failures;
 static uint64_t tick = 100;
 static char diagnostic[1400], stage_line[1400];

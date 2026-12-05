@@ -3,7 +3,12 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include "game_select.h"
 #include "host.h"
+
+typedef int (^ReportShot)(const char *path);
+uint64_t report_shot(void);
+void report_shot_ready(uint64_t generation, ReportShot encode);
 
 enum Kind { K_D3D = 1, K_DEVICE, K_TEXTURE, K_CUBE, K_VOLUME, K_SURFACE, K_VB, K_IB, K_DECL, K_VS, K_PS, K_STATEBLOCK, K_QUERY, K_SWAPCHAIN };
 typedef struct Obj {
@@ -25,6 +30,7 @@ typedef struct Obj {
                                  // (hd_swap 2: an X360 arrest-scene character texture, its draws counted)
     uint8_t decal_back;          // decal_depth.m: a listed glow layer drawn behind a coplanar sign
     uint8_t ground_decal;        // decal_depth.m: the car ground shadow (never soft-particle faded)
+    uint8_t night_barrier;       // night_barrier.m: a race route barrier texture (self-lit at night)
     // shaders / declarations
     uint32_t *tokens, ntokens;
     uint64_t tokens_hash;        // render.m: FNV of the bytecode (0 = not computed yet)
@@ -81,15 +87,24 @@ void render_draw(uint32_t type, uint32_t prims, int indexed, int32_t base_vertex
                  uint32_t start, uint32_t up_vertices, uint32_t up_stride, uint32_t up_indices, uint32_t up_index_fmt);
 void render_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil);
 void render_present(void);
+#if NFS_GAME == NFS_GAME_PRIVATE
+void render_carbon_hdr_hud(uint32_t caller);
+#endif
 void render_set_gamma(const uint16_t ramp[768]);   // render_present.m: the game's gamma ramp (Brightness), applied at present
 void render_stretch(uint32_t src, uint32_t src_rect, uint32_t dst, uint32_t dst_rect, uint32_t filter);
+#if NFS_GAME == NFS_GAME_MW
+int render_mw_world_copy(uint32_t src, uint32_t dst);
+#endif
+#if NFS_GAME == NFS_GAME_PRIVATE
+int render_carbon_post_copy(uint32_t caller, uint32_t source, uint32_t destination);
+#endif
 void render_readback(uint32_t src, uint32_t dst);
 int render_lock_readback(Obj *s, uint32_t mem, uint32_t pitch);
 void render_release(Obj *o);
 void render_panes_changed(Obj *o);  // discard cached streams that depend on this buffer
 void render_targets_changed(void);
 void render_query_issue(Obj *q, uint32_t flags);     // occlusion queries: Issue(END 1 / BEGIN 2)
-int render_query_result(Obj *q, uint32_t *pixels);   // 1 when its frame has completed
+int render_query_result(Obj *q, uint32_t *pixels, int sun); // sun only: reuse the last completed count while pending
 uint32_t render_msaa_count(uint32_t type, uint32_t quality);   // Metal sample count for a D3D multisample type/quality (1 = none)
 uint32_t render_msaa_levels(uint32_t *counts);                 // supported sample counts above 1, ascending
 int render_msaa_samples(void);                                 // the back buffer's current sample count (1 = AA off)

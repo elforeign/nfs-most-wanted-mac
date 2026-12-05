@@ -53,6 +53,13 @@ static void sign_diag_present(id c, id t) { (void)c; (void)t; }
 static id hdr_shot_source(id c, int s) { (void)c; (void)s; return nil; }
 static id<MTLBuffer> shot;
 static char shot_path[32] = "single.png";
+static uint64_t report_generation;
+static void report_shot_ready(uint64_t generation, int (^encode)(const char *)) {
+ (void)generation; (void)encode; abort();
+}
+static int diag_png(const char *path, const void *pixels, uint32_t w, uint32_t h, uint32_t pitch, int alpha) {
+ (void)path; (void)pixels; (void)w; (void)h; (void)pitch; (void)alpha; abort();
+}
 static id<MTLTexture> hdr_capture_source(id c, id t) {
  (void)c; assert(t == backbuffer_tex); ++hdr_calls; return (id)capture_tex;
 }

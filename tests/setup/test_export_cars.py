@@ -238,8 +238,11 @@ final class UserDefaults {
     func string(forKey key: String) -> String? { values[key] }
 }
 final class Panel { var directoryURL: URL?; var nameFieldStringValue = "" }
+enum SetupProduct: String { case mw, carbon }
+enum WorldChoice { case original, combined }
 struct Setup {
-    var carbonProduct: Bool
+    var product: SetupProduct
+    var world: WorldChoice
     var installedApp: URL { URL(fileURLWithPath: "/default.app") }
 '''
         suffix = r'''
@@ -252,23 +255,28 @@ PANEL_LINES
 }
 let directory = URL(fileURLWithPath: CommandLine.arguments[1])
 var restored = 0
-for game in ["mw", "carbon"] {
+for game in ["mw", "carbon", "combined"] {
     let source = "/fixtures/" + game + ".app"
     let target = directory.appendingPathComponent(game + " backup.app")
     try! FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
     UserDefaults.standard.values["export." + game + ".source"] = source
     UserDefaults.standard.values["export." + game + ".target"] = target.path
-    let model = Setup(carbonProduct: game == "carbon")
+    let model = Setup(product: SetupProduct(rawValue: game) ?? .carbon, world: game == "combined" ? .combined : .original)
     if model.fields() == [source, target.path] && model.exportActionTitle == "Update this export" { restored += 1 }
 }
 print(restored)
 '''.replace('PANEL_LINES', '\n'.join(panel_lines))
-        for name, expected in (('current', '2'), ('original', '0')):
+        for name, expected in (('current', '3'), ('original', '0'), ('shared', '2')):
             # The original panel defaults bypassed remembered values entirely.
-            variant = suffix if name == 'current' else suffix.replace('lastExportSource ?? installedApp', 'installedApp').replace(
-                'source.nameFieldStringValue = preferredSource.lastPathComponent', 'source.nameFieldStringValue = "default.app"')
+            variant, preferences = suffix, properties
+            if name == 'original':
+                variant = suffix.replace('lastExportSource ?? installedApp', 'installedApp').replace(
+                    'source.nameFieldStringValue = preferredSource.lastPathComponent', 'source.nameFieldStringValue = "default.app"')
+            if name == 'shared':
+                preferences = properties.replace('world == .combined ? "combined" : product.rawValue', 'product.rawValue')
+                self.assertNotEqual(properties, preferences)
             code = self.d / (name + '.swift')
-            code.write_text(prefix + properties + variant)
+            code.write_text(prefix + preferences + variant)
             binary = self.d / (name + '-prefills')
             run(['swiftc', '-module-cache-path', self.d / 'modules', code, '-o', binary])
             self.assertEqual(run([binary, self.d / 'picker-fixtures']).strip(), expected)

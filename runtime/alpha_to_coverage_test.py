@@ -30,9 +30,13 @@ def run(args, expected=0):
 
 src = mw_source(ROOT / 'runtime/render.m')
 key = src.split('    int a2c = alpha_to_coverage_draw(rs,', 1)[1]
-key = '    id<MTLFunction> sign_direct = nil;\n    int a2c = alpha_to_coverage_draw(rs,' + key.split('    static typeof(pk) last_pk;', 1)[0]
-flag = '        pd.alphaToCoverageEnabled = a2c;'
-assert flag in src
+key = ('    id<MTLFunction> sign_direct = nil, car_fragment = nil;\n'
+       '    int side = 0;\n'
+       '    int a2c = alpha_to_coverage_draw(rs,' + key.split('    static typeof(pk) last_pk;', 1)[0])
+descriptor = src.split('static MTLRenderPipelineDescriptor *draw_pipeline_descriptor(', 1)[1].split('\n}\n', 1)[0]
+flag = '    pd.alphaToCoverageEnabled = a2c;'
+assert flag in descriptor
+assert 'attr, nattr, strides, used_streams, need_zero, rt0, dst, rs, blend, a2c);' in src
 aux = src.split('    pa.alpha_func = rs[15]', 1)[1].split('    for (int s = 0; s < 8;', 1)[0]
 aux = '    pa.alpha_func = rs[15]' + aux
 assert 'pa.alpha_to_coverage = 0; // blended fringe' in src
@@ -56,7 +60,9 @@ with tempfile.TemporaryDirectory(prefix='a2c-test-') as tmp:
                '-framework', 'Foundation', '-framework', 'Metal', '-o', exe]
     run(command)
     run([exe, '--cpu'])
-    inc.write_text((key + '\n' + flag + '\n' + aux).replace('(blend | (a2c << 1))', 'blend'))
+    mutant = key.replace('(blend | (a2c << 1) | (side << 2))', '(blend | (side << 2))')
+    assert mutant != key
+    inc.write_text(mutant + '\n' + flag + '\n' + aux)
     run(command)
     run([exe, '--cpu'], expected=1)
     print('PASS negative control: missing coverage key bit rejected', flush=True)

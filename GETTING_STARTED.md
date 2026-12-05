@@ -103,13 +103,28 @@ With your own Xbox 360 copy, Setup can add its world, music, police radio, cutsc
 
 ## Updating
 
-From 4.3 on, use **F10 > Display & performance > Online > Check for updates**, then **Update now** when offered. Follow the status, quit and reopen when ready. Cancel update stops it before the next launch; Retry update starts again after a failure or cancellation.
+Once you have installed a release with signed update sequences, use **F10 > Display & performance > Online > Check for updates**, then **Update now** when offered. Follow the status, quit and reopen when ready. Cancel update stops it before the next launch. Retry update starts again after a failure or cancellation.
 
 Keep Setup’s saved source choices and the sources they point to. If they moved or were deleted, run the latest Setup and select them again. Careers and settings are kept.
 Updates automatically refresh selected extra cars when their conversion tools or approvals change.
 If a car refresh fails, the previous verified cars stay active and the app update proceeds.
 
 **From 4.2.0 or earlier:** download the newer Setup from the releases page, quit the game and build again manually. The 4.2.0 update check opens a browser; it cannot prepare updates. Your game folder is only read, never changed.
+
+### From 4.3.0 through 4.10.0
+
+The checksum-only updater in these versions cannot authenticate the move to
+signed updates. Download the newest Setup disk image and its verification files
+from the [official release page](https://github.com/elforeign/nfs-most-wanted-mac/releases/latest).
+
+Before opening Setup, check the disk image's SHA-256 and the manifest's signing
+key fingerprint against those published for the release. [Release identity and verification](docs/release_identity.md)
+
+Quit the game, run the verified Setup and choose a separate install folder to
+keep the old app. Your existing career and settings stay in Application Support.
+
+Follow the same steps from 4.11.0 or 4.12.0. Those versions use an earlier
+signed manifest format and need the new Setup to switch to sequenced updates.
 
 ## Coming from 3.x
 

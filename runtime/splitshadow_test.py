@@ -13,6 +13,7 @@
 """
 from pathlib import Path
 import importlib.util
+import os
 import re
 import subprocess
 import tempfile
@@ -34,6 +35,7 @@ def function(s, name):
 
 EXTRA = r'''
 #include "gen/x360_engine.inc"
+#include "daynight_shadows.h"
 #include <math.h>
 #define F32(a) MF32(a)
 #define SHADOW_FOCUS_FAR 0x901AB0u
@@ -46,6 +48,7 @@ static float x360_vp[16];
 void x360_shadow_fit(const float *,float,float,const float *,float,float,float *);
 int render_dump_active(void) { return 0; }
 static void test_sun(void) {}
+static int rt_sun_mw_retire(void) { return 0; }
 void guest_divide_error(Cpu *c,uint32_t pc) { (void)c;(void)pc; abort(); }
 static int ambient[2], textures[2], cartextures[2], sections[2], refreshes, distance_calls[2], skip_fit;
 static uint32_t expected_view, expected_plat;
@@ -332,9 +335,10 @@ def main():
             path=tmp/'test.c'; binary=tmp/'test'; path.write_text(text)
             r=subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-parentheses-equality','-g',
               '-fsanitize=address,undefined','-fno-sanitize-recover=all','-DRECOMP_ABICHECK',
-              '-I'+str(ROOT/'recomp/out'),'-I'+str(ROOT/'recomp'),'-I'+str(ROOT/'runtime'),str(path),str(cpp),'-lc++','-o',str(binary)],capture_output=True,text=True)
+              '-I'+str(ROOT/'recomp/out'),'-I'+str(ROOT/'recomp'),'-I'+str(ROOT/'runtime'),str(path),
+              str(ROOT/'runtime/daynight_shadows.c'),str(cpp),'-lc++','-o',str(binary)],capture_output=True,text=True)
             if r.returncode: raise RuntimeError(r.stderr[-7000:])
-            r=subprocess.run([str(binary)],capture_output=True,text=True)
+            r=subprocess.run([str(binary)],capture_output=True,text=True,env=dict(os.environ,NFS_DAYNIGHT_SHADOWS='off'))
             lines=r.stdout.strip().splitlines()
             print(label, lines[-1] if lines else '(no output)')
             if label=='baseline' and r.returncode: print(r.stdout[:3000],r.stderr[-3000:])

@@ -13,6 +13,9 @@ omitted primary layer / truncated tail / wrong w84 origin differ in 76/296/4
 member snapshots. ASan/UBSan enabled throughout; all controls exit 1.
 Aliased construction w0=17, mutated to 18: original rejects 0/2 swaps
 (exit 1); fixed rejects 2/2 (exit 0), preserving both interface identities.
+The A11 secondary hook landing (ef997342) renamed two translated bodies.
+With those hooks, the old extractor found 8/10 bodies (0 tests ran).
+Recognizing the original definitions restores 10/10 verified digests.
 """
 import argparse
 import hashlib
@@ -248,11 +251,15 @@ def pinned_functions():
             raise unittest.SkipTest('pinned translated CSIS fragments absent')
         source = path.read_text()
         for name, digest in FROZEN.items():
-            m = re.search(r'void f_' + name + r'\(Cpu \*restrict c\) \{.*?\n\}', source, re.S)
+            symbol = 'void f_' + name
+            # Hooked functions keep the translated body under _orig. Execute
+            # that body under its guest symbol in this isolated harness.
+            m = re.search(symbol + r'(?:_orig)?(\(Cpu \*restrict c\) \{.*?\n\})', source, re.S)
             if m:
-                assert hashlib.sha256(m[0].encode()).hexdigest() == digest, name + ' fragment changed'
-                found[name] = m[0]
-    assert set(found) == set(FROZEN)
+                body = symbol + m[1]
+                assert hashlib.sha256(body.encode()).hexdigest() == digest, name + ' fragment changed'
+                found[name] = body
+    assert set(found) == set(FROZEN), 'missing fragments: ' + ', '.join(sorted(FROZEN.keys() - found.keys()))
     names = set(found)
     for body in found.values():
         names.update(re.findall(r'f_([A-F0-9]{8})\(c\)', body))

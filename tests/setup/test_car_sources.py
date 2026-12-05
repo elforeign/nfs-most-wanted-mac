@@ -13,16 +13,21 @@ NFS_PROSTREET_PC / NFS_UNDERCOVER_X360 enable the later-game real checks.
 The synthetic catalog is temporary and never adds accepted public fingerprints.
 Issue #24 before/after: retail shared set 0/1 -> 1/1, old Carbon patch
 message 0/2 -> 2/2, PC folder routing 0/1 -> 1/1, PC disc message 0/1 -> 1/1.
+Installed ProStreet and Undercover folders with mismatched shared files:
+actionable diagnostics 0/2 (KeyError 'sha256') -> 2/2.
 Flat Xbox 360 exports with and without DEFAULT.XEX: 0/2 -> 2/2.
 FILES-wrapped exports: 2/2 -> 2/2. Truncated Xbox 360 descriptor: 0/1 -> 1/1.
 Equivalent geometry encodings: 0/1 accepted before, 1/1 after. A changed
 decoded byte is refused even when the framing and decoded length match.
+ProStreet retail 1.1: 0/1 accepted before, 1/1 after. The unknown same-size
+hash is refused with the same Setup message in both runs.
 """
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
@@ -620,6 +625,10 @@ class LaterRecognitionTests(unittest.TestCase):
                     cs.recognise(path)
 
     def test_issue24_pc_folder_reports_only_closest_game(self):
+        write_files(self.pc, {"nfs.exe": fake_pe(version=False)})
+        self.catalog["releases"].append(dict(
+            release("pc", fake_pe(), self.uc_assets, "undercover"), executable={}))
+        self.save_catalog()
         (self.pc / "GLOBAL/ATTRIBUTES.BIN").write_bytes(b"changed attributes")
         with mock.patch.object(cs, "_match", wraps=cs._match) as match:
             with self.assertRaises(cs.SourceError) as error:
@@ -707,7 +716,9 @@ class LaterRecognitionTests(unittest.TestCase):
         pc_assets = {n: data for n, data in self.uc_assets.items()
                      if n.count("/") == 2 or n in cs.PC_CONVERSION_SHARED["undercover"]}
         write_files(pc, pc_assets)
-        self.catalog["releases"].append(release("pc", fake_pe(), pc_assets, "undercover"))
+        write_files(pc, {"nfs.exe": fake_pe(version=False)})
+        self.catalog["releases"].append(dict(
+            release("pc", fake_pe(), pc_assets, "undercover"), executable={}))
         self.save_catalog()
         installed, disc = cs.recognise(pc), cs.recognise(self.iso)
         self.assertEqual((installed["game"], installed["platform"]), ("undercover", "pc"))
@@ -715,7 +726,8 @@ class LaterRecognitionTests(unittest.TestCase):
         self.assertTrue(all("archive" not in r for r in installed["shared"]))
         self.assertTrue(all(r["status"] == "importable" for r in installed["cars"]))
         (pc / "GLOBAL/ATTRIBUTES.BIN").write_bytes(b"changed PC attributes")
-        with self.assertRaisesRegex(cs.SourceError, "Undercover shared files did not match"):
+        with self.assertRaisesRegex(cs.SourceError, r"^Car source not recognised: Undercover shared files "
+                                    r"did not match: GLOBAL/ATTRIBUTES\.BIN \(does not match a known file\)$"):
             cs.recognise(pc)
         self.assertEqual(cs.recognise(self.iso), disc)
 
@@ -862,6 +874,39 @@ class RealInputs(unittest.TestCase):
         self.assertEqual((result["game"], len(result["cars"]), len(result["shared"])),
                          ("prostreet", 91, 5))
         self.assertTrue(all(c["status"] == "importable" for c in result["cars"]))
+
+    @unittest.skipUnless(os.environ.get("NFS_PROSTREET_PC"), "NFS_PROSTREET_PC not supplied")
+    def test_real_prostreet_retail_attributes(self):
+        source = Path(os.environ["NFS_PROSTREET_PC"])
+        retail = source / "GLOBAL/attributes.bak"
+        if not retail.is_file():
+            self.skipTest("retail ProStreet ATTRIBUTES.BIN backup absent")
+        attributes = "GLOBAL/ATTRIBUTES.BIN"
+        car = "CARS/MCLARENF1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in (*cs.SHARED_NAMES.values(), car + "/GEOMETRY.BIN", car + "/TEXTURES.BIN"):
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(retail if name == attributes else source / name, target)
+
+            # Keep the retail size so this exercises the hash check.
+            with (root / attributes).open("r+b") as stream:
+                first = stream.read(1)
+                stream.seek(0)
+                stream.write(bytes([first[0] ^ 1]))
+            with self.assertRaises(cs.SourceError) as error:
+                cs.recognise(root)
+            self.assertEqual(str(error.exception), "Car source not recognised: ProStreet shared files did not match: "
+                             "GLOBAL/ATTRIBUTES.BIN (does not match a known file)")
+
+            shutil.copyfile(retail, root / attributes)
+            result = cs.recognise(root)
+            self.assertEqual(result["game"], "prostreet")
+            selected = next(row for row in result["cars"] if row["car_hash"] == cs.path_hash(car))
+            self.assertEqual(selected["status"], "importable")
+            pin = next(row for row in result["shared"] if row["path_hash"] == cs.path_hash(attributes))
+            self.assertEqual(pin["sha256"], hashlib.sha256(retail.read_bytes()).hexdigest())
 
     @unittest.skipUnless(os.environ.get("NFS_UNDERCOVER_X360"), "NFS_UNDERCOVER_X360 not supplied")
     def test_real_undercover(self):

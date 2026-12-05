@@ -23,18 +23,22 @@ void sign_diag_record_history(const char *name, const void *p, size_t n) { (void
 void sign_diag_scene(id<MTLCommandBuffer> cb, id<MTLTexture> scene) { (void)cb; (void)scene; abort(); }
 const char *diag_dir="/tmp";
 int x360_post_ssao_enabled(void){return 0;}
+int x360_post_drops_pending(void){CHECK(0);return 0;} // No 4K single-player target in this fixture.
 uint32_t split_capture_player(uint32_t original){(void)original;return owner+1;}
 int postfx_look_variant(const char *s){(void)s;return 0;}
+int postfx_look_listed(const char *s){(void)s;return 0;}
 void render_soft_smoke_proof_finish(void){} // proof is inactive in this recording-only fixture
-void render_soft_smoke_late(id<MTLTexture> scene){(void)scene;}
+void render_soft_smoke_late(id<MTLTexture> scene,int depth_prepared){(void)scene;(void)depth_prepared;}
+id<MTLTexture> render_soft_smoke_late_depth_target(id<MTLTexture> scene,id<MTLTexture> depth){(void)scene;(void)depth;CHECK(0);return nil;}
 id<MTLTexture> render_soft_smoke_layer(void){return nil;}
 id<MTLTexture> render_soft_smoke_half_depth(void){return nil;}
 const char soft_half_up_msl[]="";
 void render_soft_smoke_layer_applied(void){}
 void render_soft_smoke_late_finish(id<MTLTexture> scene){(void)scene;}
 id<MTLTexture> render_ssao_coverage(id<MTLTexture> depth,int allow_cuts){(void)allow_cuts;(void)depth;CHECK(0);return nil;}
-void diag_png(const char *path,const void *p,uint32_t w,uint32_t h,uint32_t pitch,int alpha){
+int diag_png(const char *path,const void *p,uint32_t w,uint32_t h,uint32_t pitch,int alpha){
  (void)path;(void)p;(void)w;(void)h;(void)pitch;(void)alpha;CHECK(0);
+ return 1;
 }
 uint64_t frame_serial=1,done_serial;
 Device dev;
@@ -216,6 +220,13 @@ void texdump(uint32_t h,id<MTLTexture>t){(void)h;(void)t;}
 @end
 id<MTLBlitCommandEncoder> gpt_blit(id<MTLCommandBuffer>c,const char*s,...){(void)c;(void)s;return(id)[TBlit new];}
 
+void render_mw_lamp_pools_prewarm(void) {}
+void rt_discard_resolved_samples(id<MTLCommandBuffer> cb, id<MTLTexture> samples) {
+    (void)cb; (void)samples;
+}
+int rt_sun_applied(void) { return 0; }
+int ssao_cpu_diag;
+uint64_t ssao_diag_post_ns;
 #include "post_render.inc"
 
 static id<MTLTexture> texture(unsigned w,unsigned h,MTLPixelFormat format){MTLTextureDescriptor*d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];d.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;return[mtl newTextureWithDescriptor:d];}

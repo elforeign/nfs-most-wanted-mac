@@ -105,6 +105,7 @@ def source_performance(attributes, donor_data, car, donor):
     maximum, = source('MAX_RPM')
     require(0 < idle < maximum, 'Undercover engine RPM range')
     torque, = curve(attrib, own, 'TORQUE')
+    brakes = curve(attrib, own, 'BRAKES', 2)
     steering, = curve(attrib, own, 'STEERING')
     handbrake, = curve(attrib, own, 'EBRAKE')
     onset, cutoff = source('SPEED_LIMITER')
@@ -115,7 +116,7 @@ def source_performance(attributes, donor_data, car, donor):
         'SPEED_LIMITER': (onset, cutoff - onset),
         # Undercover initializes the static brake torques at zero mph. MW
         # expects torque before its service and handbrake multipliers.
-        'BRAKES': tuple(evaluate(spline, 0) / 4 for spline in curve(attrib, own, 'BRAKES', 2)),
+        'BRAKES': tuple(evaluate(spline, 0) / 4 for spline in brakes),
         'EBRAKE': (evaluate(handbrake, 0) / 10,),
         'STEERING': (evaluate(steering, 0),),
     }
@@ -139,4 +140,11 @@ def source_performance(attributes, donor_data, car, donor):
                     f'Undercover performance field: {cls}.{name}')
             values.append(value)
         records.append(values)
-    return car_performance.serialize(records, car, donor, torque_spline=torque)
+    stock = car_performance.serialize(records, car, donor, torque_spline=torque)
+    # CPF5 appends the two axle splines to the CPF4 engine record.
+    extension = b''
+    for bounds, xs, ys, second in brakes:
+        require(0 <= bounds[2] <= bounds[3] <= 400000 and
+                evaluate((bounds, xs, ys, second), 0) > 0, 'Undercover brake torque range')
+        extension += struct.pack(f'<4fI{3 * len(xs)}f', *bounds, len(xs), *xs, *ys, *second)
+    return struct.pack('<4sI', b'CPF5', len(stock) + len(extension)) + stock[8:] + extension

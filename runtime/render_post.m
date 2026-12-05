@@ -7,8 +7,11 @@
 #include "sign_diag.h"
 #include "slowlog.h"
 #include "shared_depth.h"
+#include "rt_sun.h"
+#include "rt_native.h"
 #include "pre_treatment.h"
 #include "slowlog_lumab.h"
+#include "soft_smoke_half.h"
 #include "gen/x360_shader_lits.inc"   // tools/gen_tables.py: X360S_VT_* (the X360 visualtreatment PS literals, fs_vt)
 #include "gen/x360_engine.inc"         // X360E_DROP_* (the lens raindrops, from default.xex)
 
@@ -196,6 +199,24 @@ static NSString *x_cuts_source(NSString *src) {
         withString:@"    }\n    float3 col = c.rgb + (blur - c.rgb) * amt;"];
 }
 
+// At 4K the radial tap count is fixed at 21. Specializing the loop lets Metal
+// fold the positions and weights and schedule the fetches together.
+static NSString *x_vt21_source(NSString *src) {
+    src=[src stringByReplacingOccurrencesOfString:@"int taps = int(k.dofp.w);" withString:@"constexpr int taps = 21;"];
+    src=[src stringByReplacingOccurrencesOfString:@"        for (int j = 1; j <= taps; ++j)"
+        withString:@"        #pragma clang loop unroll(full)\n        for (int j = 1; j <= taps; ++j)"];
+    // A single outlier already rejects the entire deband average.
+    NSRange begin=[src rangeOfString:@"        float3 s1 = scene.sample(lin, uv + d)"];
+    NSRange end=[src rangeOfString:@"    float4 v = patch"];
+    return [src stringByReplacingCharactersInRange:NSMakeRange(begin.location,end.location-begin.location)
+        withString:@"        float3 s1 = scene.sample(lin, uv + d).rgb, s2 = scene.sample(lin, uv - d).rgb;\n"
+        "        if (all(max(abs(s1 - c.rgb), abs(s2 - c.rgb)) < k.rx.z)) {\n"
+        "            float3 s3 = scene.sample(lin, uv + dp).rgb, s4 = scene.sample(lin, uv - dp).rgb;\n"
+        "            if (all(max(abs(s3 - c.rgb), abs(s4 - c.rgb)) < k.rx.z)) c.rgb = (s1 + s2 + s3 + s4) * 0.25;\n"
+        "        }\n"
+        "    }\n"];
+}
+
 // Separate curve library: Off never compiles or appends this source.
 id<MTLRenderPipelineState> post_cuts_curve_pipeline(id<MTLDevice> device, MTLPixelFormat format) {
     static id<MTLLibrary> lib;
@@ -379,10 +400,8 @@ static const char *ssao_src =
 "}\n"
 "fragment float4 fs_ao_multiply(VOut i [[stage_in]], depth2d<float> z [[texture(1)]], texture2d<float> ao [[texture(2)]], texture2d<float> mask [[texture(3)]], constant AK &k [[buffer(0)]]) {return float4(0,0,0,ao_at(i.uv,z,ao,mask,k));}\n";
 
-#if NFS_GAME == NFS_GAME_PRIVATE
 // Native post callers share the shipping kernel and its reference normal math.
 const char *render_contact_source(int reference) { return reference ? ssao_legacy_src : ssao_src; }
-#endif
 typedef struct { float proj[4],size[4],rect[4],bounds[4],tune[4]; } AOParams;
 
 typedef struct { float off[16][4], wgt[16][4], p0[4]; } XK;
@@ -479,9 +498,44 @@ static id<MTLRenderPipelineState> x_edr_pipeline(NSString *fs, NSUInteger sample
     return x_edr_slot(i,samples,lamp);
 }
 static int x_pipeline_init(void);
+#if NFS_GAME == NFS_GAME_MW
+extern int x360_post_drops_pending(void);
+static id<MTLRenderPipelineState> x_vt_ms(NSUInteger samples);
+static int x_vt_4k_target(id<MTLTexture> target) {
+    return target.width==3840 && target.height==2160 && target.sampleCount==2 &&
+        target.pixelFormat==MTLPixelFormatBGRA8Unorm;
+}
+static int x_vt_4k_enabled(void) {
+    static int reference;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *mode=diag_on ? getenv("BOOT_DIAG_POST_VT") : NULL;
+        reference=mode && !strcmp(mode,"reference");
+    });
+    return !reference && post_cuts_enabled();
+}
+static id<MTLRenderPipelineState> x_vt_4k_pipeline(void) {
+    static id<MTLRenderPipelineState> pipeline;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *source=x_vt21_source(x_cuts_source([NSString stringWithUTF8String:x360_src]));
+        NSError *error=nil;
+        id<MTLLibrary> lib=pipeline_library_source(hdrclip_shader(source),"post_vt_4k",&error);
+        if (lib) {
+            MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
+            d.vertexFunction=[lib newFunctionWithName:@"vs_full"];
+            d.fragmentFunction=[lib newFunctionWithName:@"fs_vt"];
+            d.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+            d.rasterSampleCount=2;
+            pipeline=pipeline_cached_library(d,lib,"post_vt_4k",&error);
+        }
+        if (!pipeline) fprintf(stderr,"boot: post 4K pipeline: %s\n",error.localizedDescription.UTF8String);
+    });
+    return pipeline;
+}
+#endif
 static id<MTLRenderPipelineState> x_contact_smoke_multiply(MTLPixelFormat format);
-                                                                           
-// independent of the switch controlling background scene descriptor replay.
+// Prepare the embedded post catalogue even when scene prewarm is disabled.
 // The smoke multiply is render_post_lazy_warm's (another worker thread): warming it here too would race its statics.
 void render_post_prewarm(void) {
 #if NFS_GAME == NFS_GAME_PRIVATE
@@ -489,10 +543,23 @@ void render_post_prewarm(void) {
     render_carbon_contact_prewarm();
     extern void render_carbon_lamplight_prewarm(void);
     render_carbon_lamplight_prewarm();
+#else
+    extern void render_mw_lamp_pools_prewarm(void);
+    render_mw_lamp_pools_prewarm();
 #endif
     int failed=0;
     for (unsigned slot=0;slot<5;++slot) failed+=!x_post_library(slot);
     failed+=!x_pipeline_init(); // the EDR chain also uses the original post setup
+#if NFS_GAME == NFS_GAME_MW
+    id<MTLTexture> target=bb_rt.ms;
+    if (pipeline_prewarm_enabled() && x_lib && target.pixelFormat==MTLPixelFormatBGRA8Unorm) {
+        uint64_t start=diag_on ? host_ticks() : 0;
+        failed+=!x_vt_ms(target.sampleCount);
+        if (diag_on) diag_event("pipeline_prewarm: vt_ms=%.3f",(host_ticks()-start)/1e6);
+    }
+#endif
+    failed+=!x_pso(x_post_library(0),@"fs_mirror",MTLPixelFormatBGRA8Unorm,0);
+    failed+=!x_pso(x_post_library(0),@"fs_mirror",MTLPixelFormatRGBA16Float,0);
     for (int lamp=0;lamp<2;++lamp) {
         for (NSString *fs in @[@"fs_downscale", @"fs_lum", @"fs_bright", @"fs_taps", @"fs_dofdown", @"fs_tdown"])
             failed+=!x_edr_pipeline(fs,1,lamp);
@@ -723,11 +790,7 @@ int render_x360_mirror(uint32_t tex, const X360PostParams *p, float exposure, in
     static MTLPixelFormat pso_fmt;
     static id<MTLTexture> copy;
     if (!pso || pso_fmt != t.pixelFormat) {
-        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = [x_lib newFunctionWithName:@"vs_full"];
-        pd.fragmentFunction = [x_lib newFunctionWithName:@"fs_mirror"];
-        pd.colorAttachments[0].pixelFormat = t.pixelFormat;
-        pso = pipeline_build(pd, __func__, NULL);
+        pso = x_pso(x_lib,@"fs_mirror",t.pixelFormat,0);
         pso_fmt = t.pixelFormat;
         if (!pso) return 0;
     }
@@ -795,6 +858,13 @@ extern id<MTLTexture> render_ssao_reference_coverage(void);
 extern id<MTLTexture> render_ssao_cpu_reference_coverage(void);
 extern int postfx_look_variant(const char *v);
 static int x_contact_pair(void) { return diag_on && (postfx_look_variant("ssaon")||postfx_look_variant("ssaobroken")); }
+#if NFS_GAME == NFS_GAME_MW
+int render_ao_fold_enabled(void) {
+    extern int postfx_look_listed(const char *);
+    return post_cuts_enabled() && !(diag_on &&
+        (postfx_look_variant("aofoldold") || postfx_look_listed("aofoldbase")));
+}
+#endif
 static dispatch_queue_t x_contact_io(void) {
     static dispatch_queue_t queue;static dispatch_once_t once;
     dispatch_once(&once,^{queue=dispatch_queue_create("nfs.ssao.proof",
@@ -833,17 +903,16 @@ static void x_contact_depth(id<MTLTexture> depth,const X360PostParams *p,const X
 #else
 static void x_contact_depth(id<MTLTexture> depth,const X360PostParams *p,const X360PostView *view) { }
 #endif
-static void x_contact_shot(id<MTLTexture> texture,const char *variant,const char *suffix) {
+static void x_post_shot(id<MTLTexture> texture,const char *kind,const char *variant,const char *suffix) {
     int floating=texture.pixelFormat==MTLPixelFormatRGBA16Float;
     NSUInteger w=texture.width,h=texture.height,pitch=((w*(floating?8:4)+255)/256)*256;
     id<MTLBuffer> buffer=[mtl newBufferWithLength:pitch*h options:MTLResourceStorageModeShared];
     if (!buffer) return;
-    blackbox_render_host(frame_serial, BB_HOST_SSAO);
-    id<MTLBlitCommandEncoder> b=gpt_blit(cmd,"ssao diagnostic paired image");
+    blackbox_render_host(frame_serial, !strcmp(kind,"ssao") ? BB_HOST_SSAO : BB_HOST_TREATMENT);
+    id<MTLBlitCommandEncoder> b=gpt_blit(cmd,"post diagnostic paired image");
     [b copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1)
         toBuffer:buffer destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:pitch*h];[b endEncoding];
-    NSString *path=[NSString stringWithFormat:@"%s/ssao_pair_%llu_%s_%s.png",diag_dir,(unsigned long long)frame_serial,
-        variant,suffix];
+    NSString *path=[NSString stringWithFormat:@"%s/%s_pair_%llu_%s_%s.png",diag_dir,kind,(unsigned long long)frame_serial,variant,suffix];
     int rgba=texture.pixelFormat==MTLPixelFormatRGBA8Unorm;int r8=texture.pixelFormat==MTLPixelFormatR8Unorm;
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status!=MTLCommandBufferStatusCompleted) return;
@@ -861,6 +930,9 @@ static void x_contact_shot(id<MTLTexture> texture,const char *variant,const char
         }});
     }];
 }
+static void x_contact_shot(id<MTLTexture> texture,const char *variant,const char *suffix) {
+    x_post_shot(texture,"ssao",variant,suffix);
+}
 static id<MTLRenderPipelineState> x_contact_multiply(id<MTLLibrary> library,MTLPixelFormat format) {
     MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
     d.vertexFunction=[library newFunctionWithName:@"vs_full"];d.fragmentFunction=[library newFunctionWithName:@"fs_ao_multiply"];
@@ -869,6 +941,63 @@ static id<MTLRenderPipelineState> x_contact_multiply(id<MTLLibrary> library,MTLP
     d.colorAttachments[0].writeMask=MTLColorWriteMaskRed|MTLColorWriteMaskGreen|MTLColorWriteMaskBlue;
     return pipeline_build(d, __func__, NULL);
 }
+#if NFS_GAME == NFS_GAME_MW
+// Full views with even dimensions share the 2x2 tap footprint and the full-size
+// depth read. Empty AO and smoke footprints need neither depth nor a blend.
+static const char *ssao_fold_src =
+"fragment float4 fs_ao_smoke_fold(VOut i [[stage_in]], depth2d<float> z [[texture(1)]], texture2d<float> ao [[texture(2)]], texture2d<float> mask [[texture(3)]], texture2d<float> smoke [[texture(4)]], depth2d<float> hz [[texture(5)]], constant AK &k [[buffer(0)]]) {\n"
+"    constexpr sampler pt(coord::normalized,filter::nearest,address::clamp_to_edge);\n"
+"    constexpr sampler bilinear(coord::normalized,filter::linear,address::clamp_to_edge);\n"
+"    float2 sz=float2(ao.get_width(),ao.get_height()), pos=i.uv*sz-0.5f, base=floor(pos), f=fract(pos);\n"
+"    float2 center=(base+1.0f)/sz;\n"
+"    // Gather order is bottom left, bottom right, top right, top left.\n"
+"    float4 occ=ao.gather(pt,center).wzxy;\n"
+"    bool needs_ao=any(occ!=0.0f);\n"
+"    // The midpoint gives every clamped BGRA8 tap positive weight. Test\n"
+"    // all four channels so even colour rounded to zero alpha survives.\n"
+"    bool needs_smoke=any(smoke.sample(bilinear,center)!=0.0f);\n"
+"    if(!needs_ao && !needs_smoke) discard_fragment();\n"
+"    float raw=z.read(uint2(i.pos.xy)), a=1.0f;\n"
+"    if(needs_ao && raw<0.999999f && ao_coverage(mask,i.uv)>=0.999f) {\n"
+"        float4 depth=ao.gather(pt,center,int2(0),component::y).wzxy;\n"
+"        float cz=ao_z(raw,k),sum=0.0f,ws=0.0f;\n"
+"        for(int j=0;j<4;++j) {\n"
+"            float spatial=(j&1?f.x:1.0f-f.x)*(j&2?f.y:1.0f-f.y);\n"
+"            float w=ao_depth_weight(cz,depth[j],spatial);sum+=occ[j]*w;ws+=w;\n"
+"        }\n"
+"        a=1.0f-min(k.tune.y,AO_GAIN*sum/max(ws,1e-6f));\n"
+"    }\n"
+"    float4 p=0.0f;\n"
+"    if(needs_smoke) {\n"
+"        float4 smoke_depth=hz.gather(pt,center).wzxy;\n"
+"        float worst=0.0f,near=1e30f;int best=0;\n"
+"        for(int j=0;j<4;++j) {\n"
+"            float e=half_rel(smoke_depth[j],raw);worst=max(worst,e);if(e<near){near=e;best=j;}\n"
+"        }\n"
+"        uint2 q[4];\n"
+"        for(int j=0;j<4;++j) q[j]=uint2(clamp(int2(base)+int2(j&1,j>>1),int2(0),int2(sz)-1));\n"
+"        if(worst<=0.1f) {\n"
+"            float2 t=fract(i.pos.xy*sz/float2(z.get_width(),z.get_height())-0.5f);\n"
+"            p=mix(mix(smoke.read(q[0]),smoke.read(q[1]),t.x),mix(smoke.read(q[2]),smoke.read(q[3]),t.x),t.y);\n"
+"        } else p=smoke.read(q[best]);\n"
+"    }\n"
+"    return float4(p.rgb*a,(1.0f-p.a)*a);\n"
+"}\n";
+
+static id<MTLRenderPipelineState> x_contact_smoke_fold_multiply(MTLPixelFormat format) {
+    static id<MTLRenderPipelineState> pso[3];unsigned n=format==MTLPixelFormatRGBA16Float?2:format==MTLPixelFormatBGRA8Unorm;
+    if(!pso[n]){
+        NSString *src=[NSString stringWithFormat:@"%s%s%s%s",x360_src,ssao_src,soft_half_up_msl,ssao_fold_src];
+        static id<MTLLibrary> lib;
+        if(!lib)lib=pipeline_library_source(src,__func__,NULL);
+        MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];d.vertexFunction=[lib newFunctionWithName:@"vs_full"];d.fragmentFunction=[lib newFunctionWithName:@"fs_ao_smoke_fold"];
+        d.colorAttachments[0].pixelFormat=format;d.colorAttachments[0].blendingEnabled=YES;d.colorAttachments[0].sourceRGBBlendFactor=MTLBlendFactorOne;d.colorAttachments[0].destinationRGBBlendFactor=MTLBlendFactorSourceAlpha;
+        d.colorAttachments[0].writeMask=MTLColorWriteMaskRed|MTLColorWriteMaskGreen|MTLColorWriteMaskBlue;
+        if(lib)pso[n]=pipeline_build(d, __func__, NULL);
+    }
+    return pso[n];
+}
+#endif
 // A half-size smoke layer (soft_smoke_half.m) blends here too, through its nearest-depth upsample (texture 5: half depth).
 static id<MTLRenderPipelineState> x_contact_smoke_half_multiply(MTLPixelFormat format) {
     static id<MTLRenderPipelineState> pso[3];unsigned n=format==MTLPixelFormatRGBA16Float?2:format==MTLPixelFormatBGRA8Unorm;
@@ -930,7 +1059,7 @@ static id<MTLTexture> x_contact_scene_impl(id<MTLTexture> scene, id<MTLTexture> 
 #if NFS_GAME == NFS_GAME_MW
                                     const X360PostParams *p, const X360PostView *view) {
     xr->ao_ready=0;
-    if (!x360_post_ssao_enabled() || !depth) return scene;
+    if (rt_sun_applied() || !x360_post_ssao_enabled() || !depth) return scene;
     const SharedDepthSet *geometry=shared_depth_get(view?(view->source_view==0x009196C0u?2:1):0,frame_serial);
     if (!geometry) return scene;
     id<MTLTexture> mask=render_ssao_coverage(depth,!view && scene.width==depth.width && scene.height==depth.height);
@@ -1020,8 +1149,17 @@ static id<MTLTexture> x_contact_scene_impl(id<MTLTexture> scene, id<MTLTexture> 
             rp.colorAttachments[0].texture=target;rp.colorAttachments[0].loadAction=pass==3&&multiplied?MTLLoadActionLoad:MTLLoadActionDontCare;rp.colorAttachments[0].storeAction=MTLStoreActionStore;
             id<MTLTexture> smoke=pass==3 && variant==0 && !view?render_soft_smoke_layer():nil;
             id<MTLTexture> smoke_hz=smoke?render_soft_smoke_half_depth():nil;
-            id<MTLRenderPipelineState> smoke_pso=smoke_hz?x_contact_smoke_half_multiply(target.pixelFormat):smoke?x_contact_smoke_multiply(target.pixelFormat):nil;
-            if (gpt_on) gpt_render(rp,"%s",smoke_pso?"ssao multiply + soft smoke":pass==3&&variant==0?"ssao multiply":labels[pass]);
+            int fold=smoke_hz && !pair && render_ao_fold_enabled() &&
+                target.width==depth.width && target.height==depth.height &&
+                smoke.pixelFormat==MTLPixelFormatBGRA8Unorm &&
+                smoke.width*2==target.width && smoke.height*2==target.height &&
+                smoke.width==chain[0].width && smoke.height==chain[0].height;
+            id<MTLRenderPipelineState> smoke_pso=fold?x_contact_smoke_fold_multiply(target.pixelFormat):nil;
+            if (!smoke_pso) {
+                fold=0;
+                smoke_pso=smoke_hz?x_contact_smoke_half_multiply(target.pixelFormat):smoke?x_contact_smoke_multiply(target.pixelFormat):nil;
+            }
+            if (gpt_on) gpt_render(rp,"%s",fold?"ssao multiply + soft smoke folded":smoke_pso?"ssao multiply + soft smoke":pass==3&&variant==0?"ssao multiply":labels[pass]);
             blackbox_render_host(frame_serial, BB_HOST_SSAO);
             id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:rp];
             if (gpt_on) gpt_name(e);
@@ -1056,7 +1194,7 @@ static id<MTLTexture> x_ao_smoke_node(id<MTLTexture> scene,const PreTreatmentFra
 // by the existing encoders. No added scene copy, binding, target or Metal pass.
 static PreTreatmentGraph x_pre_treatment={.count=1,.external_inputs=POST_SPATIAL_INPUTS,.nodes={{
     // AO's optional geometry is requested by its enabled setting below. With
-    // AO Off this node only finishes smoke and requires no normal pyramid.
+    // AO Off this node only finishes smoke and requires no geometry.
     .name="ao/smoke composite",.id=0,.inputs=POST_BIT(POST_SCENE)|POST_BIT(POST_DEPTH),
     .outputs=POST_BIT(POST_SCENE),
     .intermediates=POST_BIT(POST_AO_MASK)|POST_BIT(POST_AO_PING)|POST_BIT(POST_AO_PONG)|POST_BIT(POST_SMOKE)|POST_BIT(POST_SMOKE_DEPTH),
@@ -1064,16 +1202,31 @@ static PreTreatmentGraph x_pre_treatment={.count=1,.external_inputs=POST_SPATIAL
 int render_pre_treatment_register(const PreTreatmentNode *node) {
     return pre_treatment_register(&x_pre_treatment,node);
 }
+static void x_scene_smoke(id<MTLTexture> scene, int depth_prepared) {
+    extern void render_soft_smoke_late(id<MTLTexture>, int);
+    render_soft_smoke_late(scene,depth_prepared);
+    if (diag_on && sign_diag_on) sign_diag_scene(cmd,scene);
+}
 static id<MTLTexture> x_pre_treatment_dispatch(id<MTLTexture> scene,id<MTLTexture> depth,
 #if NFS_GAME == NFS_GAME_MW
     unsigned samples,unsigned hdr,const X360PostParams *p,const X360PostView *view,unsigned mode) {
-    if (!x_pre_treatment.count) return scene;
+    if (!x_pre_treatment.count) {
+        if (!view) x_scene_smoke(scene,0);
+        return scene;
+    }
     if (view && view->source_view!=0x00919650u && view->source_view!=0x009196C0u) return scene;
     unsigned slot=view?(view->source_view==0x009196C0u?2:1):0;
     unsigned inputs=0;
     for (int i=0;i<x_pre_treatment.count;++i) inputs|=x_pre_treatment.nodes[i].inputs;
-    if (inputs&(POST_BIT(POST_NORMALS)|POST_BIT(POST_MINMAX))) shared_depth_request(slot,frame_serial);
-    render_shared_depth_pre_treatment(scene,depth,samples,hdr,p,view,mode);
+    if (inputs&(POST_BIT(POST_NORMALS)|POST_BIT(POST_MINMAX)))
+        shared_depth_request(slot,frame_serial,inputs&POST_BIT(POST_MINMAX)?SHARED_DEPTH_MINMAX:SHARED_DEPTH_NORMALS);
+    extern id<MTLTexture> render_soft_smoke_late_depth_target(id<MTLTexture>, id<MTLTexture>);
+    id<MTLTexture> smoke_depth=nil;
+    if (!view && x360_post_ssao_enabled() && render_ao_fold_enabled() && !x_contact_pair() && !rt_sun_applied())
+        smoke_depth=render_soft_smoke_late_depth_target(scene,depth);
+    if (!view && !smoke_depth) x_scene_smoke(scene,0);
+    int smoke_prepared=render_shared_depth_pre_treatment(scene,depth,samples,hdr,p,view,mode,smoke_depth);
+    if (smoke_depth) x_scene_smoke(scene,smoke_prepared);
     PreTreatmentFrame pre={.depth=depth,.params=p,.view=view,
         .geometry=shared_depth_get(slot,frame_serial)};
     return pre_treatment_run(&x_pre_treatment,scene,&pre);
@@ -1139,7 +1292,7 @@ float render_x360_post_view(uint32_t src, uint32_t dst, uint32_t vignette, const
     // Keep the previous-frame value until this epoch has a scene measurement:
     // black loading samples cannot initialize the caller's exposure snap.
     // Thereafter the opt-in SP path shares split's completed-only selection.
-    // Present bounds outstanding work to two frames: three slots leave a spare.
+    // Up to two earlier frames may still be in flight. Three slots cover them and the current frame.
     uint64_t lum_wait_ns=0;
     if (!view && (!x_lum_nowait() || !xr->lum_ready)) {
         for (unsigned i=0;i<X_LUM_SLOTS;++i) {
@@ -1218,9 +1371,9 @@ float render_x360_post_view(uint32_t src, uint32_t dst, uint32_t vignette, const
     ensure_cmd();
     id<MTLTexture> scene=view ? x_crop(sg->tex,view->source,&xr->scene[frame_serial&1]) : sg->tex;
     if (!scene) return -2;
-    extern void render_soft_smoke_late(id<MTLTexture> scene);
-    if(!view)render_soft_smoke_late(scene);
-    if (diag_on && sign_diag_on && !view) sign_diag_scene(cmd, scene);
+#if NFS_GAME != NFS_GAME_MW
+    if (!view) x_scene_smoke(scene,0);
+#endif
     id<MTLTexture> original_scene=scene;
     x_contact_depth(depth_tex,p,view);
     scene=x_pre_treatment_dispatch(scene,depth_tex,depth_rt&&depth_rt->ms?(unsigned)depth_rt->ms.sampleCount:1,x_edr_processing,p,view,x_mode_generation);
@@ -1363,35 +1516,80 @@ float render_x360_post_view(uint32_t src, uint32_t dst, uint32_t vignette, const
         vk.depth_bounds[j]=(view->depth[j]+0.5f)/size;
         vk.depth_bounds[j+2]=(view->depth[j]+view->depth[j+2]-0.5f)/size;
     }
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = proof<4?proof_color:out; rp.colorAttachments[0].level = proof<4?0:dl; rp.colorAttachments[0].slice = proof<4?0:dsl;
-    rp.colorAttachments[0].loadAction = proof<4 || post_cuts_full_target(view!=NULL,(unsigned)dl,(unsigned)dsl,w,h,(uint32_t)out.width,(uint32_t)out.height)?MTLLoadActionDontCare:MTLLoadActionLoad;
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    if (proof<4&&out.sampleCount>1) {
-        rp.colorAttachments[0].resolveTexture=proof_resolved;
-        rp.colorAttachments[0].storeAction=MTLStoreActionMultisampleResolve;
+    id<MTLRenderPipelineState> reference=composite;
+    id<MTLTexture> vt_pair_ms=nil,vt_pair_resolved=nil;
+    RenderTex *resolve=NULL;
+#if NFS_GAME == NFS_GAME_MW
+    if (!view && !x_edr_processing && !lamp && !HDRCLIP_ACTIVE &&
+        x_vt_4k_target(out) && w==out.width && h==out.height && dst==dev.backbuffer &&
+        x_vt_4k_enabled()) {
+        if (taps==21) {
+            id<MTLRenderPipelineState> fixed=x_vt_4k_pipeline();
+            if (fixed) composite=fixed;
+        }
+        // The lens pass will read the resolved colour before any more BB draws.
+        if (x360_post_drops_pending() && bb_rt.tex.pixelFormat==out.pixelFormat) resolve=&bb_rt;
+        if (diag_on && proof==4 && composite!=reference && bb_rt.tex.pixelFormat==out.pixelFormat && postfx_look_variant("postvtpair")) {
+            vt_pair_resolved=x_rt_format(w,h,0,out.pixelFormat);
+            MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat width:w height:h mipmapped:NO];
+            d.textureType=MTLTextureType2DMultisample;d.sampleCount=out.sampleCount;
+            d.usage=MTLTextureUsageRenderTarget;d.storageMode=MTLStorageModePrivate;
+            vt_pair_ms=vt_pair_resolved?[mtl newTextureWithDescriptor:d]:nil;
+            if (vt_pair_ms) resolve=&bb_rt;
+        }
     }
-    if (gpt_on) gpt_render_auto(rp, lamp?"x360 vt+lamp":"x360 vt");
-    blackbox_render_host(frame_serial, BB_HOST_TREATMENT);
-    id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:rp];
-    if (gpt_on) { gpt_name(e); gpt_phase = "after-vt"; }
-    if (view) x_destination(e,view->destination);
-    if(x_edr_processing && lamp)composite=x_edr_slot(X_EDR_VT,out.sampleCount,1);
-    [e setRenderPipelineState:x_edr_processing?composite:lamp ? lp_vt[view!=NULL][out.sampleCount] : composite];
-    if (HDRCLIP_ACTIVE) hdrclip_bind(e,HC_FINAL);
-    [e setFragmentTexture:scene atIndex:0];
-    [e setFragmentTexture:tsrc atIndex:1];
-    [e setFragmentTexture:vg && vg->tex ? vg->tex : xt_white atIndex:2];
-    [e setFragmentTexture:xt_bloomA atIndex:3];
-    [e setFragmentTexture:xt_dof atIndex:4];
-    [e setFragmentTexture:depth_tex atIndex:5];
-    [e setFragmentTexture:xt_bblur atIndex:6];
-    if (lamp) [e setFragmentTexture:lt_a atIndex:7];
-    [e setFragmentSamplerState:xs_lin atIndex:0];
-    [e setFragmentSamplerState:xs_vig atIndex:1];
-    [e setFragmentBytes:&vk length:sizeof vk atIndex:0];
-    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [e endEncoding];
+#endif
+    if (x_edr_processing && lamp) composite=x_edr_slot(X_EDR_VT,out.sampleCount,1);
+    id<MTLRenderPipelineState> current=lamp && !x_edr_processing ? lp_vt[view!=NULL][out.sampleCount] : composite;
+#if NFS_GAME == NFS_GAME_MW
+    if (proof == 4 && dst == dev.backbuffer && out == bb_rt.ms &&
+        post_cuts_full_target(view != NULL, (unsigned)dl, (unsigned)dsl, w, h, (uint32_t)out.width, (uint32_t)out.height)) {
+        rt_discard_resolved_samples(cmd, out);
+    }
+#endif
+    for (int arm=vt_pair_ms?0:1;arm<=1;++arm) {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = proof<4?proof_color:out; rp.colorAttachments[0].level = proof<4?0:dl; rp.colorAttachments[0].slice = proof<4?0:dsl;
+        rp.colorAttachments[0].loadAction = proof<4 || post_cuts_full_target(view!=NULL,(unsigned)dl,(unsigned)dsl,w,h,(uint32_t)out.width,(uint32_t)out.height)?MTLLoadActionDontCare:MTLLoadActionLoad;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        if (arm==0) {
+            rp.colorAttachments[0].texture=vt_pair_ms;
+        } else if (proof<4&&out.sampleCount>1) {
+            rp.colorAttachments[0].resolveTexture=proof_resolved;
+            rp.colorAttachments[0].storeAction=MTLStoreActionMultisampleResolve;
+        } else if (resolve && proof==4) {
+            rp.colorAttachments[0].resolveTexture=resolve->tex;
+            rp.colorAttachments[0].storeAction=MTLStoreActionStoreAndMultisampleResolve;
+        }
+        if (gpt_on) gpt_render_auto(rp, arm==0?"post 4K reference":lamp?"x360 vt+lamp":"x360 vt");
+        blackbox_render_host(frame_serial, BB_HOST_TREATMENT);
+        id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:rp];
+        if (gpt_on) { gpt_name(e); gpt_phase = "after-vt"; }
+        if (view) x_destination(e,view->destination);
+        [e setRenderPipelineState:arm==0 ? reference : current];
+        if (HDRCLIP_ACTIVE) hdrclip_bind(e,HC_FINAL);
+        [e setFragmentTexture:scene atIndex:0];
+        [e setFragmentTexture:tsrc atIndex:1];
+        [e setFragmentTexture:vg && vg->tex ? vg->tex : xt_white atIndex:2];
+        [e setFragmentTexture:xt_bloomA atIndex:3];
+        [e setFragmentTexture:xt_dof atIndex:4];
+        [e setFragmentTexture:depth_tex atIndex:5];
+        [e setFragmentTexture:xt_bblur atIndex:6];
+        if (lamp) [e setFragmentTexture:lt_a atIndex:7];
+        [e setFragmentSamplerState:xs_lin atIndex:0];
+        [e setFragmentSamplerState:xs_vig atIndex:1];
+        [e setFragmentBytes:&vk length:sizeof vk atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+    }
+    if (resolve && proof==4) resolve->stale=0;
+    if (vt_pair_ms) {
+        RenderTex held={.ms=vt_pair_ms,.tex=vt_pair_resolved,.stale=1};
+        msaa_resolve(&held);
+        x_post_shot(vt_pair_resolved,"treatment","4k","reference");
+        x_post_shot(resolve->tex,"treatment","4k","current");
+        diag_event("post 4K pair: frame=%llu",(unsigned long long)frame_serial);
+    }
     if(x_edr_processing && proof==4)render_hdr_scene_treated();
     if (HDRCLIP_ACTIVE && proof==4) {
         hdrclip_scan(out,HC_FINAL);
@@ -1629,7 +1827,9 @@ int render_lens_drops_view(uint32_t dst, const RainDrop *d, int n, uint32_t disp
         float rr = (authored ? LENS_DROP_RADIUS : X360E_DROP_RADIUS) * d[i].size, x0 = d[i].x * 2.0f - 1.0f, y0 = 1.0f - d[i].y * 2.0f;
         if (authored && LENS_DEFOCUS) rr *= LENS_DEFOCUS_EXPAND;
         q[i].rect[0] = x0; q[i].rect[1] = y0; q[i].rect[2] = x0 + rr / aspect * 2.0f; q[i].rect[3] = y0 + rr * 2.0f;
-        q[i].lc[0] = d[i].x - rr; q[i].lc[1] = d[i].y + rr; q[i].lc[2] = rr; q[i].lc[3] = -rr;
+        // the console's patch sits one drop below-left of the drop and shows car paint on the road at night; same extent and
+        // flip, centred on the drop's own footprint (x + r/2a, y - r/2) instead (owner decision, VERSIONS.md lens raindrops)
+        q[i].lc[0] = d[i].x + rr / (2.0f * aspect) - rr * 0.5f; q[i].lc[1] = d[i].y; q[i].lc[2] = rr; q[i].lc[3] = -rr;
         if (authored) {
             q[i].lc[0] = d[i].x; q[i].lc[1] = d[i].y; q[i].lc[2] = rr / aspect;
         }
@@ -1667,9 +1867,24 @@ void render_post_lazy_warm(void) {
     failed+=!x_contact_smoke_multiply(MTLPixelFormatRGBA16Float);
     failed+=!x_contact_smoke_half_multiply(MTLPixelFormatBGRA8Unorm);
     failed+=!x_contact_smoke_half_multiply(MTLPixelFormatRGBA16Float);
+#if NFS_GAME == NFS_GAME_MW
+    failed+=!x_contact_smoke_fold_multiply(MTLPixelFormatBGRA8Unorm);
+    failed+=!x_contact_smoke_fold_multiply(MTLPixelFormatRGBA16Float);
+#endif
     for (NSUInteger samples=1;samples<=8;samples*=2)
         if ([mtl supportsTextureSampleCount:samples]) failed+=!x_view_pso(samples);
-    failed+=!raindrops_library();
+#if NFS_GAME == NFS_GAME_MW
+    id<MTLTexture> target=bb_rt.ms ?: backbuffer_tex;
+    MTLPixelFormat format=target.pixelFormat;
+    if (pipeline_prewarm_enabled() && !getenv("NFS_NO_RAINWARM") &&
+        (format==MTLPixelFormatBGRA8Unorm || format==MTLPixelFormatRGBA16Float))
+        failed+=!raindrops_prepare(target.sampleCount,format);
+    else
+#endif
+        failed+=!raindrops_library();
+#if NFS_GAME == NFS_GAME_MW
+    if ([mtl supportsTextureSampleCount:2] && x_vt_4k_enabled()) failed+=!x_vt_4k_pipeline();
+#endif
     if (post_cuts_enabled()) {
         failed+=!post_cuts_curve_pipeline(mtl,MTLPixelFormatBGRA8Unorm);
         failed+=!post_cuts_curve_pipeline(mtl,MTLPixelFormatRGBA16Float);

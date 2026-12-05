@@ -174,8 +174,11 @@ static void half_depth_now(NSUInteger w, NSUInteger h) {
     half_z = soft_half_depth_texture(mtl, half_z, w, h);
     soft_half_encode_depth(mtl, cmd, ad_rt.tex, half_z, 0);
 }
-void soft_smoke_half_replay(NSArray *draws, id<MTLTexture> layer) {
-    half_depth_now(layer.width, layer.height);
+id<MTLTexture> soft_smoke_half_depth_target(id<MTLTexture> layer) {
+    return half_z=soft_half_depth_texture(mtl, half_z, layer.width, layer.height);
+}
+void soft_smoke_half_replay(NSArray *draws, id<MTLTexture> layer, int depth_prepared) {
+    if (!depth_prepared) half_depth_now(layer.width, layer.height);
     RTListScale s = {2, (uint32_t)layer.width, (uint32_t)layer.height, (__bridge void *)ad_rt.tex, (__bridge void *)half_z, 0, 0, 0, 0};
     half_replay(draws, layer, &s, 0, "soft smoke particles half");
 }
@@ -185,7 +188,10 @@ void soft_smoke_half_composite(id<MTLTexture> scene, id<MTLTexture> layer) {
 }
 int soft_smoke_half_ab_on(void) {
     static int on = -1;
-    if (on < 0) on = diag_on && getenv("BOOT_DIAG_SOFT_SMOKE_HALF_AB") != NULL;
+    if (on < 0) {
+        const char *ab = diag_on ? getenv("BOOT_DIAG_SOFT_SMOKE_HALF_AB") : NULL;
+        on = ab && strcmp(ab, "reference");
+    }
     return on;
 }
 void soft_smoke_half_ab(NSArray *draws, id<MTLTexture> layer, int half) {

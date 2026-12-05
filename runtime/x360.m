@@ -41,6 +41,8 @@
 #include "x360_internal.h"
 #include "materials.h"
 #include "temporal_state.h"
+#include "daynight_shadows.h"
+#include "rt_sun.h"
 #include "gen/x360_engine.inc"   // X360E_SHADOW_*: the shadow map size, focus and near plane (default.xex, else SHADOW_FALLBACK)
 
 #define SHADOW_FOCUS_FAR   0x00901AB0u
@@ -147,6 +149,10 @@ static void shadow_cull_restore(Cpu *c) {
 void f_006E44C0(Cpu *c) {                // shadow light camera + caster pass
     shadow_source_view = M32(c->esp + 4);
     x360_vp_set = 0;
+    if (shadow_source_view == 0x00919650u && rt_sun_mw_retire()) {
+        c->esp += 4;
+        return;
+    }
     f_006E44C0_orig(c);
     shadow_cull_restore(c);
 }
@@ -323,7 +329,7 @@ void x360_shadow_camera(Cpu *c, uint32_t view, uint32_t proj) {   // from d3dx.c
         float len = sqrtf(light[0] * light[0] + light[1] * light[1] + light[2] * light[2]), z = len > 0 ? light[2] / len : 0;
         diag_event("x360: sun direction %.3f %.3f %.3f, elevation %.1f deg, time of day %.4f%s", light[0], light[1], light[2],
                    asinf(z) * 57.29578f, F32(tod + 8),
-                   z < 0.7f ? " (X360 fit raises it to z 0.7, 44.4 deg)" : "");
+                   z < X360E_SHADOW_LIGHT_Z_MIN ? " (retail fit would apply the elevation clamp)" : "");
         memcpy(logged_light, light, 12);
     }
     if (fit != 2) {
@@ -332,14 +338,16 @@ void x360_shadow_camera(Cpu *c, uint32_t view, uint32_t proj) {   // from d3dx.c
     uint32_t source_plat = M32(shadow_source_view);
     memcpy(pv, G + source_plat, 64); memcpy(pp, G + source_plat + 0x40, 64);
     memcpy(&far, G + SHADOW_FOCUS_FAR, 4);
-    x360_shadow_fit(pv, pp[0], -pp[5], light, X360E_SHADOW_FOCUS_NEAR, far, out);
+    int clock_fit = daynight_shadows_fit(pv, pp[0], -pp[5], light, X360E_SHADOW_FOCUS_NEAR, far, out);
+    if (!clock_fit)
+        x360_shadow_fit(pv, pp[0], -pp[5], light, X360E_SHADOW_FOCUS_NEAR, far, out);
     static const float id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     memcpy(G + view, id, 64);
     memcpy(G + proj, out, 64);
     memcpy(x360_vp, out, 64); x360_vp_set = 1;
     static int logged;
-    if (diag_on && !logged++) diag_event("x360: shadow light camera: light dir %.3f %.3f %.3f, focus far %.1f, proj m00 %.4f m11 %.4f",
-                                          light[0], light[1], light[2], far, out[0], out[5]);
+    if (diag_on && !logged++) diag_event("x360: shadow light camera: light dir %.3f %.3f %.3f, focus far %.1f, proj m00 %.4f m11 %.4f, clock direction %d",
+                                          light[0], light[1], light[2], far, out[0], out[5], clock_fit);
 }
 
 #define SPLINE_TEXTURE 0x00982900u

@@ -31,6 +31,7 @@ struct ShadowFitInput {
     // PC port: the focus frustum's x/y scales from the player's own projection (m00, -m11), so a wider (Hor+) view
     // is covered; 0 = from cameraFov and the render target as on X360.
     float focusScaleX = 0.0f, focusScaleY = 0.0f;
+    bool unclamped = false;  // opt-in clock direction; retail fitting stays unchanged
 };
 
 struct ShadowFitResult {
@@ -196,7 +197,7 @@ ShadowFitResult FitShadowCamera(const ShadowFitInput &in) {
     } else {
         L = {L.x / len, L.y / len, L.z / len};
     }
-    if (!(L.z >= X360E_SHADOW_LIGHT_Z_MIN)) {  // 82456300: low sun -> raise the light to a minimum z and renormalise
+    if (!in.unclamped && !(L.z >= X360E_SHADOW_LIGHT_Z_MIN)) {  // 82456300: low sun -> raise the light to a minimum z and renormalise
         L.z = X360E_SHADOW_LIGHT_Z_MIN;
         L = Normalize(L);
     }
@@ -206,8 +207,10 @@ ShadowFitResult FitShadowCamera(const ShadowFitInput &in) {
     // then LiSPSM's optimal n, scaled and offset (X360E_SHADOW_N_*).
     const Vec3 forward{in.playerView.m[0][2], in.playerView.m[1][2], in.playerView.m[2][2]};
     const float cosGamma = Dot(forward, L);
-    const float sinGamma = std::sqrt(1.0f - cosGamma * cosGamma);
-    const float nOpt = (2.0f * (std::sqrt(zf * zn) + zn)) / (sinGamma * 2.0f);
+    const float sinGamma = std::sqrt(in.unclamped ? std::fmax(0.0f, 1.0f - cosGamma * cosGamma) :
+                                                                  1.0f - cosGamma * cosGamma);
+    const bool parallel = in.unclamped && sinGamma < 0.001f;
+    const float nOpt = (2.0f * (std::sqrt(zf * zn) + zn)) / ((parallel ? 1.0f : sinGamma) * 2.0f);
     const float n = ((nOpt + X360E_SHADOW_N_OFFSET) - X360E_SHADOW_N_OFFSET) * X360E_SHADOW_N_SCALE + X360E_SHADOW_N_OFFSET;
     r.sinGamma = sinGamma;
     r.n = n;
@@ -215,7 +218,9 @@ ShadowFitResult FitShadowCamera(const ShadowFitInput &in) {
     // 824563C0-82456564: light-space basis in view space. up = (0,0,-1) is the view axis.
     const Vec3 Lv = Normalize(TransformNormal(L, in.playerView));
     const Vec3 up{0.0f, 0.0f, -1.0f};
-    const Vec3 X = Normalize(Cross(Lv, up));
+    // At parallel/antiparallel views the usual cross product has no direction.
+    // Pick a transverse axis and use the orthographic limit of the light fit.
+    const Vec3 X = Normalize(Cross(Lv, parallel ? Vec3{0.0f, 1.0f, 0.0f} : up));
     const Vec3 Y = Normalize(Cross(Lv, X));
     Mat4 basis{};  // p * basis = (p.X, p.Lv, p.Y)
     basis.m[0][0] = X.x; basis.m[0][1] = Lv.x; basis.m[0][2] = Y.x;
@@ -229,6 +234,27 @@ ShadowFitResult FitShadowCamera(const ShadowFitInput &in) {
         c = TransformCoord(c, basis);
         mn = {std::fmin(mn.x, c.x), std::fmin(mn.y, c.y), std::fmin(mn.z, c.z)};
         mx = {std::fmax(mx.x, c.x), std::fmax(mx.y, c.y), std::fmax(mx.z, c.z)};
+    }
+
+    if (parallel) {
+        Mat4 ortho{};
+        const float dx = std::fmax(mx.x - mn.x, 0.0001f);
+        const float dy = std::fmax(mx.y - mn.y, 0.0001f);
+        const float dz = std::fmax(mx.z - mn.z, 0.0001f);
+        const float depth = dy * X360E_SHADOW_Y_SCALE * 0.5f;
+        // Light-space Y points at the light: map X/Z to texture XY and -Y to depth.
+        ortho.m[0][0] = 2.0f / dx;
+        ortho.m[2][1] = 2.0f / dz;
+        ortho.m[1][2] = -1.0f / depth;
+        ortho.m[3][0] = -(mx.x + mn.x) / dx;
+        ortho.m[3][1] = -(mx.z + mn.z) / dz;
+        // Keep the ordinary fit's extra light-axis room for off-screen casters.
+        ortho.m[3][2] = 0.5f + (mx.y + mn.y) * 0.5f / depth;
+        ortho.m[3][3] = 1.0f;
+        r.view = Identity();
+        r.proj = Multiply(in.playerView, Multiply(basis, ortho));
+        r.viewProj = r.proj;
+        return r;
     }
 
     // 82456580-82456654: projection centre and the frustum extents seen from it.
@@ -275,8 +301,8 @@ ShadowFitResult FitShadowCamera(const ShadowFitInput &in) {
 
 }  // namespace nfsmw_x360
 
-extern "C" void x360_shadow_fit(const float player_view[16], float focus_x, float focus_y, const float light_dir[3],
-                                float focus_near, float focus_far, float proj_out[16]) {
+static void shadow_fit(const float player_view[16], float focus_x, float focus_y, const float light_dir[3],
+                       float focus_near, float focus_far, float proj_out[16], bool unclamped) {
     nfsmw_x360::ShadowFitInput in{};
     for (int i = 0; i < 16; ++i) in.playerView.m[i / 4][i % 4] = player_view[i];
     in.cameraFov = 0;
@@ -287,6 +313,17 @@ extern "C" void x360_shadow_fit(const float player_view[16], float focus_x, floa
     in.focusFar = focus_far;
     in.focusScaleX = focus_x;
     in.focusScaleY = focus_y;
+    in.unclamped = unclamped;
     const nfsmw_x360::ShadowFitResult r = nfsmw_x360::FitShadowCamera(in);
     for (int i = 0; i < 16; ++i) proj_out[i] = r.proj.m[i / 4][i % 4];
+}
+
+extern "C" void x360_shadow_fit(const float player_view[16], float focus_x, float focus_y, const float light_dir[3],
+                                float focus_near, float focus_far, float proj_out[16]) {
+    shadow_fit(player_view, focus_x, focus_y, light_dir, focus_near, focus_far, proj_out, false);
+}
+
+extern "C" void x360_shadow_fit_unclamped(const float player_view[16], float focus_x, float focus_y, const float light_dir[3],
+                                          float focus_near, float focus_far, float proj_out[16]) {
+    shadow_fit(player_view, focus_x, focus_y, light_dir, focus_near, focus_far, proj_out, true);
 }

@@ -31,8 +31,9 @@ static unsigned next_data = 0x10000, drawn, assets;
 static int glyphs_xbox(void) { return 1; }
 static int mode(void) { return 1; }
 void diag_event(const char *s, ...) { (void)s; }
-void diag_png(const char *p, const void *b, uint32_t w, uint32_t h, uint32_t stride, int bgra) {
+int diag_png(const char *p, const void *b, uint32_t w, uint32_t h, uint32_t stride, int bgra) {
     (void)p;(void)b;(void)w;(void)h;(void)stride;(void)bgra;
+    return 1;
 }
 uint32_t gmalloc(uint32_t n) { unsigned p=next_data; next_data+=n; return p; }
 uint32_t extra_texture_add(Cpu *c, const uint8_t rec[124], const uint8_t pl[32],

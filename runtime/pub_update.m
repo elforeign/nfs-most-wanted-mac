@@ -25,6 +25,7 @@
 #define PU_UPDATES @"Library/Application Support/NFSMW-Setup/updates"
 #endif
 #include "pub_update_rehearsal.h"
+#include "pub_update_trust.h"
 #include "pub_update_write.h"
 #include "bundle_roots.h"
 
@@ -72,20 +73,24 @@ static NSData *PUProofBytes(NSString *path, NSUInteger cap) {
     close(fd);
     return data;
 }
-static BOOL PUAdmit(NSString *directory, NSString *tag, NSString *asset, NSString *checksum) {
+static const char *PUAdmit(NSString *directory, NSString *tag, NSString *asset, NSString *checksum) {
+    static const char *const assetError = "Retained update assets do not match the signed manifest.";
     NSString *path = [directory stringByAppendingPathComponent:[asset stringByAppendingString:@".manifest"]];
     NSData *raw = PUProofBytes(path, PUM_MANIFEST_MAX);
     NSData *signature = PUProofBytes([path stringByAppendingString:@".sig"], PUM_SIGNATURE_MAX);
     PUMManifest proof;
-    if (!pum_verify(raw.bytes, raw.length, signature.bytes, signature.length,
-                    PU_REPOSITORY, PU_PRODUCT, tag.UTF8String, &proof) ||
-        strcmp(proof.dmg.name, asset.UTF8String) || strcmp(proof.checksum.name, checksum.UTF8String)) return NO;
+    const char *error = PUVerifyUpdate(raw, signature, PU_REPOSITORY, PU_PRODUCT, tag.UTF8String, &proof,
+                                       PUTrustSupport());
+    if (error) return error;
+    if (strcmp(proof.dmg.name, asset.UTF8String) || strcmp(proof.checksum.name, checksum.UTF8String))
+        return assetError;
     for (NSString *name in @[asset, checksum]) {
         struct stat st;
-        if (lstat([directory stringByAppendingPathComponent:name].fileSystemRepresentation, &st) || !S_ISREG(st.st_mode)) return NO;
+        if (lstat([directory stringByAppendingPathComponent:name].fileSystemRepresentation, &st) || !S_ISREG(st.st_mode)) return assetError;
     }
     return pum_verify_file(&proof.dmg, [directory stringByAppendingPathComponent:asset].fileSystemRepresentation) &&
-        pum_verify_file(&proof.checksum, [directory stringByAppendingPathComponent:checksum].fileSystemRepresentation);
+        pum_verify_file(&proof.checksum, [directory stringByAppendingPathComponent:checksum].fileSystemRepresentation)
+        ? NULL : assetError;
 }
 static NSString *const PrepareScript =
 @"\n"
@@ -184,8 +189,12 @@ static NSString *const PrepareScript =
 @"            raise RuntimeError('Cannot detach the update image (exit %s). Close files on it and retry. See helper.log' % result.returncode)\n"
 @"        time.sleep(1)\n"
 @"    check_cancel()\n"
+@"    world = []\n"
+@"    if profile.name == 'Combined':\n"
+@"        world = ['--world', 'combined']\n"
+@"        os.environ['NFSMW_SETUP_DATA'] = str(profile.parent)\n"
 @"    with contextlib.redirect_stdout(stream):\n"
-@"        rc = backend.main(['--stage-only', " PU_STAGE_GAME "'--stage', str(job / 'staged'), '--dest', str(destination), '--events', '--source-replies', str(job / 'source-replies')])\n"
+@"        rc = backend.main(['--stage-only', " PU_STAGE_GAME "'--stage', str(job / 'staged'), '--dest', str(destination), '--events', '--source-replies', str(job / 'source-replies')] + world)\n"
 @"    if rc or stream.error: raise RuntimeError(stream.error or 'Rebuild failed. Open the log')\n"
 @"    check_cancel()\n"
 @"    ready = job / 'staged/ready.json'\n"
@@ -257,7 +266,9 @@ int main(int argc, const char **argv) {
 #endif
         if (ok && [receipt[@"state"] isEqual:@"verified"] && [receipt[@"setup_path"] isEqual:setup]) {
             // A progress receipt cannot authorize execution of release-supplied Python.
-            ok = PUAdmit(job, delivery[1], delivery[2], delivery[3]);
+            const char *error = PUAdmit(job, delivery[1], delivery[2], delivery[3]);
+            ok = !error;
+            if (error) WorkerProgress(@"failed", [NSString stringWithUTF8String:error]);
             // Delivery verifies that the signed Setup's version matches this release tag.
             NSString *tag = delivery[1];
             ok = ok && [tag hasPrefix:@"v"] && tag.length > 1 &&
@@ -352,7 +363,16 @@ static NSString *PUApplicationPath(void) {
 #endif
 }
 // Each game keeps its own update jobs: one app never adopts or overwrites the other's update.
-static NSString *PUUpdates(void) { return [NSHomeDirectory() stringByAppendingPathComponent:PU_UPDATES]; }
+static BOOL PUCombined(void) {
+    return [NSBundle.mainBundle.bundleIdentifier isEqual:@"io.github.nfs-combined-native-mac"];
+}
+static NSString *PUInstalledVersion(void) {
+    return [NSBundle.mainBundle objectForInfoDictionaryKey:PUCombined() ? @"NFSCarbonSetupVersion" : @"CFBundleShortVersionString"];
+}
+static NSString *PUUpdates(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:PUCombined() ?
+        @"Library/Application Support/NFSMW-Setup/Combined/updates" : PU_UPDATES];
+}
 static BOOL PUAlive(void) {
     if (pu_worker.running) return YES;
     int fd = open([pu_job stringByAppendingPathComponent:@"prepare.lock"].fileSystemRepresentation, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -365,10 +385,11 @@ static BOOL PUReady(void) {
     NSString *ready = [pu_job stringByAppendingPathComponent:@"staged/ready.json"];
     NSDictionary *descriptor = PURead(ready);
     NSDictionary *dest = descriptor[@"destination"];
+    id release = PUCombined() ? PURead([pu_job stringByAppendingPathComponent:@"target-version.json"])[@"version"] : descriptor[@"version"];
     return [index[@"format_version"] isEqual:@1] && [index[@"job"] isEqual:pu_job] &&
         [index[@"ready"] isEqual:ready] && [index[@"profile"] isEqual:PUProfile()] &&
         [index[@"destination"] isEqual:PUApplicationPath()] &&
-        [descriptor[@"format_version"] isEqual:@1] && [descriptor[@"version"] isEqual:[NSString stringWithUTF8String:pu_latest]] &&
+        [descriptor[@"format_version"] isEqual:@1] && [release isEqual:[NSString stringWithUTF8String:pu_latest]] &&
         [dest isKindOfClass:NSDictionary.class] && [dest[@"path"] isEqual:index[@"destination"]] &&
         ![NSFileManager.defaultManager fileExistsAtPath:[pu_job stringByAppendingPathComponent:@"staged/.apply-failed.json"]];
 }
@@ -383,7 +404,7 @@ static void PULoad(void) {
             pu_asset = [entry[@"asset"] isKindOfClass:NSString.class] ? entry[@"asset"] : nil; pu_checksum = [entry[@"checksum"] isKindOfClass:NSString.class] ? entry[@"checksum"] : nil; pu_size = [entry[@"size"] isKindOfClass:NSNumber.class] ? [entry[@"size"] unsignedLongLongValue] : 0;
             NSString *version = entry[@"version"];
             if ([version isKindOfClass:NSString.class]) snprintf(pu_latest, sizeof pu_latest, "%s", version.UTF8String);
-            NSString *current = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+            NSString *current = PUInstalledVersion();
             if (current && pu_compare_versions(pu_latest, current.UTF8String) <= 0 &&
                 !PURead([PUProfile() stringByAppendingPathComponent:@".update-ready.json"])) {
                 pu_job = nil; snprintf(pu_current, sizeof pu_current, "%s", current.UTF8String); pu_state = PU_UP_TO_DATE;
@@ -408,7 +429,7 @@ static void PULoad(void) {
     if (pu_busy() && !PUAlive()) pu_error("Preparation was interrupted. Retry or open the log");
 }
 static int mac_version(char *out, size_t cap) {
-    NSString *v = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    NSString *v = PUInstalledVersion();
     snprintf(out, cap, "%s", v ? v.UTF8String : ""); return v != nil;
 }
 

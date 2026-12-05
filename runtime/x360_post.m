@@ -25,6 +25,10 @@
 __attribute__((weak,noinline)) void render_float_scene_final(int preserve) { (void)preserve; }
 __attribute__((weak,noinline)) void render_float_scene_begin(void) {}
 __attribute__((weak,noinline)) void render_float_scene_post_target(uint32_t surface) { (void)surface; }
+__attribute__((weak,noinline)) void render_gbuffer_post_done(void) {}
+extern void render_mw_lamp_pools(uint32_t scene_texture, uint32_t platform,
+                                const X360PostView *view);
+__attribute__((weak,noinline)) void rt_sun_mw_post(uint32_t scene, uint32_t platform) { (void)scene; (void)platform; }
 #include "gen/x360_shader_lits.inc"   // X360S_VT_* (render_post.m fs_vt): the player's X360 shader constants, else this port's own values
 #include "gen/x360_engine.inc"       // X360E_*: the post constants from the player's default.xex, else this port's own values (X360_ENGINE_CONSTS 0)
 
@@ -112,6 +116,7 @@ static int tone_curve_x360(void) {
 // BOOT_DIAG_LOOK_AB=1: old,b0,b25,b50,b100,c0,c50,c100.
 static char look_vars[16][16];
 static int look_nvars = -1, look_state, look_var;   // state 1 base shot taken, 2 the held pass draws variant look_var, 3 its shot set
+static int look_repeat;
 static char look_base[512];
 static int look_ab(void) {
     if (look_nvars < 0) {
@@ -154,6 +159,17 @@ int x360_post_ssao_enabled(void) {
     return on;
 }
 int postfx_look_variant(const char *v) { return look_var_is(v); }   // lighting.c: `wlorig` / `wlneutral`
+const char *postfx_look_tree_bench(void) {
+    if (look_state == 2 || look_state == 3) {
+        const char *arm = look_vars[look_var];
+        if (!strcmp(arm, "treebenchon") || !strcmp(arm, "treebenchoff")) return arm;
+    }
+    return NULL;
+}
+const char *postfx_look_tree_proof(void) {
+    if (look_state == 2 && !strncmp(look_vars[look_var], "treeproof", 9)) return look_vars[look_var] + 9;
+    return NULL;
+}
 // headlights.m: a feature named in the list runs for the whole diagnostic run, so its held variant is ready
 int postfx_look_listed(const char *v) {
     if (!look_ab()) return 0;
@@ -378,7 +394,10 @@ int postfx_ab_shot(char *path, size_t n) {
     }
     if (look_ab()) {                                         // BOOT_DIAG_LOOK_AB: the held variants of a shot
         if (look_state == 2) {
-            snprintf(path, n, "%.*s_%s.png", (int)(strlen(look_base) - 4), look_base, look_vars[look_var]);
+            // Held tree proofs compare the same face in the six-frame car cube update cycle.
+            if (postfx_look_tree_proof() && ++look_repeat < 6) return 0;
+            if (postfx_look_tree_bench()) path[0] = 0;
+            else snprintf(path, n, "%.*s_%s.png", (int)(strlen(look_base) - 4), look_base, look_vars[look_var]);
             look_state = 3;
             return 1;
         }
@@ -402,8 +421,13 @@ int postfx_ab_shot(char *path, size_t n) {
 }
 // pacing.c, at the end of each main-loop pass: 1 = drop this pass's real time (the next pass draws the same scene).
 int postfx_ab_hold(void) {
-    if (look_state == 1) { look_var = 0; look_state = 2; return 1; }
-    if (look_state == 3) { look_state = ++look_var < look_nvars ? 2 : 0; return 1; }
+    if (look_state == 1) { look_var = look_repeat = 0; look_state = 2; return 1; }
+    if (look_state == 2 && postfx_look_tree_proof()) return 1;
+    if (look_state == 3) {
+        if (!postfx_look_tree_bench() || ++look_repeat == 24) { ++look_var; look_repeat = 0; }
+        look_state = look_var < look_nvars ? 2 : 0;
+        return 1;
+    }
     if (ab_state == 1) { ab_state = 2; return 1; }
     int extra = ab == 3 ? 5 : ab == 4 ? SKIP_AB_STAGES : 0;
     if (ab_state == 3) { ab_var = 1; ab_state = extra ? 4 : 0; return 1; }
@@ -582,6 +606,7 @@ void f_006D4620(Cpu *c) {                                  // rain on the lens (
 }
 // f_006D53D0: the deferred drops, after the X360 composite (1) or, if the PC treatment runs instead, before it (0)
 static int split_pc_scope(Cpu *c,const X360PostView *view,int treatment);
+int x360_post_drops_pending(void) { return drops_deferred && ndrops > 0; }
 static void raindrops_after(Cpu *c, int composited) {
     if (!drops_deferred) return;
     drops_deferred = 0;
@@ -633,10 +658,15 @@ static int split_pc_post(Cpu *c,const X360PostView *view);
 static void post_apply(Cpu *c, const X360PostView *view) {    // parameter builder and caller, full or local source
     uint32_t vtw = M32(VT_TECHNIQUE), vt = M32(VT_PLAT);
     int shadow = !postfx_x360() && postfx_ab();              // A/B: the X360 chain into a scratch target, then PC's
-    if (!view && ((!postfx_x360() && !shadow) || !vtw || !vt || M32(vtw + 40) == 1)) { raindrops_after(c, 0); pc_treatment(c); return; }
     // the ping-pong index as PC's code uses it (signed): the screen filter FUN_006d3850 leaves it at -1, and then
     // the source is the entry before the arrays (0093DEF4) and the next index is 0
     int32_t cur = (int32_t)M32(VT_PINGPONG);
+    if (!view && cur >= -1 && cur <= 1) rt_sun_mw_post(M32(SCREEN_TEXTURES + 4 * cur),PLAYER_VIEW);
+    if (view || (cur >= -1 && cur <= 1))
+        render_mw_lamp_pools(view ? 0 : M32(SCREEN_TEXTURES + 4 * cur),
+                             view ? M32(view->source_view) : PLAYER_VIEW, view);
+    if (!view) render_gbuffer_post_done();
+    if (!view && ((!postfx_x360() && !shadow) || !vtw || !vt || M32(vtw + 40) == 1)) { raindrops_after(c, 0); pc_treatment(c); return; }
     uint32_t next = (uint32_t)(cur + 1) & 0x80000001u;
     if ((int32_t)next < 0) next = ((next - 1) | 0xFFFFFFFEu) + 1;
     uint32_t to_bb = M8(c->esp + 4);
@@ -706,7 +736,7 @@ static void post_apply(Cpu *c, const X360PostView *view) {    // parameter build
           diag_event("look: bloom %d%% (scale %.2f, mask %s), colour filter %d%%, colour-term curve %s", bl, p.bloom_scale, p.bloom_mask_pc == 2 ? "none" : p.bloom_mask_pc ? "pc" : "x360", cl, tone_curve_x360() ? "x360 (BlackBloomCurve)" : "pc (ColourBloomCurve)");
       } }
     if (ab == 3 && ab_state == 4 && ab_var >= 2) p.debug = ab_var - 1;   // 1 input, 2 t, 3 magenta, 4 bloom mask
-    if (look_var_is("raw")) p.debug = 1;                  // BOOT_DIAG_LOOK_AB `raw`: the chain's input, untreated
+    if (look_var_is("raw") || look_var_is("beam3raw")) p.debug = 1; // the chain's input, untreated
     if (look_var_is("ssaodepth")) p.debug = 5; // held float depth sidecar for ssao_test.py --compare
     if ((probe_sig & PROBE_POSTFX) && !shadow) p.debug = 3;  // BOOT_DIAG_PROBE: the composite outputs magenta
     p.vignette = F32(vt + 0x17C);

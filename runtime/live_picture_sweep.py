@@ -107,7 +107,7 @@ def build_sources(root):
     build = (root / 'runtime/build.sh').read_text()
     selected = build.split('if [ "${NFS_PUBLIC:-0}" = 1 ]; then', 1)[1]
     private = selected.split('\nelse\n', 1)[1].split('\nfi\n', 1)[0]
-    command = build.split('\nclang \\\n', 1)[1]
+    command = build.split('\n    -- \\\n', 2)[1]
     return sorted(set(re.findall(r'^\s+([\w-]+\.(?:c|m|mm))\s*\\?\s*$', private + '\n' + command, re.M)))
 
 

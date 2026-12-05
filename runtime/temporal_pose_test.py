@@ -9,6 +9,7 @@ traffic/cop lifetime reuse, reflection-first, split P0/P1, missing/unencoded
 frames, resets, overflow, skipped records and a disabled-path entry counter.
 Autodiscovered by offline_tests.sh; no game, assets, Metal or sockets required.
 """
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -33,13 +34,13 @@ def main():
     for name in ('materials_car_diagnostics', 'materials_car_part_diagnostics'):
         body = function(diag, name)
         assert ('f_0074E160_orig(c)' if name == 'materials_car_diagnostics' else 'f_007387E0_orig(c)') in body
-    for name, delegate in [('f_0074E160', 'materials_car_diagnostics'),
+    for name, delegate in [('car_render_call', 'materials_car_diagnostics'),
                            ('f_007387E0', 'materials_car_part_diagnostics'),
                            ('f_006D7660', 'materials_queue_record'),
                            ('f_006E0200', 'materials_queue_flush')]:
         assert f'if (!temporal_state_requested) {{ {delegate}(c); return; }}' in function(materials, name)
     assert 'if (temporal_state_requested) temporal_materials_pose_append(old);' in function(materials, 'f_006E0AB0')
-    names = ['f_0074E160', 'f_007387E0', 'temporal_materials_model_render',
+    names = ['car_render_call', 'f_0074E160', 'f_007387E0', 'temporal_materials_model_render',
              'temporal_materials_pose_append', 'f_006DA9B0', 'f_006E0AB0',
              'materials_queue_record', 'f_006D7660', 'materials_queue_flush', 'f_006E0200']
     destructible = ['f_0073B9C0', 'f_00749BE0', 'f_00753650', 'f_0075A130',
@@ -64,7 +65,10 @@ def main():
                 command.append('-D' + mutation)
             p = subprocess.run(command, capture_output=True, text=True)
             assert p.returncode == 0, p.stderr[-6000:]
-            p = subprocess.run([str(exe)], capture_output=True, text=True)
+            # The harness has no guest memory: keep the wet-road reflection on the game's own mirror (the default
+            # ground mirror reads the car's ground height from guest memory).
+            env = dict(os.environ, NFS_ROAD_REFLECTION_CAR_GROUND='0')
+            p = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
             print(label + ': ' + p.stdout.strip(), flush=True)
             assert p.returncode == rc, p.stderr[-6000:]
             assert 'AddressSanitizer' not in p.stderr and 'runtime error:' not in p.stderr, p.stderr[-6000:]

@@ -10,6 +10,10 @@
 // full-screen request policy.
 #include "roots.h"
 #import <Cocoa/Cocoa.h>
+#include "game_select.h"
+#if defined(NFS_GAME_PRIVATE) && NFS_GAME == NFS_GAME_PRIVATE
+#include "world_choice.h"
+#endif
 #import <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -751,11 +755,18 @@ const char *app_start(int argc, char **argv) {
     unsetenv("_NFS_RESTART_CWD"); // the waiter forwards it; only the replacement consumes it
     @autoreleasepool {
         app_bundled = NSBundle.mainBundle.bundleIdentifier != nil;
+#if defined(NFS_GAME_PRIVATE) && NFS_GAME == NFS_GAME_PRIVATE
+        if (world_choice_check_profile() < 0) exit(2);
+#endif
         log_setup();
         extern void pub_update_launch(int *, char ***, const char *);
         pub_update_launch(&argc, &argv, userdata_dir());
         restart_capture(argv);  // update startup tokens have been consumed before a later settings restart
         profile_lock();
+#if defined(NFS_GAME_PRIVATE) && NFS_GAME == NFS_GAME_PRIVATE
+        // Recover or apply a pending update before reading the Combined manifest.
+        if (world_choice_init() < 0) exit(2);
+#endif
         if (roots_exported()) {
             const char *pc = roots_pc_choice(NULL, NULL);
             char reason[1400];

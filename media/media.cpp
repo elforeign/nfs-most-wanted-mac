@@ -911,7 +911,11 @@ struct AudioOutput::Impl {
     AudioStreamID stream = 0;
     AudioStreamBasicDescription saved_format = {};
     UInt32 saved_mixing = 1;
+    bool restore_mixing = false;
     bool passthrough = false;
+    const uint8_t *carrier = nullptr;
+    size_t carrier_size = 0;
+    std::atomic<size_t> carrier_offset{0};
     bool offline = false;           // open_offline: no device, render_offline() pulls
     bool fake = false;              // NFS_AUDIO_FAKE_DEVICE: drained by fake_thread at the device rate
     std::atomic<bool> fake_run{false};
@@ -1042,7 +1046,15 @@ struct AudioOutput::Impl {
             return noErr;
         }
         AudioBuffer &b = out->mBuffers[s->stream_index];
-        s->take_bytes((uint8_t *)b.mData, b.mDataByteSize);
+        if (s->carrier && b.mData && b.mDataByteSize) {
+            size_t offset = s->carrier_offset.load(std::memory_order_relaxed);
+            size_t have = std::min<size_t>(b.mDataByteSize, s->carrier_size - offset);
+            memcpy(b.mData, s->carrier + offset, have);
+            memset(static_cast<uint8_t *>(b.mData) + have, 0, b.mDataByteSize - have);
+            s->carrier_offset.store(offset + have, std::memory_order_relaxed);
+        } else {
+            s->take_bytes((uint8_t *)b.mData, b.mDataByteSize);
+        }
         return noErr;
     }
     bool open_passthrough();
@@ -1108,22 +1120,35 @@ bool AudioOutput::Impl::open_passthrough() {
                                     kAudioObjectPropertyElementMain};
     UInt32 n = sizeof dev;
     if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, nullptr, &n, &dev) != noErr || !dev) return false;
+    if (carrier) {
+        UInt32 transport = 0;
+        n = sizeof transport;
+        a = {kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        if (AudioObjectGetPropertyData(dev, &a, 0, nullptr, &n, &transport) != noErr ||
+            transport != kAudioDeviceTransportTypeHDMI) return false;
+    }
     AudioStreamBasicDescription ac3 = {};
     stream = find_encoded_stream(dev, mode, &ac3, &stream_index);
     if (!stream) return false;
     pid_t pid = getpid();
     a = {kAudioDevicePropertyHogMode, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     if (AudioObjectSetPropertyData(dev, &a, 0, nullptr, sizeof pid, &pid) != noErr) { stream = 0; return false; }
+    passthrough = true;                                          // from here on close_passthrough() undoes it
+    read_physical_format(stream, &saved_format);
+    if (carrier && saved_format.mFormatID != kAudioFormatLinearPCM) {
+        // The standalone probe requires a known format it can safely restore.
+        saved_format = {};
+        close_passthrough();
+        return false;
+    }
     a = {kAudioDevicePropertySupportsMixing, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     n = sizeof saved_mixing;
     if (AudioObjectGetPropertyData(dev, &a, 0, nullptr, &n, &saved_mixing) == noErr) {
         UInt32 off = 0;
-        AudioObjectSetPropertyData(dev, &a, 0, nullptr, sizeof off, &off);
+        restore_mixing = AudioObjectSetPropertyData(dev, &a, 0, nullptr, sizeof off, &off) == noErr;
     }
     AudioObjectPropertyAddress pf = {kAudioStreamPropertyPhysicalFormat, kAudioObjectPropertyScopeGlobal,
                                      kAudioObjectPropertyElementMain};
-    n = sizeof saved_format;
-    AudioObjectGetPropertyData(stream, &pf, 0, nullptr, &n, &saved_format);
     // close() gives this format back, so it must be PCM. A stream that is still encoded here was left so by an earlier
     // passthrough (or is still switching back from our own last close): restoring that encoded format would leave the
                                                                                                                 
@@ -1135,7 +1160,6 @@ bool AudioOutput::Impl::open_passthrough() {
         fprintf(stderr, "media: \"%s\" was in an encoded format (%s) before passthrough: will restore %s\n",
                 device_name(dev).c_str(), was.c_str(), saved_format.mFormatID ? format_text(saved_format).c_str() : "nothing");
     }
-    passthrough = true;                                          // from here on close_passthrough() undoes it
     if (AudioObjectSetPropertyData(stream, &pf, 0, nullptr, sizeof ac3, &ac3) != noErr ||
         !wait_physical_format(stream, ac3, 1000)) {
         close_passthrough();
@@ -1154,13 +1178,14 @@ void AudioOutput::Impl::close_passthrough() {
                                      kAudioObjectPropertyElementMain};
     // The switch back is asynchronous: wait for it while still holding the device, so the next open (Snd re-creates its
     // device within milliseconds) reads the restored PCM format, and nothing plays PCM into the encoded one meanwhile.
-    if (saved_format.mFormatID && AudioObjectSetPropertyData(stream, &pf, 0, nullptr, sizeof saved_format, &saved_format) == noErr &&
-        !wait_physical_format(stream, saved_format, 1000))
-        fprintf(stderr, "media: \"%s\": the format did not switch back to %s within 1 s\n", device_name(dev).c_str(),
+    if (saved_format.mFormatID && (AudioObjectSetPropertyData(stream, &pf, 0, nullptr, sizeof saved_format, &saved_format) != noErr ||
+        !wait_physical_format(stream, saved_format, 1000)))
+        fprintf(stderr, "media: \"%s\": could not restore %s\n", device_name(dev).c_str(),
                 format_text(saved_format).c_str());
     AudioObjectPropertyAddress a = {kAudioDevicePropertySupportsMixing, kAudioObjectPropertyScopeGlobal,
                                     kAudioObjectPropertyElementMain};
-    AudioObjectSetPropertyData(dev, &a, 0, nullptr, sizeof saved_mixing, &saved_mixing);
+    if (restore_mixing) AudioObjectSetPropertyData(dev, &a, 0, nullptr, sizeof saved_mixing, &saved_mixing);
+    restore_mixing = false;
     pid_t none = -1;
     a = {kAudioDevicePropertyHogMode, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     AudioObjectSetPropertyData(dev, &a, 0, nullptr, sizeof none, &none);
@@ -1210,6 +1235,24 @@ bool AudioOutput::Impl::open_fake() {
 
 AudioOutput::AudioOutput() : d(new Impl) {}
 AudioOutput::~AudioOutput() { close(); }
+
+bool AudioOutput::open_eac3_carrier(const uint8_t *bytes, size_t size) {
+    if (!bytes || !size || size % Ac3Spdif::kEac3BurstBytes) return false;
+    d->mode = OutputMode::DolbyDigitalPlus;
+    d->carrier = bytes;
+    d->carrier_size = size;
+    d->carrier_offset = 0;
+    if (d->open_passthrough()) {
+        d->opened_on = d->dev;
+        return true;
+    }
+    d->carrier = nullptr;
+    return false;
+}
+
+size_t AudioOutput::eac3_carrier_consumed() const {
+    return d->carrier_offset.load(std::memory_order_relaxed);
+}
 
 bool AudioOutput::open(OutputMode mode, int rate) {
     if (g_fail_opens > 0 && g_fail_opens-- > 0) return false;
@@ -1298,6 +1341,7 @@ void AudioOutput::close() {
         return;
     }
     d->close_passthrough();
+    d->carrier = nullptr;
     if (d->unit) {
         AudioOutputUnitStop(d->unit);
         AudioUnitUninitialize(d->unit);

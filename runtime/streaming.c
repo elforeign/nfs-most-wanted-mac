@@ -8,6 +8,7 @@
 //  -> DetermineStreamingSections FUN_0072DD70 marks the zone's set needed (its LoadingSection's GetSectionsToLoad
 //  0072C750, else the drivable section's visible list) and unloads every other loaded section at once. So the next
 //  zone's sections start loading only when the camera crosses into it, and appear 0.1-0.2 s later, 200-800 m away.
+//  In split screen the same native path handles both entries and records which player needs each section.
 //
 // NFS_WORLD_STREAMING=ahead (F10 Graphics "World streaming", default ahead): the zones the camera is about to reach
 // (drivable sections sampled along its velocity up to 3 s / 300 m ahead, and on a 60 m ring around it for turns) are
@@ -29,6 +30,8 @@
 #define FN_ADD_CURRENT 0x00728060u      // TrackStreamer::AddCurrentStreamingSections (this, short*, n, position)
 #define SIMTIME 0x009885D8u
 #define POOL_EXTRA 0x8000000u           // +128 MB
+#define ENTRY0 (TS + 0xC0)
+#define ENTRY1 (ENTRY0 + 0x64)
 
 static int mode = -1;                   // 0 pc, 1 ahead
 static int boot_mode = -1;              // the mode the pool was sized for
@@ -49,10 +52,10 @@ static uint32_t gpt, gbuf;              // guest scratch: a bVector2, a section 
 static uint64_t frames;
 static float sim(void) { return MF32(SIMTIME); }
 
-static int find_zone(Cpu *c, float x, float y) {
-    MF32(gpt) = x; MF32(gpt + 4) = y;
+static int find_zone(Cpu *c, uint32_t point, float x, float y) {
+    MF32(point) = x; MF32(point + 4) = y;
     c->ecx = VSM;
-    uint32_t d = call_guest(c, FN_FIND_DRIVABLE, 1, &gpt);
+    uint32_t d = call_guest(c, FN_FIND_DRIVABLE, 1, &point);
     return d ? (int16_t)M16(d + 0xC) : -1;
 }
 
@@ -70,8 +73,108 @@ static int ahead_add(int16_t z, uint64_t now) {   // 1: new
 static void pool_log(const char *what);
 static int ahead_live(int i, uint64_t now) { return now - ahead[i].seen < 3000000000ull; }
 
-static void sample(Cpu *c) {
-    uint32_t e = TS + 0xC0;
+// Split replay only. A numeric setting removes one P2-exclusive section at a
+// normal zone switch, so the native unload path supplies the negative control.
+static int split_stream_probe(void) {
+    static int setting = -2;
+    if (!diag_on) return -1;
+    if (setting == -2) {
+        const char *value = getenv("BOOT_DIAG_SPLIT_STREAM");
+        setting = -1;
+        if (value) {
+            char *end;
+            long section = strtol(value, &end, 10);
+            if (!strcmp(value, "watch")) setting = 0;
+            else if (end != value && !*end && section > 0 && section < 0xA8C) setting = (int)section;
+        }
+    }
+    return setting;
+}
+
+static int split_stream_active(void) {
+    uint32_t sys = M32(0x009885E0u);
+    return M32(0x00925E90u) == 6 && sys && M32(sys + 0x2C) == 3 &&
+           !M32(0x009885C8u) && M32(0x0092D884u) == 2 &&
+           M8(ENTRY0 + 0x1C) && M8(ENTRY1 + 0x1C);
+}
+
+static void split_stream_drop(int number) {
+    if (number <= 0 || !split_stream_active()) return;
+    float dx = MF32(ENTRY1) - MF32(ENTRY0), dy = MF32(ENTRY1 + 4) - MF32(ENTRY0 + 4);
+    if (dx * dx + dy * dy < 500.0f * 500.0f) return;
+    uint32_t count = M32(TS + 0x2C0), list = TS + 0x2C4;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t section = M32(list + 4 * i);
+        // AddCurrentStreamingSections: bit 0 is P1, bit 1 is P2. Leave P1's
+        // set intact and remove the entry from the loader's queue as well.
+        if (M16(section + 8) != number || M8(section + 0xB) != 2) continue;
+        if (M32(section + 0xC) == 4)
+            diag_event("splitstream: drop section=%d need=2 state=4", number);
+        M8(section + 0xB) = 0;
+        memmove(G + list + 4 * i, G + list + 4 * (i + 1), 4 * (count - i - 1));
+        M32(TS + 0x2C0) = count - 1;
+        uint32_t bits = M32(TS + 0x84C);
+        if (bits && number < (int)M32(TS + 0x848))
+            M8(bits + (unsigned)number / 8) &= (uint8_t)~(1u << (number % 8));
+        return;
+    }
+}
+
+static void split_stream_log(const Cpu *live) {
+    if (!split_stream_active()) return;
+    uint32_t list = M32(0x0092D87Cu), scheduler = M32(0x009203B0u);
+    if (!list || !scheduler) return;
+    static uint32_t last_tick = UINT32_MAX;
+    uint32_t tick = M32(scheduler + 0x28);
+    if (tick == last_tick) return;
+
+    Cpu c = *live;
+    float x[2], y[2];
+    int wheels = -1;
+    unsigned seen = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t player = M32(list + 4 * i);
+        if (!player || M32(player + 0x1C) > 1) return;
+        unsigned slot = M32(player + 0x1C);
+        if (seen & (1u << slot)) return;
+        seen |= 1u << slot;
+        uint32_t car = M32(player - 8); // IPlayer::GetSimable thunk 006F8FB0
+        if (!car || !M32(car + 0x4C)) return;
+        c.ecx = car;
+        uint32_t pos = call_guest(&c, 0x00686AD0u, 0, NULL); // PhysicsObject position
+        x[slot] = MF32(pos + 8);
+        y[slot] = -MF32(pos); // Bond (x,y,z) -> track-plane (z,-x)
+        if (slot == 1) {
+            uint32_t suspension = M32(car + 0xC4); // PVehicle+F0, ISimable at +2C
+            if (suspension && M32(suspension) == 0x008ABAC8u)
+                wheels = (int)M32(suspension + 0xB0); // GetNumWheelsOnGround takes ISuspension, at root+4C
+        }
+    }
+    static uint32_t point;
+    if (!point) point = galloc(8);
+    int road = find_zone(&c, point, x[1], y[1]), number = -1;
+    int valid_road = road > 0 && road < 0xA8C;
+    if (valid_road) {
+        // Some full-detail roads are carried by their LOD section's bundle.
+        // Query the streamer for that bundle, but read the actual road's chunks.
+        uint32_t id = (uint32_t)road;
+        c.ecx = TS;
+        number = (int)call_guest(&c, 0x007236E0u, 1, &id); // GetCombinedSectionNumber
+    }
+    uint32_t base = M32(TS), count = M32(TS + 4), section = 0;
+    for (uint32_t i = 0; base && i < count; ++i)
+        if (M16(base + 0x5C * i + 8) == number) { section = base + 0x5C * i; break; }
+    uint32_t scenery = valid_road ? M32(VSM + 0x60 + 4 * road) : 0;
+    uint32_t packs = M32(0x009B38A0u);
+    last_tick = tick;
+    diag_event("splitstream: tick=%u sim=%.4f p1=%.3f,%.3f p2=%.3f,%.3f zones=%d,%d road=%d section=%d need=%u state=%d scenery=%d collision=%d wheels=%d",
+        tick, sim(), x[0], y[0], x[1], y[1], (int16_t)M16(ENTRY0 + 0x1E), (int16_t)M16(ENTRY1 + 0x1E),
+        road, number, section ? M8(section + 0xB) : 0u, section ? (int)M32(section + 0xC) : -1,
+        scenery && M32(scenery + 4), valid_road && packs && M32(packs + 4 * road), wheels);
+}
+
+static void sample(Cpu *c) {             // supplemental look-ahead for the primary camera
+    uint32_t e = ENTRY0;
     if (!M8(e + 0x1C) || !M32(TS + 0x838) || M8(TS + 0x2B1)) return;   // no position, no pool, switching disabled
     if (!gpt) { gpt = galloc(8); gbuf = galloc(0x400); }
     float x = MF32(e), y = MF32(e + 4), vx = MF32(e + 0xC), vy = MF32(e + 0x10), s = sqrtf(vx * vx + vy * vy);
@@ -90,7 +193,7 @@ static void sample(Cpu *c) {
         pts[np][0] = x + 60 * cosf(a); pts[np][1] = y + 60 * sinf(a); ++np;
     }
     for (int i = 0; i < np; ++i) {
-        int z = find_zone(c, pts[i][0], pts[i][1]);
+        int z = find_zone(c, gpt, pts[i][0], pts[i][1]);
         if (z > 0 && z != cur) fresh |= ahead_add((int16_t)z, now);
     }
     if (fresh) {
@@ -106,12 +209,14 @@ static void sample(Cpu *c) {
 
 void f_007310B0_orig(Cpu *c);
 void f_007310B0(Cpu *c) {               // TrackStreamer::ServiceGameState (this)
-    if (stream_mode() == 1 && boot_mode == 1 && c->ecx == TS) {
+    uint32_t self = c->ecx;
+    if (stream_mode() == 1 && boot_mode == 1 && self == TS) {
         uint32_t ecx = c->ecx;
         if ((++frames & 1) == 0) sample(c);
         c->ecx = ecx;
     }
     f_007310B0_orig(c);
+    if (diag_on && self == TS && split_stream_probe() >= 0) split_stream_log(c);
 }
 
 static int zone_set(Cpu *c, int16_t z) {  // the zone's streaming set into gbuf, as FUN_0072DD70 builds it
@@ -138,7 +243,11 @@ void f_0072DD70_orig(Cpu *c);
 void f_0072DD70(Cpu *c) {               // TrackStreamer::DetermineStreamingSections (fastcall this)
     uint32_t self = c->ecx;
     f_0072DD70_orig(c);
-    if (self != TS || stream_mode() != 1 || boot_mode != 1 || !gbuf) return;
+    if (self != TS) return;
+    if (stream_mode() != 1 || boot_mode != 1 || !gbuf) {
+        if (diag_on) split_stream_drop(split_stream_probe());
+        return;
+    }
     uint64_t now = host_ticks();
     int cur = (int16_t)M16(TS + 0xDE), w = 0;
     static int last_cur = -1;           // the zone just left stays streamed (3 s) instead of unloading and reloading
@@ -150,6 +259,7 @@ void f_0072DD70(Cpu *c) {               // TrackStreamer::DetermineStreamingSect
         if (n > 0) { uint32_t a[3] = {gbuf, (uint32_t)n, 0}; c->ecx = TS; call_guest(c, FN_ADD_CURRENT, 3, a); }
     }
     nahead = w;
+    if (diag_on) split_stream_drop(split_stream_probe());
 }
 
 // The game's loading waits (race start: Sim::SetStream 006F1170 -> here, behind the loading screen): the look-ahead

@@ -15,13 +15,28 @@ typedef struct PerformanceTorque {
     const CarPerformance *record;
 } PerformanceTorque;
 static PerformanceTorque *performance_torques;
+static PerformanceTorque *performance_brake_curves;
+int car85_has_brake_curves;
+
+static void performance_bind_curve(PerformanceTorque **head,uint32_t vault,uint32_t layout,
+                                   const CarPerformance *record) {
+    PerformanceTorque *p=malloc(sizeof *p);
+    if (!p) fail("performance curve bookkeeping");
+    *p=(PerformanceTorque){*head,vault,layout,record};
+    *head=p;
+}
 
 static void performance_bind_torque(uint32_t vault,uint32_t layout,const CarPerformance *record) {
-    if (record->version!=4) return;
-    PerformanceTorque *p=malloc(sizeof *p);
-    if (!p) fail("performance torque bookkeeping");
-    *p=(PerformanceTorque){performance_torques,vault,layout,record};
-    performance_torques=p;
+    if (record->torque.count>=2)
+        performance_bind_curve(&performance_torques,vault,layout,record);
+}
+
+static void performance_bind_brakes(uint32_t vault,uint32_t layout,const CarPerformance *record) {
+    if (record->version!=5 || record->source!=CAR_PERFORMANCE_UNDERCOVER) return;
+    const char *value=getenv("NFS_ADDCAR_UC_BRAKES");
+    if (value && (!strcasecmp(value,"off") || !strcmp(value,"0"))) return;
+    performance_bind_curve(&performance_brake_curves,vault,layout,record);
+    car85_has_brake_curves=1;
 }
 
 static uint32_t performance_alloc(uint32_t vault, uint32_t size) {
@@ -32,13 +47,19 @@ static uint32_t performance_alloc(uint32_t vault, uint32_t size) {
     return p->address;
 }
 
-static void performance_release(uint32_t vault) {
-    for (PerformanceTorque **next=&performance_torques; *next;) {
+static void performance_release_curves(PerformanceTorque **head,uint32_t vault) {
+    for (PerformanceTorque **next=head; *next;) {
         PerformanceTorque *p=*next;
         if (p->vault!=vault) { next=&p->next; continue; }
         *next=p->next;
         free(p);
     }
+}
+
+static void performance_release(uint32_t vault) {
+    performance_release_curves(&performance_torques,vault);
+    performance_release_curves(&performance_brake_curves,vault);
+    car85_has_brake_curves=performance_brake_curves!=NULL;
     for (PerformanceAllocation **next=&performance_allocations; *next;) {
         PerformanceAllocation *p=*next;
         if (p->vault!=vault) { next=&p->next; continue; }
@@ -48,16 +69,33 @@ static void performance_release(uint32_t vault) {
     }
 }
 
+/* Blended instances own a layout, with the authored collection as parent. */
+static uint32_t performance_layout_origin(uint32_t instance,uint32_t layout) {
+    uint32_t collection=M32(instance+4);
+    if (collection && (M8(instance+0x10)&1)) {
+        uint32_t parent=M32(collection+0x10);
+        if (parent) return M32(parent+0x18);
+    }
+    return layout;
+}
+
+const CarPerformance *car85_brake_curves(uint32_t instance,uint32_t layout) {
+    /* A temporary layout installed by an enclosing wheel tick belongs to
+     * neither the live collection nor its dynamic blend. */
+    uint32_t collection=M32(instance+4);
+    if (!collection || M32(collection+0x18)!=layout) return NULL;
+    uint32_t original=performance_layout_origin(instance,layout);
+    for (PerformanceTorque *p=performance_brake_curves;p;p=p->next)
+        if (p->layout==layout || p->layout==original) return p->record;
+    return NULL;
+}
+
 /* Physics::Info::Torque receives an engine instance and RPM, returning ST(0).
  * Only layouts owned by a spline record enter the new evaluator. */
 void f_00672FE0(Cpu *c) {
     if (!performance_torques) { f_00672FE0_orig(c); return; }
     uint32_t engine=M32(c->esp+4), layout=M32(engine+8);
-    uint32_t original=layout, collection=M32(engine+4);
-    if (collection && (M8(engine+0x10)&1)) {
-        uint32_t parent=M32(collection+0x10);
-        if (parent) original=M32(parent+0x18);
-    }
+    uint32_t original=performance_layout_origin(engine,layout);
     for (PerformanceTorque *p=performance_torques;p;p=p->next) {
         if (p->layout!=layout && p->layout!=original) continue;
         float torque;

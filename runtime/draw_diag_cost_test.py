@@ -152,6 +152,7 @@ static MatTreesDraw mat_trees_draw={7};
 typedef struct{id<MTLTexture>ms;}RenderTex;
 static RenderTex target;
 static RenderTex *ssao_target(void){now+=5;return &target;}
+static inline void render_flush_frame_clear(void) {} // The fixture never queues a guest clear.
 static int ssao_proof(void){return proof;}
 static int ssao_tree_fringe=1,ssao_reference_record,ssao_cpu_reference_record,ssao_replay;
 static struct{int value;}eb,ssao_eb,ssao_reference_eb,ssao_cpu_reference_eb,ssao_saved_eb;

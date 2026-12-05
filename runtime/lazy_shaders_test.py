@@ -37,6 +37,8 @@ REVIEWED = {
     ('render_post.m', 'render_contact_warm'): 'load: asynchronous compile on Metal\'s queue',
     ('render_post.m', 'x_contact_scene_impl'): 'diagnostic (legacy AO pair proof)',
     ('shared_depth.m', 'pipelines'): 'async demand compile; synchronous branch is fixture-only, guarded below',
+    ('rt_world.m', 'rt_scene_probe_pipeline'): 'diagnostic ray probe compiled on a loading queue',
+    ('rt_vehicles.m', 'rt_vehicles_warm'): 'dynamic ray kernels compiled during renderer initialization',
     ('overlay.m', 'pso_init'): 'performance overlay, compiled when the player first opens it',
     ('envcube.m', 'envcube_pipeline'): 'non-default PC mip path and diagnostic compare',
     ('cliprec.mm', 'prepare:'): 'clip recorder start (player action, recorder thread)',
@@ -46,7 +48,7 @@ REVIEWED = {
 # Effect-first-use helpers (each decoded to a first-use frame) and the load-time warm that must call each.
 WARMED = {
     'render.m': ('render_lazy_warm', ['ssao_depth_warm', 'soft_depth_pipeline', 'soft_late_pipeline']),
-    'render_post.m': ('render_post_lazy_warm', ['x_contact_smoke_multiply', 'x_contact_smoke_half_multiply', 'x_view_pso', 'raindrops_library', 'post_cuts_curve_pipeline']),
+    'render_post.m': ('render_post_lazy_warm', ['x_contact_smoke_multiply', 'x_contact_smoke_half_multiply', 'x_contact_smoke_fold_multiply', 'x_view_pso', 'raindrops_library', 'post_cuts_curve_pipeline', 'x_vt_4k_pipeline']),
     'render_present.m': ('render_present_warm', ['gamma_library']),
 }
 OLD_SMOKE_SHA = '109d0fd826b03cab53120fd5fa3414ba2c7f3b0be72befd4c0c7c8eeabec50f8'
@@ -137,6 +139,13 @@ def shared_async(text):
         re.search(r'newLibraryWithSource:[^;]*completionHandler:', b))
 
 
+def vehicles_warm_at_load(render_init):
+    before_join, join, _ = render_init.partition('dispatch_sync(shader_workers[i]')
+    return bool(join and render_init.count('rt_vehicles_warm(') == 1 and
+                re.search(r'if \(rt_vehicles_enabled\(\)\)\s*dispatch_async\(shader_workers\[\d\],\s*'
+                          r'\^\{\s*@autoreleasepool\s*\{\s*rt_vehicles_warm\(\);', before_join))
+
+
 def main():
     sources = [p for p in sorted(ROOT.glob('*.m')) + sorted(ROOT.glob('*.mm'))
                if '_test' not in p.name and not p.name.endswith('_bench.m')]
@@ -166,6 +175,22 @@ def main():
     shared = (ROOT / 'shared_depth.m').read_text()
     assert not shared_async(shared.replace('completionHandler:', 'error:')), 'blocking compile control survived'
     blocking = [] if shared_async(shared) else ['shared_depth.m:pipelines lacks asynchronous compile']
+    world = (ROOT / 'rt_world.m').read_text()
+    probe_schedule = body(world, 'rtw_schedule_generation')
+    if (not re.search(r'dispatch_async\(rtw_worker,\s*\^\{.*?if \(diag_on && rtw_omission\.probe\) '
+                      r'rtw_prepare_probe\(g\);', probe_schedule, re.S)
+            or world.count('rtw_prepare_probe(') != 2
+            or 'rt_scene_probe_pipeline(' not in body(world, 'rtw_prepare_probe')
+            or world.count('rt_scene_probe_pipeline(') != 2):
+        blocking.append('rt_world.m:ray probe compilation left diagnostic scheduling')
+    vehicles = (ROOT / 'rt_vehicles.m').read_text()
+    init = body(texts['render.m'], 'render_init')
+    unguarded = init.replace('rt_vehicles_enabled()', '1')
+    assert not vehicles_warm_at_load(unguarded), 'unguarded dynamic warm control survived'
+    if (not vehicles_warm_at_load(init)
+            or 'rt_scene_probe_pipeline(' not in body(vehicles, 'rt_vehicles_warm')
+            or vehicles.count('rt_scene_probe_pipeline(') != 1):
+        blocking.append('rt_vehicles.m:ray kernel compilation left renderer initialization')
     print(f'shared geometry async={not blocking}; blocking-call control=False')
     for f in flagged + unwarmed + twice + racy + blocking:
         print('FAIL:', f)

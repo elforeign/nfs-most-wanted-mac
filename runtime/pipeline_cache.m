@@ -1,8 +1,13 @@
 #include "game_select.h"
 // A descriptor catalogue for known scene passes and a history of those met on demand, replayed after shader readiness.
 #include "pipeline_cache.h"
+#include "render_gbuffer.h"
 #include "blackbox_errors.h"
 #include "d3d9_internal.h"
+#if NFS_GAME == NFS_GAME_MW
+#define HEADLIGHTS_CORE_ONLY
+#include "headlights.h"
+#endif
 #include <pthread.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -17,7 +22,7 @@ typedef struct {
     uint32_t blend, mask, srcRGB, dstRGB, opRGB, srcAlpha, dstAlpha, opAlpha;
     PipelineAttribute attributes[31];
     PipelineLayout layouts[31];
-    uint32_t reserved; // explicit tail: descriptor identity has no implicit padding
+    uint32_t gbuffer; // export mode, zero for a single-target recipe
 } PipelineRecipe;
 _Static_assert(sizeof(PipelineRecipe)==816, "recipe identity must have no implicit padding");
 
@@ -231,6 +236,97 @@ static const PipelineRecipe recipes[] = {
     {.vertex=0x4F7FA17E9A753F92ull,.fragment=0xC9C9F2C04A3D9198ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={24,1,1},}}, // draw
     {.vertex=0xB04ADA7FB6F80A4Full,.fragment=0x4DDD91C1FDECF8A2ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={32,1,1},}}, // draw
     {.vertex=0x4F7FA17E9A753F92ull,.fragment=0xD1D251012267C742ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={32,1,1},}}, // draw
+    // First-race material/headlight, reflection and shadow descriptor combinations.
+    {.vertex=0x4303D4718533FB45ull,.fragment=0xA8117D233D987B61ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0x43073A718536DE6Eull,.fragment=0xE42A5D3DFF0B3AC8ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0x6DCA519442107052ull,.fragment=0x8849C6ECC21C1362ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0x6DCA519442107052ull,.fragment=0xD00FED10E79CDE4Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0x8627519DF2701F1ull,.fragment=0x63945F44A614DA61ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0x8627519DF2701F1ull,.fragment=0xA8E607594F21B395ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0x865DB19DF29E51Aull,.fragment=0x25F6C6A8CDCE403Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0x865DB19DF29E51Aull,.fragment=0xDB185C8F2E4109C8ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0xA3BEABE96BAC71A7ull,.fragment=0x102FE4DEE25A72E6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xA3BEABE96BAC71A7ull,.fragment=0x48546EDC15B09A40ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xB007512EC88CFEC4ull,.fragment=0x18D415C19A50B74Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0xB00AB72EC88FE1EDull,.fragment=0x18D77BC19A539A77ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0xB0C0440EFE3C0BD4ull,.fragment=0xC8FBECD5A58C724Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xB0C0440EFE3C0BD4ull,.fragment=0xC8FBECD5A58C724Cull,.samples=1,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xB0C0440EFE3C0BD4ull,.fragment=0xC8FBECD5A58C724Cull,.samples=1,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xB0C0440EFE3C0BD4ull,.fragment=0xC8FBECD5A58C724Cull,.samples=4,.a2c=0,.color=10,.depth=250,.stencil=0,.blend=1,.mask=15,.srcRGB=0,.dstRGB=0,.opRGB=0,.srcAlpha=0,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xB15B33C7308E1130ull,.fragment=0xCB506408952AE845ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0xB68CF86241B03D45ull,.fragment=0x102FE4DEE25A72E6ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xB68CF86241B03D45ull,.fragment=0x48546EDC15B09A40ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xB6905E6241B3206Eull,.fragment=0x10334ADEE25D560Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xB6905E6241B3206Eull,.fragment=0x4857D4DC15B37D69ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xCEFBF507D0EBC170ull,.fragment=0x94FB7273B32AF6BCull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xCEFBF507D0EBC170ull,.fragment=0xD96A6854FB2A4A6Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xCF062707D0F46AEBull,.fragment=0x2603CBF617A84215ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xCF062707D0F46AEBull,.fragment=0x2831A1E4BCEDFBA7ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xD670E00AFF5B0E50ull,.fragment=0x1690052AD326875Dull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0xD670E00AFF5B0E50ull,.fragment=0x297B75A9F9D407B0ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0xD674460AFF5DF179ull,.fragment=0x168C9F2AD323A434ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0xD674460AFF5DF179ull,.fragment=0x297EDBA9F9D6EAD9ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0xD67B120AFF63B7CBull,.fragment=0x168C9F2AD323A434ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0xD67B120AFF63B7CBull,.fragment=0x297EDBA9F9D6EAD9ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0xF0E03BDCF8F9A06Eull,.fragment=0x91BE4A3A04A06E6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xF0E03BDCF8F9A06Eull,.fragment=0x91BE4A3A04A06E6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xF0E03BDCF8F9A06Eull,.fragment=0x91BE4A3A04A06E6ull,.samples=1,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xF0E03BDCF8F9A06Eull,.fragment=0x91BE4A3A04A06E6ull,.samples=1,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xF0E03BDCF8F9A06Eull,.fragment=0x91BE4A3A04A06E6ull,.samples=4,.a2c=0,.color=10,.depth=250,.stencil=0,.blend=1,.mask=15,.srcRGB=0,.dstRGB=0,.opRGB=0,.srcAlpha=0,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xF0E3A1DCF8FC8397ull,.fragment=0x91F4AA3A04CEA0Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xB0C0440EFE3C0BD4ull,.fragment=0xC8FBECD5A58C724Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    {.vertex=0xB16565C73096BAABull,.fragment=0xE35BED5E66F8B15Cull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}}, // draw
+    {.vertex=0x6291D8735225B783ull,.fragment=0xE7F7F28253557CFCull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=15,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={24,1,1},}}, // draw
+    {.vertex=0x6291D8735225B783ull,.fragment=0xE7F7F28253557CFCull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=1,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={24,1,1},}}, // draw
+    {.vertex=0x178AC465012A8B89ull,.fragment=0x2603CBF617A84215ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+    // Pursuit particle draw met 49 s into a night pursuit.
+    {.vertex=0xFC40D79EA2195B93ull,.fragment=0xAC200C82792EE467ull,.samples=1,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=0,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={29,28,0},},.layouts={[0]={36,1,1},}}, // draw
+};
+// Night-beam descriptors from the main scene and its lamp depth passes.
+static const PipelineRecipe beam_recipes[] = {
+    {.vertex=0x475D6C4017CE0066ull,.fragment=0x82B69DB5625202B2ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}},
+    {.vertex=0xAA953CF3B71B069Dull,.fragment=0x4525B2DC2D99A229ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}},
+    {.vertex=0x475A064017CB1D3Dull,.fragment=0x170C8363454B21FBull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}},
+    {.vertex=0x8FF20D50C918CEB8ull,.fragment=0xDFB9DA529DC1E132ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}},
+    {.vertex=0x8FF20D50C918CEB8ull,.fragment=0xDFB9DA529DC1E132ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}},
+    {.vertex=0x41E66DFC0868C483ull,.fragment=0xDC76E3E47EE7600Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},}},
+    {.vertex=0x5FD6489A4DB7E44Full,.fragment=0xAAAE35ADE895AFull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}},
+    {.vertex=0xF72779A29F05A235ull,.fragment=0x97FBDF3DFF365395ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},}},
+    {.vertex=0x5FCC169A4DAF3AD4ull,.fragment=0x2C1F5EBBE35EE526ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}},
+    {.vertex=0xDB0441F77A8A0063ull,.fragment=0xE0993A6CB2DF28B3ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}},
+    {.vertex=0xDAFA0FF77A8156E8ull,.fragment=0xCC660E64C1559E3Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}},
+    {.vertex=0x43A8DEEF29339902ull,.fragment=0x3514DD5C7007E054ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},}},
+    {.vertex=0xAA953CF3B71B069Dull,.fragment=0x4525B2DC2D99A229ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},}},
+    {.vertex=0x41E66DFC0868C483ull,.fragment=0xDC76E3E47EE7600Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},}},
+    {.vertex=0xB011832EC895A83Full,.fragment=0x18D77BC19A539A77ull,.samples=1,.a2c=0,.color=10,.depth=252,.stencil=0,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},}},
+};
+// Translated world/normal-map shader pairs for the 36-byte opaque and
+// 60-byte transition declarations. Each pair expands to its observed shells.
+static const struct {
+    uint64_t vertex, fragment;
+    unsigned first, count, stride;
+} grass_beam_pairs[] = {
+    {0x97049AED6CCB4FA7ull, 0xA8117D233D987B61ull, 1, 1, 36},
+    {0xCD4F73B949AEBF49ull, 0xE35BED5E66F8B15Cull, 6, 1, 60},
+    {0x178AC465012A8B89ull, 0x2603CBF617A84215ull, 1, 5, 36},
+    {0xE7C433EDE57DF193ull, 0xA8E607594F21B395ull, 6, 1, 60},
+    {0xE7C433EDE57DF193ull, 0x63945F44A614DA61ull, 6, 5, 60},
+    {0x178AC465012A8B89ull, 0x2831A1E4BCEDFBA7ull, 1, 5, 36},
+};
+// Busted sequence (arrest scene and the screens after it): the same descriptors
+// with two arrest scenes, at noon and at midnight, on two free-roam routes.
+static const PipelineRecipe arrest_recipes[] = {
+    {.vertex=0x10EC14D8F769FFF2ull,.fragment=0x8E3B2CD581478AD2ull,.samples=1,.a2c=0,.color=80,.depth=0,.stencil=0,.blend=0,.mask=15,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={29,16,0},[2]={29,24,0},[3]={29,32,0},[4]={29,40,0},},.layouts={[0]={48,1,1},}},
+    {.vertex=0x6291D8735225B783ull,.fragment=0xE7F7F28253557CFCull,.samples=1,.a2c=0,.color=80,.depth=0,.stencil=0,.blend=0,.mask=15,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={32,1,1},}},
+    {.vertex=0xCEE25CC8AE068989ull,.fragment=0x15BACEEF7820C1FAull,.samples=0,.a2c=0,.color=10,.depth=250,.stencil=0,.blend=1,.mask=15,.srcRGB=0,.dstRGB=0,.opRGB=0,.srcAlpha=0,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={30,36,0},[5]={30,48,0},},.layouts={[0]={60,1,1},}},
+    {.vertex=0xCEE25CC8AE068989ull,.fragment=0x15BACEEF7820C1FAull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={30,36,0},[5]={30,48,0},},.layouts={[0]={60,1,1},},.gbuffer=1},
+    {.vertex=0xCEE25CC8AE068989ull,.fragment=0x15BACEEF7820C1FAull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={30,36,0},[5]={30,48,0},},.layouts={[0]={60,1,1},},.gbuffer=3},
+    {.vertex=0xCEE25CC8AE068989ull,.fragment=0x15BACEEF7820C1FAull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={30,36,0},[5]={30,48,0},},.layouts={[0]={60,1,1},},.gbuffer=1},
+    {.vertex=0xCEE25CC8AE068989ull,.fragment=0x15BACEEF7820C1FAull,.samples=1,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={30,36,0},[5]={30,48,0},},.layouts={[0]={60,1,1},}},
+    {.vertex=0xCEE25CC8AE068989ull,.fragment=0x15BACEEF7820C1FAull,.samples=1,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={30,36,0},[5]={30,48,0},},.layouts={[0]={60,1,1},}},
+    {.vertex=0xEE66A656392F3DD5ull,.fragment=0x978FD294E2A5BB5Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={30,36,0},[5]={30,48,0},},.layouts={[0]={60,1,1},},.gbuffer=1},
+    {.vertex=0xEE66A656392F3DD5ull,.fragment=0x978FD294E2A5BB5Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={30,36,0},[5]={30,48,0},},.layouts={[0]={60,1,1},},.gbuffer=3},
+    {.vertex=0xEE66A656392F3DD5ull,.fragment=0x978FD294E2A5BB5Eull,.samples=1,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={30,36,0},[5]={30,48,0},},.layouts={[0]={60,1,1},}},
 };
 #else
 #include "game_pipeline_recipes.h"
@@ -256,6 +352,12 @@ static PipelineRecipe resolve_recipe(PipelineRecipe r) {
     return r;
 }
 static int enabled(void) { const char *s=getenv("NFS_PSO_PREWARM"); return !s || atoi(s); }
+int pipeline_prewarm_enabled(void) { return enabled(); }
+static id<MTLFunction> (^gbuffer_stage_function)(uint64_t, unsigned);
+void pipeline_gbuffer_register(id<MTLFunction> (^stage)(uint64_t, unsigned)) {
+    gbuffer_stage_function = [stage copy];
+}
+
 void pipeline_frame_scope(int active) { frame_scope=active; }
 static int on_frame_path(void) { return diag_on && !__atomic_load_n(&loading,__ATOMIC_ACQUIRE) && (frame_scope || pthread_equal(frame_thread,pthread_self())); }
 id<MTLLibrary> pipeline_library_source(NSString *source, const char *pass, NSError **error) {
@@ -306,6 +408,14 @@ static MTLRenderPipelineDescriptor *descriptor(const PipelineRecipe *r) {
     pthread_mutex_lock(&pipeline_cache_mu);
     d.vertexFunction=functions[@(r->vertex)]; d.fragmentFunction=functions[@(r->fragment)];
     pthread_mutex_unlock(&pipeline_cache_mu);
+    if (r->gbuffer) {
+        if (!gbuffer_stage_function) return nil;
+        if (r->gbuffer == GBUFFER_SURFACE)
+            d.vertexFunction = gbuffer_stage_function(r->vertex,r->gbuffer);
+        if (r->gbuffer >= GBUFFER_INVALIDATE)
+            d.fragmentFunction = gbuffer_stage_function(r->fragment,r->gbuffer);
+        render_gbuffer_formats(d,r->gbuffer);
+    }
     if (!d.vertexFunction || !d.fragmentFunction) return nil;
     d.rasterSampleCount=r->samples; d.alphaToCoverageEnabled=r->a2c;
     d.depthAttachmentPixelFormat=r->depth; d.stencilAttachmentPixelFormat=r->stencil;
@@ -334,7 +444,7 @@ static void record(const PipelineRecipe *r, const char *pass) {
     for (int i=0;i<31;++i) if(r->attributes[i].format) n+=snprintf(text+n,sizeof text-n,"[%d]={%u,%u,%u},",i,r->attributes[i].format,r->attributes[i].offset,r->attributes[i].buffer);
     n+=snprintf(text+n,sizeof text-n,"},.layouts={");
     for (int i=0;i<31;++i) if(r->layouts[i].stride) n+=snprintf(text+n,sizeof text-n,"[%d]={%u,%u,%u},",i,r->layouts[i].stride,r->layouts[i].step,r->layouts[i].rate);
-    snprintf(text+n,sizeof text-n,"}},");
+    snprintf(text+n,sizeof text-n,r->gbuffer ? "},.gbuffer=%u}," : "}},",r->gbuffer);
     diag_event("pipeline_recipe: %s %s",pass,text);
 }
 id<MTLRenderPipelineState> pipeline_build_device(id<MTLDevice> device, MTLRenderPipelineDescriptor *d, const char *pass, NSError **error) {
@@ -379,7 +489,11 @@ static id<MTLRenderPipelineState> cached(MTLRenderPipelineDescriptor *d, Pipelin
     id<MTLRenderPipelineState> p=states[key];
     pthread_mutex_unlock(&pipeline_cache_mu);
     if(p) return p;
-    if(on_frame_path()) {
+    int frame = on_frame_path();
+    // Grass first-use pipelines compile asynchronously. Count those cache
+    // misses alongside synchronous builds.
+    if (diag_on && !frame && !strcmp(pass, "beam_grass")) record(&r, pass);
+    if(frame) {
         record(&r,pass);
         for(size_t i=0;i<sizeof recipes/sizeof *recipes;++i) {
             PipelineRecipe listed=resolve_recipe(recipes[i]);
@@ -398,7 +512,11 @@ static id<MTLRenderPipelineState> cached(MTLRenderPipelineDescriptor *d, Pipelin
         id<MTLRenderPipelineState> published=states[key];
         if (published) p=published; else states[key]=p;
         pthread_mutex_unlock(&pipeline_cache_mu);
-        if(persist && strcmp(pass,"prewarm")) history_note(&r);
+        if(persist && strcmp(pass,"prewarm")
+#if NFS_GAME == NFS_GAME_PRIVATE
+           && r.gbuffer
+#endif
+        ) history_note(&r);
     }
     return p;
 }
@@ -406,6 +524,36 @@ id<MTLRenderPipelineState> pipeline_cached(MTLRenderPipelineDescriptor *d, uint6
     PipelineRecipe r=describe(d,v,f);
     return cached(d,r,[NSData dataWithBytes:&r length:sizeof r],1,pass,error);
 }
+id<MTLRenderPipelineState> pipeline_cached_gbuffer(MTLRenderPipelineDescriptor *d, uint64_t v,
+    uint64_t f, unsigned mode, const char *pass, NSError **error) {
+    PipelineRecipe r=describe(d,v,f);
+    r.gbuffer=mode;
+    return cached(d,r,cache_key(d,&r),1,pass,error);
+}
+#if NFS_GAME == NFS_GAME_MW
+static const uint64_t car_contact_key = 0x434152534841444full;
+static id<MTLFunction> (^car_contact_stage)(uint64_t);
+static BOOL car_contact_float_scene;
+
+void pipeline_car_contact_register(id<MTLFunction> (^stage)(uint64_t), BOOL float_scene) {
+    car_contact_stage = [stage copy];
+    car_contact_float_scene = float_scene;
+}
+
+id<MTLFunction> pipeline_car_contact_fragment(uint64_t key) {
+    pthread_mutex_lock(&pipeline_cache_mu);
+    id<MTLFunction> fragment = functions[@(key ^ car_contact_key)];
+    pthread_mutex_unlock(&pipeline_cache_mu);
+    return fragment;
+}
+
+id<MTLRenderPipelineState> pipeline_cached_car_contact(MTLRenderPipelineDescriptor *d, uint64_t v,
+    uint64_t f, unsigned mode, NSError **error) {
+    PipelineRecipe r = describe(d, v, f ^ car_contact_key);
+    r.gbuffer = mode;
+    return cached(d, r, cache_key(d, &r), 0, "ray car contact", error);
+}
+#endif
 id<MTLRenderPipelineState> pipeline_cached_library(MTLRenderPipelineDescriptor *d, id<MTLLibrary> library, const char *pass, NSError **error) {
     if (!library || !d.vertexFunction || !d.fragmentFunction) return nil;
     pthread_mutex_lock(&pipeline_cache_mu);
@@ -420,26 +568,473 @@ id<MTLRenderPipelineState> pipeline_cached_library(MTLRenderPipelineDescriptor *
     return cached(d,r,key,0,pass,error);
 }
 #if NFS_GAME == NFS_GAME_MW
+// Owned by the guest thread from device creation to the first race load.
+static dispatch_group_t catalogue_jobs;
+static uint64_t catalogue_wait_start;
+#endif
+static void prewarm_recipe(dispatch_queue_t queue, NSMutableSet<NSData *> *scheduled,
+                           PipelineRecipe recipe, size_t index) {
+    PipelineRecipe r=resolve_recipe(recipe);
+    if (!r.vertex) return;
+    NSData *key=[NSData dataWithBytes:&r length:sizeof r];
+    if ([scheduled containsObject:key]) return;
+    [scheduled addObject:key];
+    // Descriptor construction and Metal compilation stay on the shader queues.
+#if NFS_GAME == NFS_GAME_MW
+    dispatch_group_async(catalogue_jobs, queue, ^{ @autoreleasepool {
+#else
+    dispatch_async(queue, ^{ @autoreleasepool {
+#endif
+        MTLRenderPipelineDescriptor *d=descriptor(&r);
+        if (!d) {
+            if (diag_on) diag_event("pipeline_prewarm: missing_shader=%zu gbuffer=%u",index,r.gbuffer);
+            return;
+        }
+        NSError *error=nil;
+        id<MTLRenderPipelineState> pso=r.gbuffer
+            ? pipeline_cached_gbuffer(d,r.vertex,r.fragment,r.gbuffer,"prewarm",&error)
+            : pipeline_cached(d,r.vertex,r.fragment,"prewarm",&error);
+        if (!pso && diag_on)
+            diag_event("pipeline_prewarm: failed=%zu %s",index,error.localizedDescription.UTF8String);
+    }});
+}
+static void prewarm_recipes(dispatch_queue_t __strong queues[4], NSMutableSet<NSData *> *scheduled,
+                            const PipelineRecipe *table, size_t count) {
+    for (size_t i=0; i<count; ++i)
+        prewarm_recipe(queues[i%4],scheduled,table[i],i);
+}
+// Observed main-scene side-buffer recipes, in first-use order. An unset sample
+// count follows the scene AA selected at device creation.
+static const PipelineRecipe gbuffer_recipes[] = {
+#if NFS_GAME == NFS_GAME_MW
+    {.vertex=0x8B3188FD11BFAA3Aull,.fragment=0xDB3FFC804BD92681ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={29,28,0},[2]={29,36,0},},.layouts={[0]={44,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x5EC4C82A53FE1A4Full,.fragment=0x181B67F3660CFA84ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={29,28,0},[2]={29,36,0},},.layouts={[0]={44,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x5EC4C82A53FE1A4Full,.fragment=0x179D279C6B67E6CAull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={29,28,0},[2]={29,36,0},},.layouts={[0]={44,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x97049AED6CCB4FA7ull,.fragment=0xA8117D233D987B61ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xA30FF4692F040506ull,.fragment=0x44331735A8D86160ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xD23D672E82035832ull,.fragment=0x12C36106BE70F51Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xCD4F73B949AEBF49ull,.fragment=0xE35BED5E66F8B15Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x713EA1F935D35FBFull,.fragment=0x8B57A5F7E8BC8BFAull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x43565BBBA8937634ull,.fragment=0xC5FEB0D6DD064F00ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x41E307FC0865E15Aull,.fragment=0xDC737DE47EE47CE6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0xA02E2C799617F2D4ull,.fragment=0x82B69DB5625202B2ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x8FF57350C91BB1E1ull,.fragment=0xDFBD40529DC4C45Bull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0x8FF57350C91BB1E1ull,.fragment=0xDFBD40529DC4C45Bull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0x178AC465012A8B89ull,.fragment=0x2603CBF617A84215ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x2F04AEFF7AB8E808ull,.fragment=0xF5042C6B5CF81D54ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x17CBDEEB355864FEull,.fragment=0xADE81D735C0E07Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xE7C433EDE57DF193ull,.fragment=0xA8E607594F21B395ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x485E992A8B984165ull,.fragment=0xE604D4982165AA43ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x178AC465012A8B89ull,.fragment=0x2831A1E4BCEDFBA7ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x17CBDEEB355864FEull,.fragment=0x6C2BFCC28133F85Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xE7C433EDE57DF193ull,.fragment=0x63945F44A614DA61ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x485E992A8B984165ull,.fragment=0x9AFBCAC133865857ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xB04ADA7FB6F80A4Full,.fragment=0x9095C4EB915DDCF8ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={24,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xA3BEABE96BAC71A7ull,.fragment=0x102FE4DEE25A72E6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x6DCA519442107052ull,.fragment=0xD00FED10E79CDE4Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xB0C0440EFE3C0BD4ull,.fragment=0xC8FBECD5A58C724Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xF0E03BDCF8F9A06Eull,.fragment=0x91BE4A3A04A06E6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x70CAEBFE51D092B2ull,.fragment=0x890694C4F920F92Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x8B3188FD11BFAA3Aull,.fragment=0xDB3FFC804BD92681ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=1,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={29,28,0},[2]={29,36,0},},.layouts={[0]={44,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x6291D8735225B783ull,.fragment=0xE7F7F28253557CFCull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=15,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={32,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x6291D8735225B783ull,.fragment=0xE7F7F28253557CFCull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=15,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={32,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x97049AED6CCB4FA7ull,.fragment=0xA8117D233D987B61ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xB00AB72EC88FE1EDull,.fragment=0x18D77BC19A539A77ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xD674460AFF5DF179ull,.fragment=0x168C9F2AD323A434ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xD674460AFF5DF179ull,.fragment=0x297EDBA9F9D6EAD9ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x43565BBBA8937634ull,.fragment=0xC5FEB0D6DD064F00ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xA30FF4692F040506ull,.fragment=0x44331735A8D86160ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0xA02E2C799617F2D4ull,.fragment=0x82B69DB5625202B2ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x6DCA519442107052ull,.fragment=0xD00FED10E79CDE4Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xCD4F73B949AEBF49ull,.fragment=0xE35BED5E66F8B15Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x713EA1F935D35FBFull,.fragment=0x8B57A5F7E8BC8BFAull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0xD674460AFF5DF179ull,.fragment=0x297EDBA9F9D6EAD9ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x8FF57350C91BB1E1ull,.fragment=0xDFBD40529DC4C45Bull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer material
+    {.vertex=0x485E992A8B984165ull,.fragment=0x9AFBCAC133865857ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0x178AC465012A8B89ull,.fragment=0x2603CBF617A84215ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x41E307FC0865E15Aull,.fragment=0xDC737DE47EE47CE6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=3}, // gbuffer material
+    {.vertex=0xE7C433EDE57DF193ull,.fragment=0xA8E607594F21B395ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xA3BEABE96BAC71A7ull,.fragment=0x102FE4DEE25A72E6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x2F04AEFF7AB8E808ull,.fragment=0xF5042C6B5CF81D54ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0x485E992A8B984165ull,.fragment=0xE604D4982165AA43ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0x178AC465012A8B89ull,.fragment=0x2831A1E4BCEDFBA7ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x713B3BF935D07C96ull,.fragment=0x8B5B0BF7E8BF6F23ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0xE7C433EDE57DF193ull,.fragment=0x63945F44A614DA61ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xB00AB72EC88FE1EDull,.fragment=0x18D77BC19A539A77ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xD674460AFF5DF179ull,.fragment=0x168C9F2AD323A434ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x43073A718536DE6Eull,.fragment=0xE42A5D3DFF0B3AC8ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xA3135A692F06E82Full,.fragment=0x44367D35A8DB4489ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xB007512EC88CFEC4ull,.fragment=0x18D415C19A50B74Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xB15B33C7308E1130ull,.fragment=0xCB506408952AE845ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x713B3BF935D07C96ull,.fragment=0x8B5B0BF7E8BF6F23ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xAA953CF3B71B069Dull,.fragment=0x4525B2DC2D99A229ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x41E66DFC0868C483ull,.fragment=0xDC76E3E47EE7600Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0x475A064017CB1D3Dull,.fragment=0x170C8363454B21FBull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x8FF20D50C918CEB8ull,.fragment=0xDFB9DA529DC1E132ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0x8FF20D50C918CEB8ull,.fragment=0xDFB9DA529DC1E132ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0xCEFBF507D0EBC170ull,.fragment=0x94FB7273B32AF6BCull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x2F0814FF7ABBCB31ull,.fragment=0xF507926B5CFB007Dull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xD670E00AFF5B0E50ull,.fragment=0x1690052AD326875Dull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x865DB19DF29E51Aull,.fragment=0x25F6C6A8CDCE403Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x485B332A8B955E3Cull,.fragment=0xE6016E982162C71Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xCEFBF507D0EBC170ull,.fragment=0xD96A6854FB2A4A6Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xD670E00AFF5B0E50ull,.fragment=0x297B75A9F9D407B0ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x865DB19DF29E51Aull,.fragment=0xDB185C8F2E4109C8ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x485B332A8B955E3Cull,.fragment=0x9AF864C13383752Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xB6905E6241B3206Eull,.fragment=0x10334ADEE25D560Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x97049AED6CCB4FA7ull,.fragment=0xA8117D233D987B61ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x97049AED6CCB4FA7ull,.fragment=0xA8117D233D987B61ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xAD48AC75000CD218ull,.fragment=0xC2379A4BFC53380Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},[3]={29,24,0},},.layouts={[0]={32,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x2F0814FF7ABBCB31ull,.fragment=0x3976884CA4FA542Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xA8675322356567FDull,.fragment=0xFB0484B8DD537EEFull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x83B3B5C90D7C9A2ull,.fragment=0xDAEDBCD1DFEEEE50ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x68475B543AA7D363ull,.fragment=0x3AF9DCC989BEF811ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xC845E34BE46C5080ull,.fragment=0x1AE314E28C5A6772ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xEF14D187D573A92ull,.fragment=0x997510444EBED14Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x6EFD6D1027274453ull,.fragment=0xF981303BF88EDB0Dull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x4EE6A52929C2B3B4ull,.fragment=0x597FB833A253582Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xAEF2C520D392BD75ull,.fragment=0xB98BD82B4C2361EBull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x43073A718536DE6Eull,.fragment=0xE42A5D3DFF0B3AC8ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xB15B33C7308E1130ull,.fragment=0xCB506408952AE845ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xAA953CF3B71B069Dull,.fragment=0x4525B2DC2D99A229ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x41E66DFC0868C483ull,.fragment=0xDC76E3E47EE7600Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=3}, // gbuffer material
+    {.vertex=0x475A064017CB1D3Dull,.fragment=0x170C8363454B21FBull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x5FD6489A4DB7E44Full,.fragment=0xAAAE35ADE895AFull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xF72779A29F05A235ull,.fragment=0x97FBDF3DFF365395ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0x8FF20D50C918CEB8ull,.fragment=0xDFB9DA529DC1E132ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer material
+    {.vertex=0xCEFBF507D0EBC170ull,.fragment=0x94FB7273B32AF6BCull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x2F0814FF7ABBCB31ull,.fragment=0xF507926B5CFB007Dull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0xD670E00AFF5B0E50ull,.fragment=0x1690052AD326875Dull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xDAFA0FF77A8156E8ull,.fragment=0xCC660E64C1559E3Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x43A8DEEF29339902ull,.fragment=0x3514DD5C7007E054ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0x865DB19DF29E51Aull,.fragment=0x25F6C6A8CDCE403Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xA3135A692F06E82Full,.fragment=0x44367D35A8DB4489ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0xB007512EC88CFEC4ull,.fragment=0x18D415C19A50B74Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xCEFBF507D0EBC170ull,.fragment=0xD96A6854FB2A4A6Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x485B332A8B955E3Cull,.fragment=0xE6016E982162C71Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0xD670E00AFF5B0E50ull,.fragment=0x297B75A9F9D407B0ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x865DB19DF29E51Aull,.fragment=0xDB185C8F2E4109C8ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xB6905E6241B3206Eull,.fragment=0x10334ADEE25D560Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xEF14D187D573A92ull,.fragment=0xD4F0CA845F966FDEull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x6EFD6D1027274453ull,.fragment=0x34FCEA7C0966799Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x4EE6A52929C2B3B4ull,.fragment=0x1510C2525A540478ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xAEF2C520D392BD75ull,.fragment=0x751CE24A04240E39ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x2F0814FF7ABBCB31ull,.fragment=0x3976884CA4FA542Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0x5FD6489A4DB7E44Full,.fragment=0xAAAE35ADE895AFull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x485B332A8B955E3Cull,.fragment=0x9AF864C13383752Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0xF72779A29F05A235ull,.fragment=0x97FBDF3DFF365395ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=3}, // gbuffer material
+    {.vertex=0xDAFA0FF77A8156E8ull,.fragment=0xCC660E64C1559E3Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x43A8DEEF29339902ull,.fragment=0x3514DD5C7007E054ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=3}, // gbuffer material
+    {.vertex=0xB6905E6241B3206Eull,.fragment=0x4857D4DC15B37D69ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x6DCA519442107052ull,.fragment=0x8849C6ECC21C1362ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xB6905E6241B3206Eull,.fragment=0x4857D4DC15B37D69ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x6DCA519442107052ull,.fragment=0x8849C6ECC21C1362ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xF0E3A1DCF8FC8397ull,.fragment=0x91F4AA3A04CEA0Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xF0E3A1DCF8FC8397ull,.fragment=0x91F4AA3A04CEA0Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    // Rain race with the chase/hood/bumper camera cycle: side-buffer exports of
+    // world and grass shells first met there (0-32 s into the race).
+    {.vertex=0x6291D8735225B783ull,.fragment=0xE7F7F28253557CFCull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={32,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x6291D8735225B783ull,.fragment=0xE7F7F28253557CFCull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=0,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={32,1,1},},.gbuffer=2}, // gbuffer draw
+    {.vertex=0x2F04AEFF7AB8E808ull,.fragment=0x3973224CA4F77106ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x2F04AEFF7AB8E808ull,.fragment=0x3973224CA4F77106ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer grass
+    {.vertex=0xA863ED22356284D4ull,.fragment=0xFB011EB8DD509BC6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x83EA15C90DAACCBull,.fragment=0xDAF122D1DFF1D179ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x6843F5543AA4F03Aull,.fragment=0x3AF676C989BC14E8ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xC849494BE46F33A9ull,.fragment=0x1AE67AE28C5D4A9Bull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xEF4B3187D5A1DBBull,.fragment=0x997876444EC1B475ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x6EFA07102724612Aull,.fragment=0xF97DCA3BF88BF7E4ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x4EEA0B2929C596DDull,.fragment=0x59831E33A2563B53ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xAEEF5F20D38FDA4Cull,.fragment=0xB988722B4C207EC2ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xC73474161E8B19C6ull,.fragment=0x2C1F5EBBE35EE526ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xF72413A29F02BF0Cull,.fragment=0x97F8793DFF33706Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0xC73474161E8B19C6ull,.fragment=0x2C1F5EBBE35EE526ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xF72413A29F02BF0Cull,.fragment=0x97F8793DFF33706Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=3}, // gbuffer material
+    {.vertex=0xF690369B26DB6581ull,.fragment=0xE0993A6CB2DF28B3ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x43AC44EF29367C2Bull,.fragment=0x3518435C700AC37Dull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0xF690369B26DB6581ull,.fragment=0xE0993A6CB2DF28B3ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x43AC44EF29367C2Bull,.fragment=0x3518435C700AC37Dull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=3}, // gbuffer material
+    {.vertex=0xEF4B3187D5A1DBBull,.fragment=0xD4F430845F995307ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x6EFA07102724612Aull,.fragment=0x34F9847C09639676ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x4EEA0B2929C596DDull,.fragment=0x151428525A56E7A1ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xAEEF5F20D38FDA4Cull,.fragment=0x75197C4A04212B10ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+#else
+    {.vertex=0x7BEC19752F0E5F31ull,.fragment=0x319E4005F4B7D76Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={29,28,0},},.layouts={[0]={44,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x7BEC19752F0E5F31ull,.fragment=0x319E4005F4B7D76Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={29,28,0},},.layouts={[0]={44,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xA4411572B8990948ull,.fragment=0x1BE1F8E098778590ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,24,0},[2]={29,28,0},[3]={30,12,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xD6402BE2AED7B8AAull,.fragment=0x13DE23F0D3A1C35Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,36,0},},.layouts={[0]={52,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x70FC90B486B8B99Cull,.fragment=0xB6B26550654E1DB9ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,36,0},},.layouts={[0]={52,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x428A561CB3B49004ull,.fragment=0xA09E5A1A4F4E5B3Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={29,28,0},},.layouts={[0]={48,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x96C81C082DB219C6ull,.fragment=0xBC95799C5206159Bull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,24,0},[2]={29,12,0},[3]={30,36,0},},.layouts={[0]={48,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x1CD3DE52A0813F3Full,.fragment=0x9D84304E1BCEA2B3ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={30,24,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xA4411572B8990948ull,.fragment=0x1BE1F8E098778590ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=15,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,24,0},[2]={29,28,0},[3]={30,12,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x70FC90B486B8B99Cull,.fragment=0xB6B26550654E1DB9ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,36,0},},.layouts={[0]={52,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xA4411572B8990948ull,.fragment=0x1BE1F8E098778590ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,24,0},[2]={29,28,0},[3]={30,12,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x51D6747B84EB0C51ull,.fragment=0x1C8648B2ECD5C565ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=15,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={31,0,0},[1]={29,16,0},},.layouts={[0]={80,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xA44C8FC4A0BD8985ull,.fragment=0xF783E08669721E5Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={24,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x5BCD154E0D514DE2ull,.fragment=0x323D5114D49297F0ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={29,28,0},},.layouts={[0]={48,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xBD56563C8A41D4BEull,.fragment=0xEF651445D2E309FDull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,24,0},[2]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x96C81C082DB219C6ull,.fragment=0xBC95799C5206159Bull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,24,0},[2]={29,12,0},[3]={30,36,0},},.layouts={[0]={48,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x5BCD154E0D514DE2ull,.fragment=0x323D5114D49297F0ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={29,28,0},},.layouts={[0]={48,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x428A561CB3B49004ull,.fragment=0xA09E5A1A4F4E5B3Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={29,28,0},},.layouts={[0]={48,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x407591D2D90C2172ull,.fragment=0xFABF8552ACEC8B9Bull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},[3]={31,24,0},},.layouts={[0]={44,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xBB7BFB91147E727Bull,.fragment=0xC14F30363AC8C92Bull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=15,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},[3]={31,24,0},},.layouts={[0]={44,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x7BEC19752F0E5F31ull,.fragment=0x319E4005F4B7D76Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={29,28,0},},.layouts={[0]={44,1,1},},.gbuffer=2}, // gbuffer draw
+    {.vertex=0xA4411572B8990948ull,.fragment=0x1BE1F8E098778590ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,24,0},[2]={29,28,0},[3]={30,12,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xD6402BE2AED7B8AAull,.fragment=0x13DE23F0D3A1C35Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,36,0},},.layouts={[0]={52,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x70FC90B486B8B99Cull,.fragment=0xB6B26550654E1DB9ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,36,0},},.layouts={[0]={52,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x428A561CB3B49004ull,.fragment=0xA09E5A1A4F4E5B3Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={29,28,0},},.layouts={[0]={48,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x96C81C082DB219C6ull,.fragment=0xBC95799C5206159Bull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,24,0},[2]={29,12,0},[3]={30,36,0},},.layouts={[0]={48,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x1CD3DE52A0813F3Full,.fragment=0x9D84304E1BCEA2B3ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={30,24,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x5BCD154E0D514DE2ull,.fragment=0x323D5114D49297F0ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={29,28,0},},.layouts={[0]={48,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xAE1B1B720635E0F6ull,.fragment=0xD142D8A630D2B242ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},[3]={31,24,0},[4]={28,40,0},},.layouts={[0]={44,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xA44C8FC4A0BD8985ull,.fragment=0xF783E08669721E5Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={32,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xBD56563C8A41D4BEull,.fragment=0xEF651445D2E309FDull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,24,0},[2]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xAE1B1B720635E0F6ull,.fragment=0xD142D8A630D2B242ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},[3]={31,24,0},[4]={28,40,0},},.layouts={[0]={44,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xA44C8FC4A0BD8985ull,.fragment=0xF783E08669721E5Eull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=15,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={24,1,1},},.gbuffer=1}, // gbuffer draw
+#endif
+    // Dusk race with AI traffic and a pursuit: side-buffer exports met 7-29 s into the race.
+    {.vertex=0x1191F37C28B03669ull,.fragment=0x6B6EE3CE39ACF9FCull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x2328AA47D62FF5EBull,.fragment=0xC4212D5701B236CDull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x311E260D8CB654Cull,.fragment=0x241FB54EAB76B3EAull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x631E0258829B6F0Dull,.fragment=0x842BD5465546BDABull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xB185D3847EE02CA8ull,.fragment=0xCB7B03C5E37D03BDull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xC31C8A502C5FEC2Aull,.fragment=0x64150D5F57E22D0Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xD1475BF0DFA08657ull,.fragment=0x2B4EEC003EEF6562ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xF0E03BDCF8F9A06Eull,.fragment=0x91BE4A3A04A06E6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0xF17B2B952B4BA5CAull,.fragment=0xB705BD68FE87CDFull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+#if NFS_GAME == NFS_GAME_MW
+    // Noon race and a free-roam pursuit: side-buffer exports met on the road (water, grass, signs).
+    {.vertex=0xA3BEABE96BAC71A7ull,.fragment=0x48546EDC15B09A40ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xA3BEABE96BAC71A7ull,.fragment=0x48546EDC15B09A40ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer draw
+    {.vertex=0x178AC465012A8B89ull,.fragment=0x2831A1E4BCEDFBA7ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x178AC465012A8B89ull,.fragment=0x2603CBF617A84215ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x43565BBBA8937634ull,.fragment=0xC5FEB0D6DD064F00ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0x41E307FC0865E15Aull,.fragment=0xDC737DE47EE47CE6ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=1}, // gbuffer material
+    {.vertex=0x19BC3719E8FCC599ull,.fragment=0x14A736A8C401260Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=1,.dstRGB=1,.opRGB=0,.srcAlpha=1,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer aux
+    {.vertex=0x3A6125718051C2ECull,.fragment=0xDB84483DFA261F46ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer water
+    {.vertex=0x3A6125718051C2ECull,.fragment=0xDB84483DFA261F46ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer water
+    {.vertex=0x19BC3719E8FCC599ull,.fragment=0xC9C8CC8F2473EF9Bull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=1,.dstRGB=1,.opRGB=0,.srcAlpha=1,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer aux
+    {.vertex=0x276CD94301517EABull,.fragment=0xE8F396F8900459D5ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=1,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0},},.layouts={[0]={32,1,1},},.gbuffer=1}, // gbuffer draw
+    {.vertex=0xC655E007CC06A5EEull,.fragment=0x8C555D73AE45DB3Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer water
+    {.vertex=0xC655E007CC06A5EEull,.fragment=0x8C555D73AE45DB3Aull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer water
+    {.vertex=0xA863ED22356284D4ull,.fragment=0x460A288FCB2FEDB2ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x83EA15C90DAACCBull,.fragment=0x25CF8CEB7F7F07EDull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0x6843F5543AA4F03Aull,.fragment=0x85D4E0E329494B5Cull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xC849494BE46F33A9ull,.fragment=0x65C4E4FC2BEA810Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=1,.opRGB=0,.srcAlpha=4,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1}, // gbuffer grass
+    {.vertex=0xC655E007CC06A5EEull,.fragment=0xD0C45354F6452EECull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1}, // gbuffer water
+    {.vertex=0xC655E007CC06A5EEull,.fragment=0xD0C45354F6452EECull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=1,.dstRGB=0,.opRGB=0,.srcAlpha=1,.dstAlpha=0,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3}, // gbuffer water
+#endif
+};
+#if NFS_GAME == NFS_GAME_MW
+extern int render_tree_variants_enabled(void);
+// Zero-alpha fringe, foliage depth-only and depth-equal colour, in that order.
+static const PipelineRecipe tree_gbuffer_recipes[] = {
+    {.vertex=0x8FF57350C91BB1E1ull,.fragment=0xF4ECA0533AC499BBull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1},
+    {.vertex=0x8FF57350C91BB1E1ull,.fragment=0x347AC05511C419DBull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=0,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1},
+    {.vertex=0x8FF57350C91BB1E1ull,.fragment=0x552590524F44D9ABull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3},
+};
+
+static const PipelineRecipe tree_beam_gbuffer_recipes[] = {
+    {.vertex=0x8FF20D50C918CEB8ull,.fragment=0xF4E93A533AC1B692ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1},
+    {.vertex=0x8FF20D50C918CEB8ull,.fragment=0x347AC05511C419DBull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=0,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1},
+    {.vertex=0x8FF20D50C918CEB8ull,.fragment=0x55222A524F41F682ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=0,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=3},
+};
+#endif
+static void prewarm_gbuffer(dispatch_queue_t __strong queues[4], NSMutableSet<NSData *> *scheduled) {
+    if (!gbuffer_stage_function) return;
+    NSUInteger before=scheduled.count;
+    prewarm_recipes(queues,scheduled,gbuffer_recipes,sizeof gbuffer_recipes / sizeof *gbuffer_recipes);
+#if NFS_GAME == NFS_GAME_MW
+    if (render_tree_variants_enabled()) {
+        prewarm_recipes(queues,scheduled,tree_gbuffer_recipes,sizeof tree_gbuffer_recipes / sizeof *tree_gbuffer_recipes);
+        if (headlights_enabled() && headlights_night_enabled())
+            prewarm_recipes(queues,scheduled,tree_beam_gbuffer_recipes,sizeof tree_beam_gbuffer_recipes / sizeof *tree_beam_gbuffer_recipes);
+    }
+#endif
+    if (diag_on) diag_event("pipeline_prewarm: gbuffer_scheduled=%lu",(unsigned long)(scheduled.count-before));
+}
+
+#if NFS_GAME == NFS_GAME_MW
+// Indices in recipes[] used before the side-buffer pass and during the first
+// racing frames. Give those base states early queue slots when both catalogues
+// are active. The normal sweep still schedules all remaining base states.
+static const uint16_t gbuffer_early_base[] = {
+    0,1,2,3,4,5,6,146,147,148,149,11,12,13,
+    14,15,16,17,83,84,18,19,20,21,22,107,108,114,115,123,218,238,
+    127,128,129,52,131,133,57,58,236,216,217,237,126,61,
+};
+// Start-of-race reflection and AO states used after the first side pass.
+// Queue them before the rest of the base catalogue.
+static const uint16_t gbuffer_intro_base[] = {
+    93,203,226,232,208,227,233,207,63,64,95,97,
+};
+// Auxiliary and opaque draw descriptors also used with the side buffer bound.
+static const uint16_t gbuffer_preserve_base[] = {178,192,240};
+static const uint16_t gbuffer_surface_base[] = {240};
+static void prewarm_base_subset(dispatch_queue_t __strong queues[4], NSMutableSet<NSData *> *scheduled,
+                                const uint16_t *indices, size_t count, unsigned mode) {
+    for (size_t i=0; i<count; ++i) {
+        size_t index=indices[i];
+        if (index>=sizeof recipes / sizeof *recipes) continue;
+        PipelineRecipe recipe=recipes[index];
+        recipe.gbuffer=mode;
+        prewarm_recipe(queues[i%4],scheduled,recipe,index);
+    }
+}
+// Every main-scene base descriptor is also drawn with the side buffer bound
+// (render_gbuffer_draw_mode): any draw may keep it, and an opaque draw that
+// writes colour may export surface data. Derive those shells from the base rows.
+static void prewarm_scene_shells(dispatch_queue_t __strong queues[4], NSMutableSet<NSData *> *scheduled,
+                                 const PipelineRecipe *table, size_t count) {
+    const uint32_t rgb = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+    NSUInteger before = scheduled.count;
+    size_t n = 0;
+    for (size_t i = 0; i < count; ++i) {
+        PipelineRecipe r = table[i];
+        if (r.samples || r.gbuffer || r.color != MTLPixelFormatBGRA8Unorm ||
+            r.depth != MTLPixelFormatDepth32Float_Stencil8) continue;
+        r.gbuffer = GBUFFER_PRESERVE;
+        prewarm_recipe(queues[n++ % 4], scheduled, r, i);
+        if (r.blend || !(r.mask & rgb)) continue;
+        r.gbuffer = GBUFFER_SURFACE;
+        prewarm_recipe(queues[n++ % 4], scheduled, r, i);
+    }
+    if (diag_on) diag_event("pipeline_prewarm: scene_shells_scheduled=%lu", (unsigned long)(scheduled.count - before));
+}
+// One grass layer: translated variant `variant` of a listed pair, its declaration and blend.
+static PipelineRecipe grass_shell(size_t pair, uint32_t variant, int blend) {
+    PipelineRecipe r = {
+        .color = MTLPixelFormatBGRA8Unorm,
+        .depth = MTLPixelFormatDepth32Float_Stencil8, .stencil = MTLPixelFormatDepth32Float_Stencil8,
+        .mask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue,
+        .srcRGB = MTLBlendFactorSourceAlpha, .dstRGB = MTLBlendFactorOne,
+        .srcAlpha = MTLBlendFactorSourceAlpha, .dstAlpha = MTLBlendFactorOne,
+        .attributes = {
+            [0] = {MTLVertexFormatFloat3, 0, 0}, [1] = {MTLVertexFormatFloat3, 12, 0},
+            [2] = {MTLVertexFormatUChar4Normalized_BGRA, 24, 0}, [3] = {MTLVertexFormatFloat2, 28, 0},
+        },
+    };
+    unsigned stride = grass_beam_pairs[pair].stride;
+    r.vertex = history_hash(&variant, sizeof variant, grass_beam_pairs[pair].vertex);
+    r.fragment = history_hash(&variant, sizeof variant, grass_beam_pairs[pair].fragment);
+    r.blend = blend;
+    r.layouts[0] = (PipelineLayout){stride, MTLVertexStepFunctionPerVertex, 1};
+    if (stride == 60) r.attributes[4] = (PipelineAttribute){MTLVertexFormatFloat4, 44, 0};
+    return r;
+}
+static void prewarm_beam_grass(dispatch_queue_t __strong queues[4], NSMutableSet<NSData *> *scheduled) {
+    for (size_t i = 0; i < sizeof grass_beam_pairs / sizeof *grass_beam_pairs; ++i) {
+        PipelineRecipe shells[5];
+        unsigned first = grass_beam_pairs[i].first, count = grass_beam_pairs[i].count;
+        for (unsigned j = 0; j < count; ++j) shells[j] = grass_shell(i, HL_RECEIVER | (first + j), j != 0);
+        prewarm_recipes(queues, scheduled, shells, count);
+    }
+}
+// Main-scene grass draws carry the side buffer. Each pair has five layers from
+// its first variant (the first opaque, the rest blended); derive their shells,
+// plain by day and lamp receivers at night. Variants that were never translated
+// are skipped by descriptor().
+static void prewarm_grass_shells(dispatch_queue_t __strong queues[4], NSMutableSet<NSData *> *scheduled,
+                                 uint32_t receiver) {
+    NSUInteger before = scheduled.count;
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof grass_beam_pairs / sizeof *grass_beam_pairs; ++i)
+        for (unsigned j = 0; j < 5; ++j) {
+            PipelineRecipe r = grass_shell(i, receiver | (grass_beam_pairs[i].first + j), j != 0);
+            r.gbuffer = GBUFFER_PRESERVE;
+            prewarm_recipe(queues[n++ % 4], scheduled, r, i);
+            if (j) continue;
+            r.gbuffer = GBUFFER_SURFACE;
+            prewarm_recipe(queues[n++ % 4], scheduled, r, i);
+        }
+    if (diag_on) diag_event("pipeline_prewarm: grass_shells_scheduled=%lu", (unsigned long)(scheduled.count - before));
+}
+
+// The world-prelit car shadow strips use the scene AA and depth. They can be
+// drawn with no side attachment or with the existing G-buffer contents preserved.
+static const PipelineRecipe car_contact_recipe = {
+    .vertex=0xB04ADA7FB6F80A4Full,.fragment=0x9095C4EB915DDCF8ull,.samples=0,.a2c=0,.color=80,
+    .depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,
+    .attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0}},.layouts={[0]={24,1,1}},
+};
+
+static void prewarm_car_contact(dispatch_queue_t queue) {
+    if (!car_contact_stage) return;
+    PipelineRecipe r = resolve_recipe(car_contact_recipe);
+    dispatch_group_async(catalogue_jobs, queue, ^{ @autoreleasepool {
+        MTLRenderPipelineDescriptor *base = descriptor(&r);
+        if (!base) return;
+        id<MTLFunction> fragment = car_contact_stage(r.fragment);
+        if (!fragment) return;
+        base.fragmentFunction = fragment;
+        unsigned last_mode = gbuffer_stage_function ? GBUFFER_PRESERVE : 0;
+        for (unsigned floating = 0; floating <= car_contact_float_scene; ++floating) {
+            MTLRenderPipelineDescriptor *d = [base copy];
+            if (floating) d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            for (unsigned mode = 0; mode <= last_mode; ++mode) {
+                render_gbuffer_formats(d, mode);
+                NSError *error = nil;
+                uint64_t start = diag_on ? host_ticks() : 0;
+                id<MTLRenderPipelineState> pso = pipeline_cached_car_contact(d, r.vertex, r.fragment, mode, &error);
+                if (diag_on) diag_event("pipeline_prewarm: ray car contact samples=%u color=%lu gbuffer=%u build_ms=%.3f ready=%d%s%s",
+                    r.samples, (unsigned long)d.colorAttachments[0].pixelFormat, mode, (host_ticks()-start)/1e6,
+                    pso != nil, pso ? "" : " error=", pso ? "" : error.localizedDescription.UTF8String ?: "unknown");
+            }
+        }
+        pipeline_register_shader(r.fragment ^ car_contact_key, fragment);
+    }});
+}
+
 void pipeline_prewarm(dispatch_queue_t __strong queues[4], NSUInteger scene_samples) {
     scene_sample_count=scene_samples;
     if(!enabled()) return;
+    catalogue_jobs=dispatch_group_create();
+    prewarm_car_contact(queues[3]);
     NSMutableSet<NSData *> *scheduled=[NSMutableSet new];
-    for(size_t i=0;i<sizeof recipes/sizeof *recipes;++i) {
-        PipelineRecipe r=resolve_recipe(recipes[i]); if(!r.vertex)continue;
-        NSData *key=[NSData dataWithBytes:&r length:sizeof r];
-        if([scheduled containsObject:key])continue;
-        [scheduled addObject:key];
-        // Only enqueue on the device thread. Descriptor construction and Metal
-        // compilation stay on the shader worker threads; frames never join these jobs.
-        dispatch_async(queues[i%4], ^{ @autoreleasepool {
-            MTLRenderPipelineDescriptor *d=descriptor(&r);
-            if(!d) { if(diag_on)diag_event("pipeline_prewarm: missing_shader=%zu",i); return; }
-            NSError *error=nil;
-            if(!pipeline_cached(d,r.vertex,r.fragment,"prewarm",&error) && diag_on)
-                diag_event("pipeline_prewarm: failed=%zu %s",i,error.localizedDescription.UTF8String);
-        }});
+    if (gbuffer_stage_function) {
+        prewarm_base_subset(queues,scheduled,gbuffer_early_base,sizeof gbuffer_early_base / sizeof *gbuffer_early_base,0);
+        prewarm_gbuffer(queues,scheduled);
+        prewarm_base_subset(queues,scheduled,gbuffer_intro_base,sizeof gbuffer_intro_base / sizeof *gbuffer_intro_base,0);
+        prewarm_base_subset(queues,scheduled,gbuffer_preserve_base,sizeof gbuffer_preserve_base / sizeof *gbuffer_preserve_base,GBUFFER_PRESERVE);
+        prewarm_base_subset(queues,scheduled,gbuffer_surface_base,sizeof gbuffer_surface_base / sizeof *gbuffer_surface_base,GBUFFER_SURFACE);
+    }
+    prewarm_recipes(queues,scheduled,recipes,sizeof recipes / sizeof *recipes);
+    for (size_t i=0; i<sizeof arrest_recipes / sizeof *arrest_recipes; ++i)
+        if (gbuffer_stage_function || !arrest_recipes[i].gbuffer)
+            prewarm_recipe(queues[i%4],scheduled,arrest_recipes[i],i);
+    if (gbuffer_stage_function) {
+        prewarm_scene_shells(queues,scheduled,recipes,sizeof recipes / sizeof *recipes);
+        prewarm_grass_shells(queues,scheduled,0);
+    }
+    if (headlights_night_enabled()) {
+        prewarm_recipes(queues, scheduled, beam_recipes, sizeof beam_recipes / sizeof *beam_recipes);
+        prewarm_beam_grass(queues, scheduled);
+        if (gbuffer_stage_function) {
+            prewarm_scene_shells(queues, scheduled, beam_recipes, sizeof beam_recipes / sizeof *beam_recipes);
+            prewarm_grass_shells(queues, scheduled, HL_RECEIVER);
+        }
+    }
+    if (diag_on) {
+        diag_event("pipeline_prewarm: catalogue_scheduled=%lu",(unsigned long)scheduled.count);
+        uint64_t t0=host_ticks();
+        dispatch_group_notify(catalogue_jobs,queues[0],^{
+            diag_event("pipeline_prewarm: catalogue_done_ms=%.1f",(host_ticks()-t0)/1e6);
+        });
     }
     history_replay(queues,scheduled);
+}
+
+int pipeline_catalogue_ready(void) {
+    if (!catalogue_jobs) return 1;
+    if (dispatch_group_wait(catalogue_jobs, DISPATCH_TIME_NOW)) {
+        if (diag_on && !catalogue_wait_start) catalogue_wait_start=host_ticks();
+        return 0;
+    }
+    catalogue_jobs=nil;
+    if (diag_on) diag_event("pipeline_prewarm: catalogue_wait_ms=%.3f phase=race",
+                           catalogue_wait_start ? (host_ticks()-catalogue_wait_start)/1e6 : 0.0);
+    catalogue_wait_start=0;
+    return 1;
 }
 #else
 #include "game_pipeline_prewarm.h"

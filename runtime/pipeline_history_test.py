@@ -125,8 +125,21 @@ PRELUDE = r'''
 #include "pipeline_cache.h"
 static id<MTLDevice> mtl;
 static int diag_on=1;
+int render_tree_variants_enabled(void) { return 0; }
+int headlights_enabled(void) { return 0; }
+int headlights_night_enabled(void) { return 0; }
+int render_gbuffer_compact = 1;
 static uint64_t host_ticks(void) { struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000000000ull+t.tv_nsec; }
-static void diag_event(const char *s,...) { va_list a;va_start(a,s);vprintf(s,a);va_end(a);putchar('\n'); }
+// Catalogue notifications can still log when the fixture prints its result on stdout.
+static void diag_event(const char *s,...) {
+    va_list a;
+    va_start(a, s);
+    flockfile(stderr);
+    vfprintf(stderr, s, a);
+    fputc('\n', stderr);
+    funlockfile(stderr);
+    va_end(a);
+}
 '''
 FIXTURES = r'''
     {.vertex=1,.fragment=2,.samples=1,.color=MTLPixelFormatRGBA8Unorm,.mask=15,
@@ -203,8 +216,10 @@ def launch(exe, folder, *extra):
     if p.returncode == 3:
         sys.exit(3)
     assert p.returncode == 0, p.stdout + p.stderr
-    line = [l for l in p.stdout.splitlines() if l.startswith('history launch:')][0]
-    fields = dict(kv.split('=') for kv in line.split(': ', 1)[1].split())
+    prefix = 'history launch: '
+    lines = [line for line in p.stdout.splitlines() if line.startswith(prefix)]
+    assert len(lines) == 1, f'expected one {prefix!r} record, stdout={p.stdout!r}, stderr={p.stderr!r}'
+    fields = dict(kv.split('=') for kv in lines[0][len(prefix):].split())
     return int(fields['frame_builds']), int(fields['replayed']), fields['discarded']
 
 
@@ -214,7 +229,7 @@ def inspect(exe, folder, mode='inspect', expected_skipped=None):
         sys.exit(3)
     assert p.returncode == 0, p.stdout + p.stderr
     if expected_skipped is not None:
-        assert f' skipped={expected_skipped}\n' in p.stdout, p.stdout
+        assert f' skipped={expected_skipped}\n' in p.stderr, p.stderr
     line = next(l for l in p.stdout.splitlines() if l.startswith('inspect:'))
     return dict(kv.split('=') for kv in line.split(': ', 1)[1].split())
 

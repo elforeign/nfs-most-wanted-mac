@@ -10,6 +10,10 @@ empty fail on each of the five) and 10 / 10 table cases.
 Sign-layer controls: 1/8 failures per case for missing bias or ground exclusion,
 0/8 for production, each under four obsolete switch values.
 Control: --old. Run: tools/.venv/bin/python -I runtime/look_defaults_test.py   (from the checkout root)
+
+The local shadow and side-buffer cases cover capabilities and overrides for both games.
+The old opt-in side-buffer defaults return 31 for the first MW case.
+The default-on selectors return 127. The old local-shadow control enables none.
 """
 import os
 import re
@@ -100,6 +104,7 @@ def run_selector(tmp, label, body, prelude, call, env_name, want_default, want_o
 
 
 def sign_layers(tmp):
+    # decal_depth.h exports separate soft-particle and vehicle-shadow queries.
     source = (RT / 'decal_depth.m').read_text()
     source = re.sub(r'^#include .*\n', '', source, flags=re.M)
     assert 'NFS_DECAL_DEPTH' not in source
@@ -128,8 +133,11 @@ static int diag_on;
         decal_depth_texture(0, 64);
         failures += decal_depth_tagged(1) != (i == 0);
         failures += decal_depth_ground(1) != (i == 1);
+        failures += decal_depth_car_shadow(1) != (i == 1);
     }
     failures += decal_depth_tagged(0) || decal_depth_ground(0);
+    texture.ground_decal = 1;    // underglow also bypasses the soft-particle fade
+    failures += !decal_depth_ground(1) || decal_depth_car_shadow(1);
     float bias = 0.5f, slope = 2;
     decal_depth_offset(&bias, &slope);
     failures += bias != 0.5f + 16 / 16777216.0f || slope != 3;
@@ -138,7 +146,8 @@ static int diag_on;
 '''
     for label, body, want in (('built-in', source, 0),
             ('missing-bias', source.replace('*bias += BACK_UNITS / 16777216.0f;', '*bias += 0;'), 1),
-            ('missing-ground', source.replace('hash == kGroundHash', '0'), 1)):
+            ('missing-ground', source.replace('hash == kGroundHash', '0'), 2),
+            ('glow-as-shadow', source.replace('CAR_GROUND_DECAL = 2', 'CAR_GROUND_DECAL = 1'), 1)):
         c = tmp / 'sign.c'; exe = tmp / 'sign'
         c.write_text(prelude + body + main)
         subprocess.run(['clang', '-Wall', '-Wextra', '-Wno-unused-variable', str(c), '-o', str(exe)], check=True, capture_output=True)
@@ -150,6 +159,129 @@ static int diag_on;
         print('sign layers %s: 4 cases, failures per case=%d' % (label, want))
 
 
+def local_shadow_defaults(tmp, registry):
+    def function(file, name):
+        source = (RT / file).read_text()
+        return re.search(rf'^\w+ {name}\([^\n]*\) \{{.*?^\}}', source, re.M | re.S)[0]
+
+    switches = ('NFS_RT_SHADOWS', 'NFS_RT_WORLD', 'NFS_RT_VEHICLES', 'NFS_GBUFFER')
+    side_buffer_modes = ('NFS_GBUFFER_COMPACT', 'NFS_GBUFFER_DETACH_AFTER_POST')
+    if registry is not None:
+        for name in switches:
+            assert tsv_default(name, registry) == 'auto', name
+        assert tsv_default('NFS_LAMP_REFLECTIONS', registry) == 'on'
+
+    prelude = r'''
+#import <Metal/Metal.h>
+#include <math.h>
+#include "rt_shadow.h"
+static int capabilities, render_gbuffer_on;
+static int render_gbuffer_compact, detach_after_post;
+static int diag_on;
+static float roadmask_seconds;
+static unsigned temporal;
+static void temporal_state_request(int value) { temporal = value; }
+@interface TestDevice : NSObject
+@end
+@implementation TestDevice
+- (BOOL)supportsRaytracing { return capabilities & 1; }
+- (BOOL)supportsFamily:(MTLGPUFamily)family { return family == MTLGPUFamilyApple9 && (capabilities & 2); }
+- (BOOL)supportsRaytracingFromRender { return (capabilities & 4) != 0; }
+@end
+static id<MTLDevice> test_device(void) { return (id<MTLDevice>)[TestDevice new]; }
+#define MTLCreateSystemDefaultDevice test_device
+static BOOL rtw_uncached, rebuild, compare, probe;
+static int rtw_enabled = -1;
+static struct { unsigned section, placement, submesh; BOOL probe, active; } rtw_omission;
+enum { RTV_CAR, RTV_PROP };
+static unsigned omit_ordinal[2];
+static int rt_sun_requested(void) { return 0; }
+static int car_lamp_reflections_on;
+'''
+    shadow = function('rt_shadow.m', 'rt_shadow_requested')
+    gbuffer = function('render_gbuffer.m', 'render_gbuffer_init')
+    source = prelude + function('rt_scene.m', 'rt_scene_supported') + '\n' + '''
+#if NFS_GAME == NFS_GAME_MW
+''' + shadow + '''
+#else
+static id<MTLDevice> mtl;
+#endif
+''' + '\n'.join((function('rt_world.m', 'rt_world_enabled'),
+                   function('rt_vehicles.m', 'rt_vehicles_enabled'), gbuffer)) + r'''
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        capabilities = atoi(argv[1]);
+        const char *lamp = getenv("NFS_LAMP_REFLECTIONS");
+        car_lamp_reflections_on = !(lamp && (!strcmp(lamp, "0") || !strcmp(lamp, "off")));
+        int world = rt_world_enabled();
+        int vehicles = rt_vehicles_enabled();
+        render_gbuffer_init();
+        return rt_shadow_requested() | (world << 1) | (vehicles << 2)
+            | (render_gbuffer_on << 3) | (temporal << 4)
+            | (render_gbuffer_compact << 5) | (detach_after_post << 6);
+    }
+}
+'''
+    env = {name: value for name, value in os.environ.items()
+           if name not in (*switches, *side_buffer_modes, 'NFS_LAMP_REFLECTIONS')}
+
+    def build(label, game, body):
+        path = tmp / f'{label}.m'
+        exe = tmp / label
+        path.write_text(body)
+        subprocess.run(['clang', '-fobjc-arc', f'-DNFS_GAME={game}', '-I', str(RT),
+                        '-I', str(RT.parent / 'recomp'), str(path),
+                        '-framework', 'Foundation', '-o', str(exe)], check=True)
+        return exe
+
+    mw = build('mw-shadow-defaults', 1, source)
+    carbon = build('carbon-shadow-defaults', 2, source)
+
+    def check(exe, capabilities, expected, **overrides):
+        result = subprocess.run([str(exe), str(capabilities)], env=env | overrides)
+        assert result.returncode == expected, (exe.name, capabilities, overrides, expected, result.returncode)
+
+    shadows, world, vehicles, surface, temporal = 1, 2, 4, 8, 16
+    compact, detach = 32, 64
+    surface_motion = surface | temporal
+    all_on = shadows | world | vehicles | surface_motion
+
+    def check_mw(capabilities, expected, modes=compact | detach, **overrides):
+        check(mw, capabilities, expected | modes, **overrides)
+
+    check_mw(7, all_on)
+    check_mw(3, surface_motion)
+    check_mw(3, 0, NFS_LAMP_REFLECTIONS='off')
+    check_mw(6, 0, NFS_LAMP_REFLECTIONS='off')
+    check_mw(5, 0, NFS_LAMP_REFLECTIONS='off')
+    check_mw(7, surface_motion, NFS_RT_SHADOWS='off')
+    check_mw(3, surface_motion, NFS_RT_SHADOWS='on')
+    check_mw(7, shadows | world | vehicles, NFS_RT_SHADOWS='1', NFS_GBUFFER='0', NFS_LAMP_REFLECTIONS='off')
+    check_mw(7, all_on ^ world, NFS_RT_WORLD='off')
+    check_mw(7, all_on ^ vehicles, NFS_RT_VEHICLES='0')
+    check_mw(3, surface_motion, NFS_GBUFFER='1')
+    check_mw(3, surface_motion, NFS_GBUFFER='0')
+    check_mw(7, all_on, modes=compact, NFS_GBUFFER_COMPACT='on', NFS_GBUFFER_DETACH_AFTER_POST='0')
+    check_mw(7, all_on, modes=detach, NFS_GBUFFER_COMPACT='off', NFS_GBUFFER_DETACH_AFTER_POST='1')
+    check_mw(7, all_on, modes=0, NFS_GBUFFER_COMPACT='0', NFS_GBUFFER_DETACH_AFTER_POST='off')
+    check_mw(7, all_on, NFS_GBUFFER_COMPACT='', NFS_GBUFFER_DETACH_AFTER_POST='')
+    check(carbon, 7, 0)
+    check(carbon, 7, 0, NFS_LAMP_REFLECTIONS='on')
+    check(carbon, 7, surface, NFS_GBUFFER='1')
+    check(carbon, 7, surface, NFS_GBUFFER='1', NFS_GBUFFER_COMPACT='on', NFS_GBUFFER_DETACH_AFTER_POST='on')
+    old = source.replace(shadow, '''int rt_shadow_requested(void) {
+        const char *option = getenv("NFS_RT_SHADOWS");
+        return option && (!strcmp(option, "1") || !strcmp(option, "on"));
+    }''').replace(' : rt_shadow_requested();', ' : 0;')
+    control = build('old-shadow-defaults', 1, old)
+    old_env = env | dict.fromkeys((*side_buffer_modes, 'NFS_LAMP_REFLECTIONS'), 'off')
+    assert subprocess.run([str(control), '7'], env=old_env).returncode == 0
+    if registry is not None:
+        for name in side_buffer_modes:
+            assert tsv_default(name, registry) == 'on', name
+    print('Local shadows and side-buffer defaults passed 20 cases. Old shadow control 0/4.')
+
+
 def main():
     tsv = switch_registry(RT.parent)
     old_mode = '--old' in sys.argv
@@ -157,6 +289,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='look-defaults-') as td:
         tmp = Path(td)
         sign_layers(tmp)
+        local_shadow_defaults(tmp, tsv)
         for name, default, other, row_file, ident, sel_file, rx, prelude, call in FEATURES:
             body = re.search(rx, (RT / sel_file).read_text(), re.S)[0]
             label = name.lower()

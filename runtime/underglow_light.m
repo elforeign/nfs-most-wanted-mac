@@ -495,9 +495,11 @@ void f_00667660(Cpu *c) {
     Cpu draw=*c;draw.eax=1;ug_draw(&draw,&menu_capture);
 }
 void f_00750B00_orig(Cpu *c);
+void traffic_headlights_draw(const Cpu *c,uint32_t view,uint32_t reflexion,uint32_t type);
 void f_00750B00(Cpu *c) {
-    uint32_t view=ug_arg(c,0);
+    uint32_t view=ug_arg(c,0),reflexion=ug_arg(c,1),type=ug_arg(c,2);
     f_00750B00_orig(c);
+    traffic_headlights_draw(c,view,reflexion,type);
     if(!underglow_light_enabled() || !road_pending || road_frame!=dev.frames || road_capture.view!=view) return;
     road_pending=0;
     if(diag_on && (postfx_look_variant("ugoff") || postfx_look_variant("ugrepeat"))) return;

@@ -21,6 +21,7 @@ static const uint32_t kBackHashes[] = {0x452ECD84u};
 // the road, which reaches the particle pixel shader; the soft-particle depth fade (0.6 m against the opaque depth)
 // would fade a strip lying on the road to nothing, so it stays a plain decal.
 static const uint32_t kGroundHash = 0xE43D65FBu;
+enum { CAR_GROUND_DECAL = 2 };
 
 void decal_depth_texture(uint32_t ti, uint32_t pi) {
     if (!pi) return;
@@ -28,7 +29,7 @@ void decal_depth_texture(uint32_t ti, uint32_t pi) {
     Obj *o = obj(M32(pi + 0x18));
     if (!o) return;
     o->decal_back = 0;
-    o->ground_decal = hash == kGroundHash;
+    o->ground_decal = hash == kGroundHash ? CAR_GROUND_DECAL : 0;
     for (unsigned i = 0; i < sizeof kBackHashes / sizeof *kBackHashes; ++i) if (kBackHashes[i] == hash) o->decal_back = 1;
     if (diag_on && o->ground_decal) diag_event("decal_depth: ground shadow %08X %.24s tex %08X", hash, (const char *)G + ti + 0x0C, o->guest);
     if (diag_on && o->decal_back) diag_event("decal_depth: tagged %08X %.24s tex %08X", hash, (const char *)G + ti + 0x0C, o->guest);
@@ -42,6 +43,11 @@ int decal_depth_tagged(uint32_t tex0) {
 int decal_depth_ground(uint32_t tex0) {
     Obj *o = obj(tex0);
     return o && o->ground_decal;
+}
+
+int decal_depth_car_shadow(uint32_t tex0) {
+    Obj *o = obj(tex0);
+    return o && o->ground_decal == CAR_GROUND_DECAL;
 }
 
 void decal_depth_offset(float *bias, float *slope) {

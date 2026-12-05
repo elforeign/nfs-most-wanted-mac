@@ -484,13 +484,15 @@ def source():
     wide = (ROOT/'runtime/widescreen.c').read_text()
     x360 = (ROOT/'runtime/x360.m').read_text()
     mats = (ROOT/'runtime/materials.m').read_text()
+    # The cube scheduler wraps this translated body. Both parity arms use the full camera update.
+    cameras = translated('speed_40.c','006DA350').replace('f_006DA350_orig(', 'f_006DA350(', 1)
     bodies = '\n'.join(translated(f, n) for f, n in [
-        ('speed_40.c','006CF400'),('speed_40.c','006DA350'),('speed_47.c','00756060'),
+        ('speed_40.c','006CF400'),('speed_47.c','00756060'),
         ('speed_39.c','006BFDD0'),('speed_39.c','006BDBB0'),('speed_39.c','006BDC60'),
         ('speed_40.c','006CF0A0'),('speed_06.c','0045ED30'),('speed_06.c','0045F490'),
         ('speed_06.c','0045F7C0'),('speed_04.c','00444FE0'),('speed_39.c','006BE9F0'),('speed_39.c','006BD610')])
-    bodies += '\n'+translated('speed_00.c','004021E0')+'\n'+translated('speed_03.c','00425200')
-    retail = translated('speed_40.c','006DA350')+'\n'+translated('speed_47.c','00756060')
+    bodies += '\n'+cameras+'\n'+translated('speed_00.c','004021E0')+'\n'+translated('speed_03.c','00425200')
+    retail = cameras+'\n'+translated('speed_47.c','00756060')
     retail = re.sub(r'M32\(split_capture_address\(0x00919690u\)\)', 'M32(0x919690)', retail)
     retail = re.sub(r'M32\(split_capture_address\(0x00919694u\)\)', 'M32(0x919694)', retail)
     retail = retail.replace('split_capture_address(0x00919694u)', '(uint32_t)0x919694u')

@@ -17,6 +17,7 @@ import tempfile
 import time
 
 from . import install as ins
+from . import world_choice
 
 MANIFEST = Path("Contents/Resources/AllInOne/roots.txt")
 IDENTITY = Path("Contents/Resources/AllInOne.export")
@@ -57,19 +58,22 @@ def _manifest(path):
     return values
 
 
-def current_roots(app, profile):
+def current_roots(app, profile, instance=None):
     """Mirror normal startup's game_dir preference, or the export's own roots."""
     bundled = is_export(app)
     path = Path(app) / MANIFEST if bundled else Path(profile) / "roots.txt"
     if bundled and not path.is_file():
         raise ins.InstallError("The export's asset manifest is missing.", "Re-export from Setup using a complete installation.")
     values = _manifest(path)
+    if instance is not None and any(values.get(k) != v for k, v in world_choice.manifest_identity(instance).items()):
+        raise ins.InstallError("The Combined app and asset manifest have different instances.")
     if not bundled and (Path(profile) / "app.txt").exists():
         preferred = _manifest(Path(profile) / "app.txt").get("game_dir")
         if preferred:
             values["pc_root"] = preferred
     roots = {}
-    for key in ASSET_KEYS:
+    keys = (*ASSET_KEYS, "combined_root") if instance is not None else ASSET_KEYS
+    for key in keys:
         if not values.get(key):
             continue
         value = Path(values[key])
@@ -84,6 +88,8 @@ def current_roots(app, profile):
         roots[key] = value.resolve()
     if "pc_root" not in roots:
         raise ins.InstallError("The current installation has no PC asset root.", "Run Setup before exporting.")
+    if instance is not None and "combined_root" not in roots:
+        raise ins.InstallError("The current Combined installation has no prepared world. Repair it in Setup.")
     return roots
 
 
@@ -201,9 +207,14 @@ def export_app(app, profile, destination, clone=clone_file, verify=None, sign=si
     app, profile, destination = map(lambda p: Path(os.path.abspath(p)), (app, profile, destination))
     if destination.suffix != ".app" or not ins.real_dir(destination.parent):
         raise ins.InstallError("Choose a .app in an existing ordinary folder.")
-    if game not in ("mw", "carbon"):
+    if game not in ("mw", "carbon", "combined"):
         raise ins.InstallError("Unknown export product.")
     product = ins.CARBON if game == "carbon" else dict(name=ins.APP_NAME, exec=ins.EXEC_NAME, bundle_id=ins.PUBLIC_BUNDLE_ID)
+    if game == "combined":
+        choice = world_choice.COMBINED
+        product = dict(name=choice.name, exec=choice.executable, bundle_id=choice.bundle_id)
+        if profile.name != choice.profile or not ins.real_dir(profile):
+            raise ins.InstallError("Choose an app with its own Combined profile.")
     if not ins.real_dir(app) or not ins.is_current_app(app, product["bundle_id"]):
         raise ins.InstallError(f"Choose an installed {product['name']} app.")
     with (app / "Contents/Info.plist").open("rb") as info:
@@ -216,10 +227,11 @@ def export_app(app, profile, destination, clone=clone_file, verify=None, sign=si
             raise ins.InstallError("An installation needs recovery.", "Run Setup to recover it before exporting.")
         if not verify(app):
             raise ins.InstallError("The installed app's signature did not verify.")
+        instance = world_choice.bundle_instance(app) if game == "combined" else None
         if not runtime_supports_export(app, product["exec"]):
             raise ins.InstallError("The installed runtime does not support all-in-one export.",
                                    "Update the ordinary installation with Setup, then export again.")
-        roots = current_roots(app, profile)
+        roots = current_roots(app, profile, instance)
         protected = [app.resolve(), profile.resolve(), *roots.values()]
         parent = destination.parent.resolve()
         if any(destination == p or parent == p or parent.is_relative_to(p) or
@@ -230,6 +242,8 @@ def export_app(app, profile, destination, clone=clone_file, verify=None, sign=si
                                      not ins.is_current_app(destination, product["bundle_id"]) or not verify(destination)):
             raise ins.InstallError("The export destination already exists and is not a verified export of this game.",
                                    "Choose an export of this game or a new name.")
+        if previous is not None and instance is not None and world_choice.bundle_instance(destination) != instance:
+            raise ins.InstallError("This export belongs to a different Combined instance.")
         free_before = shutil.disk_usage(parent).free
         with tempfile.TemporaryDirectory(prefix=".all-in-one-", dir=parent) as tmp:
             staged = Path(tmp) / destination.name
@@ -253,7 +267,7 @@ def export_app(app, profile, destination, clone=clone_file, verify=None, sign=si
             if game == "mw":
                 snapshot_cars(app, profile, embedded, metrics, clone)
             (staged / MANIFEST).write_text("# Bundle-relative asset roots; saves remain in Application Support.\n" +
-                                          "".join(f"{k}={v}\n" for k, v in sorted(relative.items())))
+                                          world_choice.roots_body(relative, instance).decode())
             (staged / IDENTITY).write_text("NFS_ALL_IN_ONE_V1\n")
             sign(staged)  # last mutation inside the bundle, as in runtime/bundle.sh
             ins.sync_tree(staged)

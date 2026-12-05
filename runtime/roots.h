@@ -20,6 +20,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "bundle_roots.h"
+#if defined(NFS_GAME_PRIVATE) && NFS_GAME == NFS_GAME_PRIVATE
+#include "world_choice.h"
+#endif
 // The X360 shader constants (retained ZZDATA0 window or legacy archive) and engine constants (default.xex) the build generated, if any
 // (tools/gen_tables.py): X360_SHADER_LITS / X360_ENGINE_CONSTS are 1 when the player's files were found and identified.
 #if defined(__has_include)
@@ -54,8 +57,10 @@ static inline const char *roots_file_(void) {
         const char *ud = getenv("BOOT_USERDATA"), *home = getenv("HOME");
 #if defined(NFS_GAME_PRIVATE) && NFS_GAME == NFS_GAME_PRIVATE   // Carbon builds force-include game_select.h
         // Carbon reads its own manifest in its own profile folder (boot.c userdata_dir), never Most Wanted's beside it.
-        if (ud && *ud) snprintf(path, sizeof path, "%s/Carbon/roots.txt", ud);
-        else snprintf(path, sizeof path, "%s/Library/Application Support/NFSMW-port/Carbon/roots.txt", home ? home : "/tmp");
+        const char *profile = world_choice_profile();
+        if (!profile) profile = "Carbon";
+        if (ud && *ud) snprintf(path, sizeof path, "%s/%s/roots.txt", ud, profile);
+        else snprintf(path, sizeof path, "%s/Library/Application Support/NFSMW-port/%s/roots.txt", home ? home : "/tmp", profile);
 #else
         if (ud && *ud) snprintf(path, sizeof path, "%s/roots.txt", ud);
         else snprintf(path, sizeof path, "%s/Library/Application Support/NFSMW-port/roots.txt", home ? home : "/tmp");
@@ -91,6 +96,9 @@ static inline const char *roots_get(const char *key) {
             v[strcspn(v, "\r\n")] = 0;
             if (!*v) continue;
             for (char *k = line + strlen(line); k > line && (k[-1] == ' ' || k[-1] == '\t'); ) *--k = 0;
+            // The Combined launch fields are handled by world_choice_init.
+            if (!strcmp(line, "instance_id") || !strcmp(line, "profile") ||
+                !strcmp(line, "combined_root") || !strcmp(line, "world")) continue;
             static char names[8][32];
             snprintf(names[n], sizeof names[n], "%s", line);
             if (roots_exported()) {

@@ -83,6 +83,12 @@ static id<MTLTexture> backbuffer_tex, present_tex;
 static HDRTestScreen *test_screen;
 static HDRTestView *test_view;
 static int diag_on=1, gpt_on, float_scene_on;
+int render_tree_variants_enabled(void) { return 0; }
+int headlights_enabled(void) { return 0; }
+int headlights_night_enabled(void) { return 0; }
+int render_gbuffer_compact = 1;
+void render_mw_lamp_pools_prewarm(void) {}
+int render_mw_world_resolve_enabled(void) { return 1; }
 static id<MTLLibrary> blit_lib;
 static id<MTLRenderPipelineState> blit_pso;
 static id<MTLSamplerState> blit_linear, blit_point;
@@ -105,12 +111,12 @@ static int x_edr_processing;
 static float render_hdr_composition_headroom(void);
 static void ensure_cmd(void) {}
 static int gamma_active, present_graded;
+typedef struct { id<MTLTexture> tex,ms; int stale; } RenderTex;
+static RenderTex bb_rt,fs_world_rt,fs_display_rt,fs_composite_rt;
 #include "presenter.inc"
 #include "probe.inc"
 #include "quad.inc"
 #include "legacy.inc"
-typedef struct { id<MTLTexture> tex,ms; int stale; } RenderTex;
-static RenderTex bb_rt,fs_world_rt,fs_display_rt,fs_composite_rt;
 static void drop_ms_texture(RenderTex *r) {r->ms=nil;r->stale=0;}
 static int fs_active,fs_composing,fs_hud,fs_toned;
 static float fs_headroom=1;
@@ -612,7 +618,7 @@ static id<MTLLibrary> counted_source(id self, SEL sel, NSString *src, MTLCompile
     else { ++load_sources; if(pthread_equal(pthread_self(),source_frame_thread)) ++load_frame_sources; }
     return ((id (*)(id,SEL,NSString *,MTLCompileOptions *,NSError **))source_compile_original)(self,sel,src,options,error);
 }
-static int post_default(int disabled) {
+static int post_default(int disabled, int mirror) {
     if(disabled)setenv("NFS_PSO_PREWARM","0",1);else unsetenv("NFS_PSO_PREWARM");
     CHECK(enabled()==!disabled,"scene prewarm default/override");
     source_frame_thread=pthread_self();
@@ -625,6 +631,10 @@ static int post_default(int disabled) {
     dispatch_semaphore_wait(ready,DISPATCH_TIME_FOREVER);
     double load_ms=(host_ticks()-start)/1e6;
     pipeline_loading_done();source_after_load=1;
+    if (mirror) {
+        CHECK(x_pso(x_lib,@"fs_mirror",MTLPixelFormatBGRA8Unorm,0),"mirror BGRA first use");
+        CHECK(x_pso(x_lib,@"fs_mirror",MTLPixelFormatRGBA16Float,0),"mirror float first use");
+    }
     unsigned steady_calls=0;
     for(int repeat=0;repeat<2;++repeat) {
         unsigned repeat_calls=post_cached_calls;
@@ -753,8 +763,9 @@ int main(int argc,const char **argv) {@autoreleasepool{
     if(argc==2 && !strcmp(argv[1],"--startup"))return startup();
     if(argc==2 && !strcmp(argv[1],"--sdr"))return sdr(0);
     if(argc==2 && !strcmp(argv[1],"--fallback"))return sdr(1);
-    if(argc==2 && !strcmp(argv[1],"--post-default"))return post_default(0);
-    if(argc==2 && !strcmp(argv[1],"--post-disabled"))return post_default(1);
+    if(argc==2 && !strcmp(argv[1],"--post-default"))return post_default(0,0);
+    if(argc==2 && !strcmp(argv[1],"--post-disabled"))return post_default(1,0);
+    if(argc==2 && !strcmp(argv[1],"--post-mirror"))return post_default(0,1);
     if(argc==2 && !strcmp(argv[1],"--prewarm"))return prewarm(1);
     if(argc==2 && !strcmp(argv[1],"--prewarm-msaa"))return prewarm(4);
     if(argc==2 && !strcmp(argv[1],"--prewarm-lamps"))return prewarm_lamps();

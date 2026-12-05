@@ -1,27 +1,34 @@
 """Audited ProStreet stock engine/exhaust TMX closure and package adapter.
 
 The stock player selects typed NG engine/exhaust filenames at vehicle index zero.
-Secondary banks are inventory only; their programs are not executed.
+The first authored exhaust SweetBank supplies the stock CAR_SWTN player.
 """
 import hashlib
 import math
 import re
 import struct
 
-from . import car_audio as ca, car_audio_codec as codec
+from . import car_audio as ca, car_audio_codec as codec, car_audio_prostreet_shift
 from .car_convert import hash32, require, span
 from .ps_attrib import pvehicle_key
 
-ATTRIBUTES = '4435fda2ca35074d656cb1e9230c2df81e169682e95b79719e2ed52b6194b69d'
+ATTRIBUTES = (
+    '4435fda2ca35074d656cb1e9230c2df81e169682e95b79719e2ed52b6194b69d',
+    '21a7127c623dc31f0d3d4ad728b5e20e8553475768a2e93653174dfe6f7dc3b6',
+)
+PACKAGE_VERSION = 9
+NO_SHIFT_BANK = 0xffffffff
 NG = 0x6d483f8f
 FILENAME = 0x0eb1c9d2
 SWEET_BANKS = 0xa7468316
+# McLaren F1 keeps the approved Carrera GT engine and Diablo exhaust.
+MCLARENF1_NG = {0x9aed4ffe: 0xd7710154, 0xb3186761: 0xd2673aa2}
 # Reviewed additions; other source cars remain outside the import contract.
 CARS = frozenset('997GT2 997GT3 BMWM3E92 BMWMZ4 CIVICHB CIVICSI CORVETTE67 COSWORTH CTSV DBR9 FOCUSST GTO65 GTRPROTO INTEGRALS INTEGRATYPER IS350 LANCEREVOX LEONCUPRA MCLARENF1 MUSTANG03 NSX RS4 RSX S2000 S3 S4 SILVIA SKYLINER35 SOLSTICEGXP TTN VEYRON'.split())
 
 
 def admitted(attributes, car):
-    return car.upper() in CARS and hashlib.sha256(attributes).hexdigest() == ATTRIBUTES
+    return car.upper() in CARS and hashlib.sha256(attributes).hexdigest() in ATTRIBUTES
 
 
 def _value(attrib, cls, key, field):
@@ -46,6 +53,8 @@ def describe(attributes, car):
         ref = _value(attrib, ca.CAR, audio, field)
         require(int(ref['class'], 16) == NG and int(ref['key'], 16), 'ProStreet NG class')
         key = int(ref['key'], 16)
+        if car.upper() == 'MCLARENF1':
+            key = MCLARENF1_NG[field]
         filename = _value(attrib, NG, key, FILENAME)['text']
         require(filename and re.fullmatch(r'car_[0-9]{3}-' + name + r'\.tmx', filename.lower()),
                 'ProStreet NG filename')
@@ -54,7 +63,11 @@ def describe(attributes, car):
                            label=_value(attrib, NG, key, hash32('CollectionName')),
                            paths=['SOUND/ENGINE/' + filename.upper()],
                            sweet_banks=[] if banks is None else [v['text'] for v in banks['values']]))
-    # Secondary selectors describe authored inventory, not playback dependencies.
+    exhaust_banks = layers[1]['sweet_banks']
+    require(exhaust_banks and exhaust_banks[0] and
+            re.fullmatch(r'SWTN_CAR_[0-9]{3}\.ABK', exhaust_banks[0].upper()),
+            'ProStreet exhaust SweetBanks[0] filename')
+    sweetener = 'SOUND/ENGINE/' + exhaust_banks[0].upper()
     turbo_field = attrib.field(int(vehicle['class'], 16), int(vehicle['key'], 16), 0x6e5b8588)
     turbo = turbo_field['values'][0] if turbo_field and turbo_field['values'] else None
     turbo_key = int(turbo['key'], 16) if turbo else 0
@@ -69,11 +82,16 @@ def describe(attributes, car):
             if banks:
                 skids.update(v['text'] for v in banks['values'] if v['text'])
     return dict(pvehicle=f'{pv:08x}', caraudio=f'{audio:08x}', vehicle_index=0,
-                layers=layers, secondary=dict(blower=blower, gear=gear, skid=sorted(skids)))
+                layers=layers, secondary=dict(sweetener=sweetener, blower=blower, gear=gear, skid=sorted(skids)))
 
 
 def resource_paths(attributes, car, candidates):
-    names = {p.casefold() for e in describe(attributes, car)['layers'] for p in e['paths']}
+    selection = describe(attributes, car)
+    names = {p.casefold() for e in selection['layers'] for p in e['paths']}
+    names.add(selection['secondary']['sweetener'].casefold())
+    gear = selection['secondary']['gear']
+    if gear:
+        names.add('sound/shifting/' + gear.casefold())
     found = {}
     for path in candidates:
         key = path.casefold()
@@ -191,42 +209,96 @@ def snr(data):
     return codec.Sound(0, 0, 4, 0, 1, a & 0x3ffff, frames, start, frames-1 if loop else None, 0, at, tuple(blocks))
 
 
-def graph(attributes, car, resources):
+def _sweetener(data):
+    from . import car_audio_abi as abi, car_audio_x360
+    from .car_audio_pack import execution_plan
+
+    sounds = codec.parse_bank(data)
+    bank = struct.unpack_from('<I', data, 32)[0]
+    require(all(s is None or (s.channels, s.rate) == (1, 44100) for s in sounds),
+            'ProStreet sweetener sample format')
+    metadata = [dict(empty=True) if s is None else dict(empty=False,
+        offset=s.header_offset-bank, frames=s.frames, rate=s.rate, loop_start=s.loop_start)
+        for s in sounds]
+    # The PC CAR_SWTN export shares the Undercover layout and runtime ABI.
+    native, identity = car_audio_x360.translate_undercover(data, dict(sounds=metadata), 'CAR_SWTN')
+    profile = dict(ca.bank_inventory(native), kind='abk', size=len(native),
+                   sha256=hashlib.sha256(native).hexdigest(), sounds=metadata)
+    report = abi.inspect_bank(native, profile)
+    for call in report['imports']:
+        require(call['classification'] != abi.UNSUPPORTED,
+                f"ProStreet CAR_SWTN+0x{call['site']-1-report['modules'][0]['entry']:x}: "
+                f"unresolved import {call['ordinal']}")
+    require(set(report['blockers']) <= {'A5-player', 'A5-player-destruction',
+        'native program semantics and adapters require separate admission proof'},
+        'ProStreet unsupported sweetener program')
+    plan = struct.pack('<I', len(native)) + native + struct.pack('<I', identity) + execution_plan(report)
+    return sounds, plan, identity
+
+
+def _closure(attributes, car, resources):
+    from .car_audio_pack import execution_plan
+
     description = describe(attributes, car)
     selected = resource_paths(attributes, car, resources)
     require(set(selected) == set(resources), 'ProStreet audio resource closure differs')
-    rows = []
+    gear = description['secondary']['gear']
+    shift_path = 'sound/shifting/' + gear.casefold() if gear else None
+    rows, plans = [], []
     for path in selected:
         data = resources[path]
         row = dict(path=path, size=len(data), sha256=hashlib.sha256(data).hexdigest())
-        plan = tmx(data)
-        layer = next(e for e in description['layers'] if e['paths'][0].casefold() == path.casefold())
-        layer['rpm'] = list(plan['rpm'])
-        row.update(kind='tmx', tracks=[{k: v for k, v in t.items() if k != 'sound'} for t in plan['tracks']])
+        if path.casefold() == description['secondary']['sweetener'].casefold():
+            sounds, plan, identity = _sweetener(data)
+            row.update(kind='abk', interface='CAR_SWTN', event_identity=identity)
+            plans.append((2, plan, sounds))
+        elif path.casefold() == shift_path:
+            native, report = car_audio_prostreet_shift.translate(data)
+            plan = struct.pack('<I', len(native)) + native + struct.pack('<I', 0xffffffff) + execution_plan(report)
+            row.update(kind='abk', interface='FX_SHIFTING_01')
+            plans.append((2, plan, codec.parse_bank(data)))
+        else:
+            plan = tmx(data)
+            layer = next(e for e in description['layers'] if e['paths'][0].casefold() == path.casefold())
+            layer['rpm'] = list(plan['rpm'])
+            row.update(kind='tmx', tracks=[{k: v for k, v in t.items() if k != 'sound'} for t in plan['tracks']])
+            plans.append((3, b'', [t['sound'] for t in plan['tracks'] if t['sound'] is not None]))
         rows.append(row)
     return dict(schema='source-car-audio', version=ca.VERSION,
-                source=dict(game='prostreet', platform='pc', car=car.lower(), attributes_sha256=ATTRIBUTES),
-                selection=description, resources=rows)
+                source=dict(game='prostreet', platform='pc', car=car.lower(),
+                            attributes_sha256=hashlib.sha256(attributes).hexdigest()),
+                selection=description, resources=rows), plans
+
+
+def graph(attributes, car, resources):
+    return _closure(attributes, car, resources)[0]
 
 
 def build(attributes, car, resources):
     from .car_audio_pack import HEADER, MAX_SIZE
-    report = graph(attributes, car, resources)
+    report, plans = _closure(attributes, car, resources)
     rows = report['resources']
     indices = {r['path'].casefold(): i for i, r in enumerate(rows)}
     layers = report['selection']['layers']
     payload = bytearray(struct.pack('<2I4f', *(indices[e['paths'][0].casefold()] for e in layers),
                                     *(v for e in layers for v in e['rpm'])))
-    payload += bytes.fromhex(ATTRIBUTES)
-    for row in rows:
+    # Preserve the original v9 package identity for equivalent audio output.
+    payload += bytes.fromhex(ATTRIBUTES[0])
+    secondary = report['selection']['secondary']
+    gear = secondary['gear']
+    payload += struct.pack('<2I', indices[secondary['sweetener'].casefold()],
+                           indices['sound/shifting/' + gear.casefold()] if gear else NO_SHIFT_BANK)
+    for row, (kind, plan, sounds) in zip(rows, plans):
         data = resources[row['path']]
-        sounds = [t['sound'] for t in tmx(data)['tracks'] if t['sound'] is not None]
-        payload += struct.pack('<4I', 3, len(data), 0, len(sounds))
-        payload += bytes.fromhex(row['sha256']) + data
+        payload += struct.pack('<4I', kind, len(data), len(plan), len(sounds))
+        payload += bytes.fromhex(row['sha256']) + data + plan
         for sound in sounds:
+            if sound is None:
+                payload += bytes(16)
+                continue
             pcm = codec.decode_sound(sound).pcm
             payload += struct.pack('<4I', sound.frames, sound.rate,
                                    0 if sound.loop_start is None else sound.loop_start+1, len(pcm)) + pcm
     require(HEADER.size + len(payload) <= MAX_SIZE, 'ProStreet audio package limit')
-    return HEADER.pack(b'A7CA', 5, HEADER.size+len(payload), len(rows), 1,
+    return HEADER.pack(b'A7CA', PACKAGE_VERSION, HEADER.size+len(payload), len(rows), 1,
                        car.lower().encode().ljust(16, b'\0'), hashlib.sha256(payload).digest()) + payload

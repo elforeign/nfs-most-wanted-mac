@@ -12,6 +12,7 @@ __attribute__((constructor)) static void reverbfade_register(void) { settings_ad
 
 void f_0081D93A_orig(Cpu *c);
 void f_00820DA3_orig(Cpu *c);
+void (*reverbfade_render)(Cpu *) = f_00820DA3_orig;
 void f_0082175F(Cpu *c);
 void f_0081BCCB(Cpu *c);
 void f_0081BCD9(Cpu *c);
@@ -77,7 +78,7 @@ void f_0081D93A(Cpu *c) {
 // on the real bus list and consume the same input as the new graph. Scale their retail
 // output gains for this block, then restore them so game level updates remain authoritative.
 void reverbfade_mix(Cpu *c) {
-    if (!reverbfade.count) { f_00820DA3_orig(c); return; }
+    if (!reverbfade.count) { reverbfade_render(c); return; }
     unsigned frames = M32(c->esp + 4);
     uint32_t p = reverbfade.processor;
     if (!reverbfade.live && M32(p + 0x24) == 0) reverbfade.live = M32(p + 0x28);
@@ -105,7 +106,7 @@ void reverbfade_mix(Cpu *c) {
     uint32_t idle = M32(0x9C22F8);
     int force_tail = idle >= 2999;
     if (force_tail) M32(0x9C22F8) = 0;
-    f_00820DA3_orig(c);
+    reverbfade_render(c);
     if (force_tail) M32(0x9C22F8) = idle + 1;
     for (unsigned i = 0; i < n; ++i) for (unsigned ch = 0; ch < 6; ++ch) {
         MF32(nodes[i] + 0x50 + ch * 4) = saved[i][ch];

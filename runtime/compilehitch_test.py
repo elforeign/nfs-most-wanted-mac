@@ -8,8 +8,11 @@ broken Clear-lamp whitelist 6 records; broken film whitelist 7 records;
 broken material whitelist Glass/Chrome 8/9 records; broken coat whitelist 10.
 Readiness after publication: normal pending 0; broken 1.
 Concurrent identical-source requests: normal 1 compile; broken cache 4.
-Cached shelter Off launch: fixed 0 compiles / 0 allocations; unconditional
-warming 2 compiles / 8 allocations FAIL. On launch/live toggle: 2 compiles each.
+Cached shelter Off launch, six base/headlight records: fixed 0 compiles / 0 allocations; unconditional
+warming 6 compiles / 20 allocations FAIL; old composed filter 4 / 14 FAIL.
+On launch: 6 compiles; live base toggle: 2 compiles.
+Most Wanted foliage shader warmup: default 3 variants, off/0 0, off with proof 3.
+Restoring the opt-in default warms 0 variants and fails.
 Cold profile (2026-10-28): source compiles before/after 13/0, hangs 0/0,
 stalls 0/0, deferred draws 635515/0 (game_run runs 1 and 5).
 MSL identity: normal 1744 comparisons / 0 differences; broken shadow mask
@@ -65,13 +68,19 @@ PRELUDE = r'''
 #include <unistd.h>
 #include "host/shaders/sm_translate.h"
 #include "runtime/blackbox_errors.h"
-enum { HL_RECEIVER=0x10000, HL_CASTER=0x20000, HL_VARIANTS=0x30000 };
+#define RT_BOUNCE_CORE_ONLY
+#include "runtime/rt_bounce.h"
+enum { HL_RECEIVER=0x10000, HL_CASTER=0x20000, HL_RAY_RECEIVER=0x30000, HL_VARIANTS=0x30000 };
+static int rt_shadow_requested(void) { return 0; }
+int rt_bounce_enabled(void) { return 0; }
 enum { MAT_VARIANT_WATER=0x100, MAT_VARIANT_GLASS, MAT_VARIANT_TREES,
        MAT_VARIANT_BONE, MAT_VARIANT_SOFT_SMOKE, MAT_VARIANT_SOFT_SMOKE_RESOLVED,
        MAT_VARIANT_SOFT_SMOKE_LATE, MAT_VARIANT_CARBON_LAMP, MAT_VARIANT_HEADLAMP_CLEAR, MAT_VARIANT_ROAD_FILM, MAT_VARIANT_REAL_GLASS, MAT_VARIANT_REAL_CHROME, MAT_VARIANT_CLEARCOAT,
        MAT_VARIANT_RAIN_COVER=0x110, MAT_VARIANT_RAIN_COVER_FILM, MAT_VARIANT_AUX=0x200 };
+enum { MAT_TREES_EARLY=0x1000, MAT_TREES_ZERO=0x2000, MAT_TREES_DEPTH=0x8000,
+       MAT_TREES_VARIANTS=MAT_TREES_EARLY | MAT_TREES_ZERO | MAT_TREES_DEPTH };
 typedef struct {
- uint64_t key; SmResult refl; volatile int pending; int ok; dispatch_semaphore_t ready;
+ uint64_t key, bounce_hash; SmResult refl; volatile int pending; int ok; dispatch_semaphore_t ready;
  uint32_t *tokens, ntokens; SmOptions opt; uint32_t variant;
 } ShaderEntry;
 typedef struct {
@@ -97,6 +106,7 @@ static void diag_event(const char *fmt, ...) { (void)fmt; }
 @class MTLCompileOptions;
 static int headlight_mode;
 static int headlights_enabled(void) {return headlight_mode;}
+static int headlights_night_enabled(void) {return headlight_mode;}
 static int library_requests;
 @interface CompileHitchDevice : NSObject
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error;
@@ -146,7 +156,7 @@ static void finish_cover_compiles(void) {
  for(int i=0;i<4;i++)dispatch_sync(shader_workers[i], ^{});
 }
 int main(int argc, char **argv) { @autoreleasepool {
- (void)argc; scratch=argv[1];
+ (void)argc; scratch=argv[1]; headlight_mode=1;
  allow_compile=dispatch_semaphore_create(0); started=dispatch_semaphore_create(0);
  FILE *fixture=fopen(argv[2],"rb"); if(!fixture)return 2;
  fseek(fixture,0,SEEK_END);long bytes=ftell(fixture);rewind(fixture);
@@ -154,8 +164,10 @@ int main(int argc, char **argv) { @autoreleasepool {
  uint32_t *tokens=malloc(bytes);
  if(fread(tokens,1,bytes,fixture)!=(size_t)bytes)return 2;fclose(fixture);
  SmOptions opt;sm_default_options(&opt);
- const uint32_t variants[]={MAT_VARIANT_RAIN_COVER,MAT_VARIANT_RAIN_COVER_FILM};
- for(int i=0;i<2;i++) {
+ const uint32_t variants[]={MAT_VARIANT_RAIN_COVER,MAT_VARIANT_RAIN_COVER_FILM,
+   HL_RECEIVER|MAT_VARIANT_RAIN_COVER,HL_CASTER|MAT_VARIANT_RAIN_COVER,
+   HL_RECEIVER|MAT_VARIANT_RAIN_COVER_FILM,HL_CASTER|MAT_VARIANT_RAIN_COVER_FILM};
+ for(int i=0;i<6;i++) {
    ShaderEntry seed={.tokens=tokens,.ntokens=bytes/4,.opt=opt,.variant=variants[i]};
    cache_append(&seed);
  }
@@ -172,7 +184,7 @@ int main(int argc, char **argv) { @autoreleasepool {
  if(check(shader_cache_variant_valid(0x110) && shader_cache_variant_valid(0x111),"both shelter variants remain valid"))return 1;
  rain_cover_enabled=1;shader_cache_warm();finish_cover_compiles();
  printf("cached shelter On: compiles=%d entries=%d\n",compiled,nshaders);
- if(check(compiled==2 && nshaders==2,"On launch warms both cached variants"))return 1;
+ if(check(compiled==6 && nshaders==6,"On launch warms all cached compositions"))return 1;
  // Recreate an Off launch, then request both variants at the live On toggle.
  nshaders=capshaders=0;shaders=NULL;memset(vcache,0,sizeof vcache);
  compiled=allocations=0;rain_cover_enabled=0;
@@ -281,6 +293,8 @@ int main(int argc, char **argv) { @autoreleasepool {
  printf("PASS: frame_sync=%d; exact MSL comparisons=%d\n",frame_sync,comparisons);
  if(check(!shader_cache_variant_valid(11) && !shader_cache_variant_valid(0x80000000u),
           "unknown cache flags and base variants rejected"))return 1;
+ if(check(shader_cache_variant_valid(MAT_VARIANT_TREES | MAT_TREES_ZERO | HL_RECEIVER) &&
+          !shader_cache_variant_valid(MAT_VARIANT_GLASS | MAT_TREES_ZERO), "tree flags require a tree material"))return 1;
  return 0;
 }}
 '''
@@ -431,6 +445,48 @@ def contact_off_frame():
     print(f"contact shadows: frame-path compiles normal {normal}, pinned original {broken}")
 
 
+def foliage_warmup(tmp):
+    switch_start = "static int tree_perf_enabled(void) {"
+    variants_start = "int render_tree_variants_enabled(void) {"
+    preload_start = "static void tree_preload_variants(Obj *shader, const SmOptions *options) {"
+    switch = switch_start + between(switch_start, "\n}\n") + "\n}\n"
+    variants = variants_start + between(variants_start, "\n}\n") + "\n}\n"
+    preload = preload_start + between(preload_start, "\n}\n") + "\n}\n"
+    fixture = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef void Obj, SmOptions;
+enum { MAT_VARIANT_TREES = 16, MAT_TREES_DEPTH = 1, MAT_TREES_EARLY = 2, MAT_TREES_ZERO = 4 };
+static int diag_on, variants, calls;
+static int postfx_look_listed(const char *arm) { return !strcmp(arm, "treeproofexact"); }
+static void shader_preload_variant(Obj *shader, const SmOptions *options, int variant) {
+    variants |= variant;
+    ++calls;
+}
+''' + switch + variants + preload + r'''
+int main(int argc, char **argv) {
+    unsetenv("NFS_TREES_PERF");
+    if (argc > 2) setenv("NFS_TREES_PERF", argv[2], 1);
+    diag_on = argc > 3;
+    tree_preload_variants(NULL, NULL);
+    printf("foliage warmup: %d variants\n", calls);
+    int all = MAT_VARIANT_TREES | MAT_TREES_DEPTH | MAT_TREES_EARLY | MAT_TREES_ZERO;
+    return atoi(argv[1]) != calls || variants != (calls ? all : 0);
+}
+'''
+    source, binary = tmp / "foliage.c", tmp / "foliage"
+    source.write_text(fixture)
+    run(["clang", str(source), "-o", str(binary)])
+    for args in (["3"], ["0", "OFF"], ["0", "0"], ["3", "off", "proof"]):
+        print(run([str(binary), *args]).strip())
+    broken = fixture.replace('on = !s || (', 'on = s && (')
+    assert broken != fixture
+    source.write_text(broken)
+    run(["clang", str(source), "-o", str(binary)])
+    assert "0 variants" in run([str(binary), "3"], 1)
+
+
 def offline():
     contact_off_frame()
     shape = between("// BEGIN offline shader options test\n", "// END offline shader options test")
@@ -446,6 +502,7 @@ def offline():
     fixtures = sorted((ROOT / "host/shaders/testdata").glob("**/*.bin"))
     with tempfile.TemporaryDirectory(prefix="compilehitch-") as d:
         tmp = Path(d)
+        foliage_warmup(tmp)
         objects = []
         for source in ("sm_parse.cpp", "sm_msl.cpp"):
             obj = tmp / (source + ".o")
@@ -470,15 +527,20 @@ def offline():
         cover_broken = cover_code.replace('&& !rain_cover_on()', '&& 0')
         assert cover_broken != cover_code
         broken_result = run(build('cover-cache-broken', cover_broken), 1).strip()
-        assert 'cached shelter Off: compiles=2 allocations=8 entries=2' in broken_result
+        assert 'cached shelter Off: compiles=6 allocations=20 entries=6' in broken_result
         print('broken unconditional shelter warm: ' + broken_result)
+        old_filter = cover_code.replace('unsigned base_variant=variant & ~HL_VARIANTS;', 'unsigned base_variant=variant;')
+        assert old_filter != cover_code
+        old_filter_result = run(build('cover-cache-old-filter', old_filter), 1).strip()
+        assert 'cached shelter Off: compiles=4 allocations=14 entries=4' in old_filter_result
+        print('old composed shelter filter: ' + old_filter_result)
         broken = code.replace("    shader_submit(e);\n    cache_append(e);", "    compile_entry(e);\n    cache_append(e);")
         assert broken != code
         print("broken scheduling: " + run(build("broken", broken), 1).strip())
         broken_cache = code.replace(" && variant != MAT_VARIANT_AUX", "")
         assert broken_cache != code
         print("broken cache: " + run(build("broken-cache", broken_cache), 1).strip())
-        broken_headlight = code.replace('if((variant & HL_VARIANTS) && !headlights_enabled())', 'if(0)')
+        broken_headlight = code.replace('if((variant & HL_VARIANTS) && (!headlights_enabled()', 'if(0 && (!headlights_enabled()')
         assert broken_headlight != code
         print('broken headlight Off cache: ' + run(build('broken-headlight-cache', broken_headlight), 1).strip())
         broken_clear = code.replace(" && variant != MAT_VARIANT_HEADLAMP_CLEAR", "")

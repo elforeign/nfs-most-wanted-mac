@@ -132,6 +132,9 @@ class AudioOutput {
     // bitstream through the system mixer would be noise). TrueHd: Dolby TrueHD in MAT at 768 kHz ('mtct'),
     // passthrough only likewise. The bitstream modes take 48 kHz input.
     bool open(OutputMode mode, int rate = 48000);
+    // Plays a prebuilt 192 kHz E-AC-3 carrier on the default HDMI output. Keep the bytes alive until close().
+    bool open_eac3_carrier(const uint8_t *bytes, size_t size);
+    size_t eac3_carrier_consumed() const;
     // Offline sink (tests, mediatest --out): the same queue, encoder and burst wrapping, but no device is opened.
     // render_offline() then hands out exactly the bytes the IOProc / render callback would give the device for a
     // buffer of `bytes` (bitstream modes: IEC 61937 as s16le stereo, zero filled when the queue runs dry; PCM modes:

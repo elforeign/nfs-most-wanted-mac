@@ -17,6 +17,7 @@
 extern "C" int settings_get(const char *id);
 extern "C" void portmenu_open_folder(const char *path);
 extern "C" void portmenu_status(const char *fmt, ...);
+extern "C" void report_note(const char *fmt, ...);
 #include <atomic>
 #include <mutex>
 #include <unistd.h>
@@ -655,8 +656,22 @@ static void compressed(void *context, void *, OSStatus status, VTEncodeInfoFlags
     if(now<=0 || now-liveRealWall<kLiveHoldAfter || now-liveSentWall<kLiveHoldStep-0.001) return;
     [self sendLive:liveHold time:liveSent+(now-liveSentWall) held:true];
 }
+- (void)noteLiveEncoder {
+    if(!liveEncoder) return;
+    const auto failure=liveEncoder->failure();
+    const auto segments=liveSegments?liveSegments->stats():live::SegmentStats{};
+    const auto *video=liveSegments?liveSegments->video.get():nullptr;
+    const auto *audioSink=liveSegments?liveSegments->audio.get():nullptr;
+    report_note("live: encoder origin=%s code=%d pending_at_error=%u pending=%u peak_pending=%u submits=%llu frames=%llu held=%llu "
+        "video_queued=%zu video_peak_bytes=%zu video_failed=%d audio_failed=%d segment_reason=%s segments=%llu",
+        failure.reason(),(int)failure.code,(unsigned)failure.pending,liveEncoder->pending(),liveEncoder->peakPending(),
+        (unsigned long long)liveEncoder->submissions(),(unsigned long long)liveEncoder->frames(),(unsigned long long)liveHeldFrames,
+        video?video->queued():0,video?video->peakBytes():0,video && video->failed(),audioSink && audioSink->failed(),
+        segments.reason?segments.reason:"none",(unsigned long long)segments.segments);
+}
 - (void)detachLive {
     if(liveEncoder) liveEncoder->complete();
+    [self noteLiveEncoder];
     liveEncoder.reset();
     [self resetLiveHold];
     if(audio) audio->detachLive();
@@ -823,10 +838,11 @@ static void compressed(void *context, void *, OSStatus status, VTEncodeInfoFlags
     }
     if(broadcast && ready && liveState==2 && (livestream_status()!=1 || !liveEncoder || liveEncoder->status() ||
        !liveSegments || liveSegments->stats().failed)) {
-        int status=liveEncoder?(int)liveEncoder->status():0;
+        const auto failure=liveEncoder?liveEncoder->failure():live::EncoderFailure{};
+        int status=(int)failure.code;
         // A failed segmenter also refuses the encoder's packets (status -12915): name the upstream cause first.
-        const char *seg=liveSegments && liveSegments->stats().failed?liveSegments->stats().reason:nullptr;
-        const char *reason=seg?seg:status?"status":!liveEncoder?"detached":!liveSegments?"no-segmenter":nullptr;
+        const auto segments=liveSegments?liveSegments->stats():live::SegmentStats{};
+        const char *reason=segments.reason?segments.reason:status?failure.reason():!liveEncoder?"detached":!liveSegments?"no-segmenter":nullptr;
         if(livestream_status()==1) livestream_fail_reason(LIVESTREAM_FAILURE_ENCODER,status,reason?reason:"segmenter");
         else livestream_stop();
         [self detachLive]; liveState=4;
@@ -944,6 +960,7 @@ static void compressed(void *context, void *, OSStatus status, VTEncodeInfoFlags
     if(liveSegments) {
         bool ok=liveSegments->finish();
         auto stats=liveSegments->stats();
+        [self noteLiveEncoder];
         fprintf(stderr,"live segments: %llu segments, video %llu, audio %llu; non-monotonic DTS %llu; pending peak %zu bytes, held peak %zu; status %d\n",
             (unsigned long long)stats.segments,(unsigned long long)stats.video,(unsigned long long)stats.audio,
             (unsigned long long)stats.nonMonotonic,stats.pendingPeak,stats.heldPeak,ok?0:1);

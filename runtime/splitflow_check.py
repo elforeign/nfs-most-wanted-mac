@@ -20,14 +20,30 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
 """
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+STAGE_COUNT = 18
+DISTANT_THROTTLE = 'pad2axis:rt=1:300'
 
 
 def records(path):
@@ -37,7 +53,8 @@ def records(path):
     in_fe = True
     with path.open(errors='replace') as stream:
         for line, raw in enumerate(stream, 1):
-            if 'splitflow:' in raw or 'split lifecycle: restart invalidated' in raw or 'scripted pad2:128 down' in raw:
+            if any(marker in raw for marker in ('splitflow:', 'padguest: ownership',
+                                                 'split lifecycle: restart invalidated', 'scripted pad2:128 down')):
                 fields = dict(re.findall(r'(\w+)=([^\s]+)', raw))
                 if 'splitflow: state ' in raw:
                     if fields.get('flow') == '3':
@@ -79,6 +96,12 @@ def check(path, winner, emit=print):
         value = row[2].get(key, '')
         return value.isdecimal() and int(value) > 0
 
+    def p2_owner(old, port):
+        # Ownership events number players from zero and use 255 for no port.
+        return lambda row: 'padguest: ownership' in row[1] and all(
+            row[2].get(key) == str(value)
+            for key, value in (('race', phase), ('player', 1), ('old', old), ('port', port)))
+
     def player(slot, done, rank=None):
         return lambda row: row[2]['race'] == str(phase) and row[2].get('player') == str(slot) and row[2].get('finished') == str(done) and \
             re.fullmatch(r'[0-9A-Fa-f]{8}', row[2].get('racer', '')) and int(row[2]['racer'], 16) != 0 and \
@@ -101,6 +124,13 @@ def check(path, winner, emit=print):
         baseline = seek(lambda r: state(flow=3, package='MainMenu.fng', input=1, captures=0)(r) and r[2].get('handles', '').isdecimal())
         handles = baseline[2]['handles']
         reached(baseline)
+        for stage, old, port, package, mask in (
+            ('p2-join', 255, 1, 'Car_Select.fng', 2),
+            ('p2-cancel', 1, 255, 'PressStart.fng', 255),
+            ('p2-rejoin', 255, 1, 'Car_Select.fng', 2),
+        ):
+            seek(p2_owner(old, port))
+            reached(seek(state(flow=3, split=1, package=package, input=1, mask=mask)))
         stage = 'split-race'
         phase = 1
         row = seek(lambda r: state(flow=6, sim=3, split=1, locals=2, views=2)(r) and positive(r, 'captures'))
@@ -141,47 +171,132 @@ def check(path, winner, emit=print):
     except MissingStage:
         line = rows[cursor-1] if cursor else (0, '(no passive evidence)', {})
         emit(f'{stage}=0 {path}:{line[0]} last reached: {line[1]}')
-        emit(f'SPLITFLOW FAIL {passed}/15 first missing: {stage}')
+        emit(f'SPLITFLOW FAIL {passed}/{STAGE_COUNT} first missing: {stage}')
         return False
-    emit(f'SPLITFLOW PASS {passed}/15 winner=P{winner}; audible P2 pending')
+    emit(f'SPLITFLOW PASS {passed}/{STAGE_COUNT} winner=P{winner}; audible P2 pending')
     return True
 
 
-def settings(winner, broken=False):
-    # Sprint avoids a multi-lap acceptance run. Car scrolling waits for the
-    # retail selection guard before accepting either player.
-    seq = ['skipmovies', 'pkg:MainMenu.fng:RETURN', 'wait:90', 'RIGHT', 'wait:20', 'RIGHT', 'wait:20',
-           'RETURN', 'wait:90', 'RIGHT', 'wait:20', 'RIGHT', 'wait:20', 'RETURN', 'wait:90', 'RIGHT', 'wait:20', 'RETURN',
-           'pkg:Track_Select.fng', 'wait:60', 'RETURN', 'pkg:Track_Options.fng', 'wait:60', 'RETURN']
+def first_race(winner, circuit=False):
+    # Sprint avoids a multi-lap lifecycle run. Wait for the retail car
+    # selection guard before accepting either player.
+    seq = ['padlayout:xbox', 'skipmovies', 'pkg:MainMenu.fng:RETURN', 'wait:90', 'RIGHT', 'wait:20', 'RIGHT', 'wait:20',
+           'RETURN', 'wait:90', 'RIGHT', 'wait:20', 'RIGHT', 'wait:20', 'RETURN', 'wait:90']
+    if not circuit:
+        seq += ['RIGHT', 'wait:20']
+    seq += ['RETURN', 'pkg:Track_Select.fng', 'wait:60', 'RETURN', 'pkg:Track_Options.fng', 'wait:60', 'RETURN']
     for slot in (1, 2):
         pad = 'pad' if slot == 1 else 'pad2'
+        if slot == 2:
+            seq += ['pkg:PressStart.fng', 'wait:60', 'pad2:128', 'wait:60',
+                    'pkg:Car_Select.fng', 'wait:60', 'pad2:2']
         seq += ['pkg:PressStart.fng', 'wait:60', pad+':128', 'wait:60', 'pkg:Car_Select.fng', 'wait:60']
         if slot == winner:
             seq += [pad+'axis:lx=1:6', 'wait:20', pad+'axis:lx=1:6', 'wait:120']
         seq += [pad+':1', 'wait:90', pad+':1']
-    seq += ['pad2wait:split', 'wait:120', 'pad2:128', 'wait:60', 'shot', 'pad2:128', 'pad2wait:finished',
-            'pkg:PostRace_Results.fng:RETURN', 'pad2wait:results', 'wait:120', 'shot']
-    seq += ['1', 'pkg:InGameDialog.fng', 'wait:60', 'shot', 'LEFT', 'wait:20', 'RETURN', 'pad2wait:split', 'wait:120']
-    def quit_fe(skip_confirm=False):
-        # Pause remembers its last icon; clamp to Resume, then select Quit (2).
-        return ['ESCAPE', 'pkg:Pause_Main.fng', 'wait:90'] + ['LEFT', 'wait:20']*4 + ['RIGHT', 'wait:30', 'RIGHT', 'wait:30', 'RETURN',
-                'pkg:InGameDialog.fng', 'wait:60', 'LEFT', 'wait:20'] + ([] if skip_confirm else ['RETURN']) + [
-                'pkg:MainMenu.fng:ESCAPE', 'wait:60', 'shot']
+    return seq
+
+
+def quit_fe(skip_confirm=False):
+    # Pause remembers its last icon; clamp to Resume, then select Quit (2).
+    return ['ESCAPE', 'pkg:Pause_Main.fng', 'wait:45'] + ['LEFT', 'wait:20']*4 + ['RIGHT', 'wait:30', 'RIGHT', 'wait:30', 'RETURN',
+            'pkg:InGameDialog.fng', 'wait:30', 'LEFT', 'wait:20'] + ([] if skip_confirm else ['RETURN']) + [
+            'pkg:MainMenu.fng:ESCAPE', 'wait:30', 'shot']
+
+
+def settings(winner, broken=False):
+    seq = first_race(winner)
+    seq += ['pad2wait:split', 'wait:60', 'pad2:128', 'wait:60', 'shot', 'pad2:128', 'pad2wait:finished',
+            'pkg:PostRace_Results.fng:RETURN', 'pad2wait:results', 'wait:30', 'shot']
+    seq += ['1', 'pkg:InGameDialog.fng', 'wait:60', 'shot', 'LEFT', 'wait:20', 'RETURN', 'pad2wait:split', 'wait:30']
     seq += quit_fe()
     seq += ['RETURN', 'wait:90', 'LEFT', 'wait:20', 'LEFT', 'wait:20', 'RETURN',
-            'pkg:Quick_Race_Brief.fng', 'wait:120', 'RETURN', 'pad2wait:solo', 'wait:120', 'shot']
+            'pkg:Quick_Race_Brief.fng', 'wait:90', 'RETURN', 'pad2wait:solo', 'wait:30', 'shot']
     seq += quit_fe()
     seq += ['RETURN', 'wait:90', 'RIGHT', 'wait:20', 'RIGHT', 'wait:20', 'RETURN', 'wait:90', 'RETURN',
             'pkg:Track_Select.fng', 'wait:60', 'RETURN', 'pkg:Track_Options.fng', 'wait:60', 'RETURN']
     for pad in ('pad', 'pad2'):
         seq += ['pkg:PressStart.fng', 'wait:60', pad+':128', 'wait:60', 'pkg:Car_Select.fng',
-                'wait:120', pad+':1', 'wait:90', pad+':1']
-    seq += ['pad2wait:split', 'wait:120', 'shot'] + quit_fe(broken)
-    seq += ['wait:120', 'pad2wait:quit']
+                'wait:60', pad+':1', 'wait:90', pad+':1']
+    seq += ['pad2wait:split', 'wait:30', 'shot'] + quit_fe(broken)
+    seq += ['wait:30', 'pad2wait:quit']
     assert all(len(token) <= 31 for token in seq)
-    return ['NFS_PADS=2', 'BOOT_PAD=sim:dualsense', 'BOOT_PAD2=sim:dualsense,ry=0.8,rt=1',
+    return ['NFS_PADS=2', 'BOOT_PAD=sim:xbox', 'BOOT_PAD2=sim:xbox,ry=0.8,rt=1',
             'BOOT_AUTODRIVE=2', 'BOOT_RACE=0', 'BOOT_REG=g_RacingResolution=0', 'BOOT_KEYS_STRICT=1',
             'BOOT_KEYS=seq:' + ','.join(seq)]
+
+
+def distant_settings(drop_section=None):
+    # The road's bundle stays in P1's set through the interchange, even
+    # after the cars are 500 m apart. Wait for P1 to clear that loading area.
+    seq = first_race(1, circuit=True) + [
+        'pad2wait:split', 'sim:36', DISTANT_THROTTLE, 'wait:10',
+    ] + quit_fe() + ['wait:30', 'pad2wait:quit']
+    return ['NFS_PADS=2', 'BOOT_PAD=sim:xbox', 'BOOT_PAD2=sim:xbox',
+            'BOOT_AUTODRIVE=1', 'BOOT_RACE=0', 'BOOT_REG=g_RacingResolution=0', 'BOOT_KEYS_STRICT=1',
+            'NFS_SIMHZ=60', 'NFS_LOCKSTEP=1',
+            f'BOOT_DIAG_SPLIT_STREAM={drop_section or "watch"}',
+            'BOOT_DIAG_SIMSHOTS=36,38,39.2', 'BOOT_KEYS=seq:' + ','.join(seq)]
+
+
+def check_distant(path, emit=print):
+    path = Path(path)
+    if path.is_dir():
+        path = path / 'diag/events.log'
+
+    def fail(line, reason):
+        emit(f'SPLITSTREAM FAIL {path}:{line} {reason}')
+        return False
+
+    def position(row, key):
+        return tuple(map(float, row[key].split(',')))
+
+    if not path.is_file():
+        return fail(0, 'missing events.log')
+    grid = start = latest = None
+    hold_distance = 0
+    minimum_gap = math.inf
+    with path.open(errors='replace') as stream:
+        for line, raw in enumerate(stream, 1):
+            if f'scripted {DISTANT_THROTTLE} down' in raw:
+                if latest is None or grid is None:
+                    return fail(line, 'missing held P2 samples')
+                if start is not None:
+                    return fail(line, 'multiple P2 throttle events')
+                if hold_distance > 2:
+                    return fail(line, f'P2 moved {hold_distance:.2f} m before throttle')
+                start = latest
+                row = start
+            elif 'splitstream: tick=' in raw:
+                row = dict(re.findall(r'(\w+)=([^\s]+)', raw))
+            else:
+                continue
+            if grid is None and row.get('wheels') == '4':
+                grid = position(row, 'p2')
+            if start is not None:
+                if row is not start and int(row['tick']) != int(latest['tick']) + 1:
+                    return fail(line, 'missing simulation tick during P2 drive')
+                gap = math.dist(position(row, 'p1'), position(row, 'p2'))
+                minimum_gap = min(gap, minimum_gap)
+                if not gap >= 500:
+                    return fail(line, f'P1 only {gap:.1f} m away')
+                if row['road'] != start['road'] or row['section'] != start['section'] or int(row['section']) <= 0:
+                    return fail(line, 'P2 left the selected road section')
+                if (row['need'], row['state'], row['scenery'], row['collision']) != ('2', '4', '1', '1'):
+                    return fail(line, f"section {row['section']} need={row['need']} state={row['state']} "
+                                      f"scenery={row['scenery']} collision={row['collision']}")
+                if row['wheels'] != '4':
+                    return fail(line, f"P2 has {row['wheels']} grounded wheels")
+                distance = math.dist(position(row, 'p2'), position(start, 'p2'))
+                if distance >= 25:
+                    emit(f"SPLITSTREAM PASS {path}:{line} road {row['road']} in section {row['section']}, P2 moved {distance:.2f} m, "
+                         f"held within {hold_distance:.2f} m before throttle, P1 at least {minimum_gap:.2f} m away, 4/4 grounded on all "
+                         f"{int(row['tick']) - int(start['tick']) + 1} ticks, sim {start['sim']}–{row['sim']}")
+                    return True
+            elif grid is not None:
+                hold_distance = max(hold_distance, math.dist(position(row, 'p2'), grid))
+            latest = row
+    return fail(0, 'missing throttle or 25 m of continuous evidence')
 
 
 def main():
@@ -192,8 +307,22 @@ def main():
     mode.add_argument('--settings', action='store_true')
     parser.add_argument('--winner', type=int, choices=(1, 2))
     parser.add_argument('--broken', action='store_true')
+    parser.add_argument('--distant', action='store_true')
+    parser.add_argument('--drop-section', type=int, metavar='N')
     parser.add_argument('--seconds', type=int, default=300)
     args = parser.parse_args()
+    if args.drop_section is not None:
+        if not (args.distant and args.settings):
+            parser.error('--drop-section requires --settings --distant')
+        if not 1 <= args.drop_section < 0xA8C:
+            parser.error('--drop-section must be a positive section number below 2700')
+    if args.distant:
+        if args.run or args.winner or args.broken:
+            parser.error('--distant uses --settings or --check without lifecycle options')
+        if args.settings:
+            print(json.dumps(distant_settings(args.drop_section)))
+            return 0
+        return 0 if check_distant(args.check) else 1
     if not args.run and args.winner is None:
         parser.error('--check and --settings require --winner')
     if args.settings:

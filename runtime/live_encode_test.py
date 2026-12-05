@@ -295,7 +295,7 @@ def main():
     with tempfile.TemporaryDirectory() as scratch:
         directory=Path(scratch)
         executable=build(directory,'fixed')
-        for mode in ('headers','sizes','negotiation','dimensions','lifetime','overload','routing','default','off','capture','capture-failed','file-failure'):
+        for mode in ('headers','sizes','negotiation','dimensions','lifetime','overload','vt-output-failure','routing','default','off','capture','capture-failed','file-failure'):
             run(executable,mode,directory/mode)
         headers(directory/'headers')
         headers(directory/'sizes-1080.h264',(1920,1080),1,1)
@@ -330,12 +330,12 @@ def main():
             ('long-gop','headers',[('set(kVTCompressionPropertyKey_MaxKeyFrameInterval,@120);','set(kVTCompressionPropertyKey_MaxKeyFrameInterval,@240);'),
                 ('set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,@2);','set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,@4);'),
                 ('nextIDR=CMTimeAdd(pts,CMTimeMake(2,1));','nextIDR=CMTimeAdd(pts,CMTimeMake(4,1));')],'IDR exactly every two seconds'),
-            ('ignored-negotiation','negotiation',[('if(result) fail(result);','(void)result;')],'property rejection stops live setup'),
-            ('ignored-hardware','negotiation',[('if(rc || !hw || !CFEqual(hw,kCFBooleanTrue)) fail(rc);','(void)rc;')],'hardware query rejection stops live setup'),
+            ('ignored-negotiation','negotiation',[('if(result) fail(Source::setup,result);','(void)result;')],'property rejection stops live setup'),
+            ('ignored-hardware','negotiation',[('if(rc || !hw || !CFEqual(hw,kCFBooleanTrue)) fail(Source::setup,rc);','(void)rc;')],'hardware query rejection stops live setup'),
             ('mismatched-surface','dimensions',[('if(!accepts(pixel) ||','if(')],'mismatched surface rejected before submission'),
             ('borrowed-surface','lifetime',[('    CVPixelBufferRetain(pixel);',''),
                 ('if(source) CVPixelBufferRelease((CVPixelBufferRef)source);','(void)source;')],'completed recording cannot recycle live surfaces'),
-            ('unbounded-live','overload',[('pending_.fetch_add(1)>=maxPending','pending_.fetch_add(1)>=64')],'live overload leaves four recording surfaces available'),
+            ('unbounded-live','overload',[('if(pending()>=maxPending)','if(pending()>=64)')],'live overload leaves four recording surfaces available'),
             ('hevc-route','routing',[('CMFormatDescriptionGetMediaSubType(format)!=kCMVideoCodecType_H264 ||','false ||')],'HEVC routing rejected'),
             ('default-on','default',[('return value && !strcmp(value,"on");','return !value || !strcmp(value,"on");')],'live session initially Off'),
         ]

@@ -70,6 +70,7 @@ void f_00739A70_orig(Cpu *c){}
 void f_0075D220_orig(Cpu *c){M32(c->ecx+0x40)=0x55000;M32(0x55000)=41;c->eax=1;}
 void f_0075D220(Cpu *c);
 void f_00750B00_orig(Cpu *c){}
+void traffic_headlights_draw(const Cpu *c,uint32_t view,uint32_t reflexion,uint32_t type){}
 void f_00750B00(Cpu *c);
 void f_00667660_orig(Cpu *c){}
 void f_00667660(Cpu *c);

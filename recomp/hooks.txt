@@ -30,6 +30,24 @@
 0042F140    chasecam.c: AIVehicleHuman::Update (diag-only real-speed cruise proof fixture)
 00431C80    chasecam.c: AIVehicle::SetDriveSpeed (diag-only real-speed cruise proof fixture)
 00825957    audio_limiter.c: linked game peak limiter before Snd's float-to-int16 saturation
+0082049E    g4_capture.c: select the diagnostic copy of the MW Snd refill renderer
+00823691    g4_capture.c: observe Snd handle to child-render-slot allocation
+00822E1A    g4_capture.c: observe render-slot termination
+004E8CA0    g4_capture.c: scope Ginsu packet voice allocation
+004EE820    g4_capture.c: single Ginsu source pose and handle
+004EEA00    g4_capture.c: dual Ginsu source pose and handles
+0081A330    g4_capture.c: scope bank voice allocation to the AEMS player
+0081A451    g4_capture.c: verify active bank handle against its AEMS player
+0081A86B    g4_capture.c: observe Csis instance to AEMS graph construction
+0081F98A    g4_capture.c: scope audio script updates to the AEMS graph
+008196E8    g4_capture.c: retire the AEMS graph at destruction
+004EDFD0    g4_capture.c: scope both Ginsu layers to their car
+004CA010    g4_capture.c: retire the car emitter ID at destruction
+004EF360    g4_capture.c: bind collision events to their queued stitch wrapper or scrape graph
+004EF7F0    g4_capture.c: update moving collision scrape pose
+004C7A00    g4_capture.c: observe dequeued collision stitch graph construction
+004CCE50    g4_capture.c: retire the collision stitch wrapper
+004F10E0    g4_capture.c: bind positioned world object ambience
 00825310    car_audio.c: preserve source float PCM at owned packet conversion; stock converter unchanged
 004E9B30    music_balance.c: independent player-engine/effects trims before voice summing
 00542A40    movies.c: MoviePlayer::Play (X360 WMV instead of VP6 when the file exists)
@@ -133,11 +151,14 @@
 006D7660    materials.m: eMeshRender draw of one record (read R20 auxiliary descriptor by stable queue pointer; clear R19 glass descriptor when it skips its draw)
 006E6E40    x360.m: FE / HUD pass (the rear-view mirror gets the X360 tone treatment before it is composited)
 006BCDC0    x360.m: road reflection target, depth and blur creation (X360 half back buffer instead of 320x240)
+006DA350    d3d9.m: eEnvMap::UpdateCameras (envcube.m one-face schedule for the race reflection cube)
+00662950    render.m: BeginWorldLoad (finish the pending pipeline catalogue before simulation starts)
 006BD0D0    x360.m: render-target table (the road reflection entry follows the target's size)
 006BD620    splitcapture.c: release per-player capture banks before retail device reset/destruction
 006308E0    x360.m: ERestartRace finalizer; invalidate split capture/post histories after retail singleton reset
 006CFAD0    x360.m: MaybeChangeViewMode (sets the road reflection entry to 320x240 again)
 006DE300    splitworld.c: ___eDisplayFrame (split races only: frame preparation once, raw world for P1 and P2)
+006DE210    headlights.m: generate the primary-view headlight maps before the sky opens the MSAA pass
 006BCFA0    mirror.c: mirror texture and depth creation (NFS_MIRROR_SIZE: sized to the on-screen quad)
 004FAE40    mirror.c: scenery cull info flags (NFS_MIRROR_DETAIL=full: the mirror culls like the main view)
 00723FA0    mirror.c: GrandSceneryCullInfo::StuffScenery (NFS_MIRROR_DETAIL=full: no env-map render flag for the mirror)
@@ -163,6 +184,7 @@
 00518B40    gameplay_opts.c: MemoryCard::ListOldSaveFilesPC (Starting Bonus: the NFSU2-save $10,000)
 0074E160    materials.m / diag.c/diag_car.c: CarRenderInfo::Render (scoped queued pose identity; BOOT_DIAG rejection edges, view, flags, LOD)
 007387E0    materials.m / diag.c: CarRenderInfo::RenderPart (queue-owned part poses; BOOT_DIAG_DRAWS part slot, LOD, model)
+007538D0    rt_vehicles.m: snapshot racing caster rosters before primary-world visibility tests
 00457F90    attrib_x360.c: Attrib::Collection::Collection (X360 data laid over the PC collections as the vaults load)
 00457670    attrib_x360.c: Attrib::Vault::Initialize (the X360-only collections appended to the five drag-race vaults)
 005F3D90    attrib_x360.c: FindInstances (diagnostics: instances found per call)
@@ -205,7 +227,7 @@
 00503830    daynight_sky.c: suppress the type-21 solar producer while night lighting is active
 006D04E0    daynight_sky.c: suppress the separate screen-space SunInfo streaks while night lighting is active
 00505380    mirror.c: eRenderLightFlare: marks mirror-view flare submits (sprite size for the margin) + BOOT_DIAG cop flare counters
-0045D650    daynight_lamps.c: optional scenery loader/unloader wrappers for private section flare packs
+0045D650    daynight_lamps.c: optional scenery loader/unloader wrappers for streamed street lamps
 006be750    daynight_sky.c: diagnostic-only solar polygon and GPU draw context
 006BE8F0    mirror.c: GetVisibleStateSB: mirror flares whose sprite overlaps a side plane are drawn (NFS_MIRROR_FLARE=pc: exact PC test) + BOOT_DIAG failing plane
 00750B10    mirror.c: thunk to the cars' queueing (FUN_00744DD0): the mirror's queued world is drawn before its flare pass (NFS_MIRROR_FLARE_ORDER=pc: PC order)
@@ -224,6 +246,7 @@
 006CEEE0    materials.m: PlatStartParticleRender (keeps the view id for the R21 particle size clamp)
 006C1160    materials.m: PlatAddParticle (X360 0.65 size clamp on the CPU-built quad, NFS_PARTICLES=x360)
 0074ACC0    materials.m: Rain::Render (its streak draws get the X360 ePoly shading, not the particle PS, NFS_PARTICLES=x360)
+006D1E30    materials.m: rain streak quad add (streak colour follows the day-night scene light and front lamps)
 00758100    rain_cover.m: optional local roof cover scope for precipitation submission; simulation and wetness unchanged
 00733710    diag.c: World_DEBUGStartLocation (BOOT_DIAG racestart: QuickGame start location; one-off diagnostic)
 00600AB0    diag.c: GRaceDatabase::SetStartupRace (BOOT_DIAG racestart)
@@ -374,5 +397,11 @@
 00667660    underglow_light.m: empty stub after the front-end car shadow flush (menu pool over the shadow)
 
 006AA020    car_grip_bridge.c: DoWheelForces (admitted local added-car grip scope)
+0068E2E0    simrate_tire.c: Tire::CheckSign (adjust the integrated spin increment before the stock sign check)
+0069EAC0    simrate_launch.c: SuspensionRacer::Burnout::Update (burnout start factor at the slip threshold at other rates)
+0069CEF0    simrate_brake.c: InputPlayer::DoAutoReverse (note the forward-to-reverse tick)
+006B1DD0    simrate_brake.c: SuspensionRacer::OnTaskSimulate (hold the brake for the 60 Hz tail after auto-reverse)
 0069DA90    car_grip_bridge.c: Tire::UpdateLoaded (ordinary source grip)
 006A9760    car_grip_bridge.c: DoDrifting (C51 source yaw assist after native torque)
+004BC870    simrate_engineaudio.c: SFXCTL_Engine::UpdateRPM (RPM blend at the 60-pass time constant at other pass rates)
+004B4080    simrate_engineaudio.c: SFXCTL_Engine::UpdateTorque (torque blend at the 60-pass time constant at other pass rates)

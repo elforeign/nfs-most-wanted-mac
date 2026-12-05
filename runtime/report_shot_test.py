@@ -1,4 +1,4 @@
-"""Report capture identity proof (no game/GPU): original 18 checks / 9 failures; fixed 18 / 0.
+"""Report capture identity proof (no game/GPU): original 17 checks / 7 failures; fixed 17 / 0.
 Compiles the production screenshot functions and a pinned original, including the old snapshot retain rule.
 """
 import hashlib
@@ -69,11 +69,6 @@ static uint64_t host_ticks(void) {
 HARNESS = r'''
 static int checks, failures;
 #define CHECK(x) do { ++checks; if (!(x)) { ++failures; printf("FAIL %d: %s\n", __LINE__, #x); } } while (0)
-static void publish(const char *path, const char *bytes) {
-    FILE *f = fopen(path, "wb");
-    if (f) { fputs(bytes, f); fclose(f); }
-    report_shot_ready(path);
-}
 static int equal(CFDataRef data, const char *bytes) {
     int same = data && CFDataGetLength(data) == (CFIndex)strlen(bytes) &&
                !memcmp(CFDataGetBytePtr(data), bytes, strlen(bytes));
@@ -85,20 +80,18 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc != 2) return 2;
         snprintf(profile, sizeof profile, "%s", argv[1]); mkdir(profile, 0755);
-        char first[1100] = "", second[1100] = "", stale[1100] = "", current[1100] = "";
         uint64_t a = request();
-        CHECK(report_shot(first, sizeof first));
+        ShotToken first = claim();
+        CHECK(valid(first));
         publish(first, "previous report");
         CHECK(equal(take(a), "previous report"));
         uint64_t b = request();
-        // Other diagnostic captures must not consume the request.
-        char busy[1100] = "diagnostic.png";
-        CHECK(!report_shot(busy, sizeof busy));
-        CHECK(report_shot(second, sizeof second));
-        CHECK(strcmp(first, second));
-        NSString *next = [NSString stringWithUTF8String:second];
+        ShotToken second = claim();
+        CHECK(valid(second));
+        CHECK(!valid(claim()));
+        CHECK(!same(first, second));
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            usleep(100000); publish(next.UTF8String, "this report");
+            usleep(100000); publish(second, "this report");
         });
         uint64_t begin = host_ticks();
         CHECK(equal(take(b), "this report"));
@@ -107,22 +100,20 @@ int main(int argc, char **argv) {
         // Drain the fake encoder before starting the next scenario.
         usleep(200000);
         CHECK(absent(take(a)));
-        request(); CHECK(report_shot(stale, sizeof stale));
-        uint64_t d = request(); CHECK(report_shot(current, sizeof current));
+        request(); ShotToken stale = claim(); CHECK(valid(stale));
+        uint64_t d = request(); ShotToken current = claim(); CHECK(valid(current));
         publish(stale, "late older encoder");
         publish(current, "current encoder");
         CHECK(equal(take(d), "current encoder"));
-        CHECK(access(current, F_OK) != 0);
-        CHECK(access(stale, F_OK) != 0);
+        CHECK(absent(take(d)));
         uint64_t missing = request();
         begin = host_ticks();
         CHECK(absent(take(missing)));
         double timeout = (host_ticks() - begin) / 1e6;
         CHECK(timeout >= 1900 && timeout < 3000);
-        char failed[1100] = "";
-        uint64_t e = request(); CHECK(report_shot(failed, sizeof failed));
+        uint64_t e = request(); ShotToken failed = claim(); CHECK(valid(failed));
         // An encoder failure is terminal for this request; never fall back to cached bytes.
-        report_shot_ready(failed);
+        publish(failed, NULL);
         begin = host_ticks();
         CHECK(absent(take(e)));
         CHECK((host_ticks() - begin) / 1e6 < 200);
@@ -141,6 +132,16 @@ def main():
     end = source.index('// ---------------- writing a report', start)
     current = source[start:end]
     old_adapter = '''
+typedef struct { char path[1100]; } ShotToken;
+static ShotToken claim(void) { ShotToken shot = {0}; report_shot(shot.path, sizeof shot.path); return shot; }
+static int valid(ShotToken shot) { return shot.path[0] != 0; }
+static int same(ShotToken a, ShotToken b) { return !strcmp(a.path, b.path); }
+static void publish(ShotToken shot, const char *bytes) {
+    unlink(shot.path);
+    FILE *f = bytes ? fopen(shot.path, "wb") : NULL;
+    if (f) { fputs(bytes, f); fclose(f); }
+    report_shot_ready(shot.path);
+}
 static uint64_t test_generation;
 static uint64_t request(void) { report_request_shot(); return ++test_generation; }
 static CFDataRef take(uint64_t generation) {
@@ -153,15 +154,37 @@ static CFDataRef take(uint64_t generation) {
 }
 '''
     adapter = '''
-static uint64_t request(void) { report_request_shot(); return shot_generation; }
-static CFDataRef take(uint64_t generation) { return report_wait_shot(generation); }
+typedef uint64_t ShotToken;
+static ShotToken claim(void) { return report_shot(); }
+static int valid(ShotToken shot) { return shot != 0; }
+static int same(ShotToken a, ShotToken b) { return a == b; }
+static void publish(ShotToken shot, const char *bytes) {
+    if (!bytes) { report_shot_ready(shot, nil); return; }
+    report_shot_ready(shot, ^int(const char *path) {
+        FILE *f = fopen(path, "wb");
+        if (!f) return 0;
+        int written = fputs(bytes, f) >= 0;
+        return fclose(f) == 0 && written;
+    });
+}
+static uint64_t request(void) { return report_request_shot(); }
+static CFDataRef take(uint64_t generation) {
+    ReportShot encode = report_wait_shot(generation);
+    if (!encode) return NULL;
+    NSString *path = [NSString stringWithFormat:@"%s/encode.png", profile];
+    NSData *data = encode(path.fileSystemRepresentation) ? [NSData dataWithContentsOfFile:path] : nil;
+    unlink(path.fileSystemRepresentation);
+    return data ? CFRetain((__bridge CFDataRef)data) : NULL;
+}
 '''
     with tempfile.TemporaryDirectory(prefix='report-shot-') as tmp:
         work = Path(tmp)
         for original in (True, False):
             name = 'original' if original else 'fixed'
             src, binary = work / (name + '.m'), work / name
-            src.write_text(PRELUDE + (ORIGINAL if original else current) + (old_adapter if original else adapter) + HARNESS)
+            shot_type = 'typedef int (^ReportShot)(const char *path);\n'
+            src.write_text(PRELUDE + shot_type + (ORIGINAL if original else current) +
+                           (old_adapter if original else adapter) + HARNESS)
             compiled = subprocess.run(['clang', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                                        '-fsanitize=address,undefined', '-fobjc-arc', str(src),
                                        '-framework', 'Cocoa', '-o', str(binary)], capture_output=True, text=True, timeout=90)
@@ -172,7 +195,7 @@ static CFDataRef take(uint64_t generation) { return report_wait_shot(generation)
             if original:
                 assert 'equal(take(b), "this report")' in result.stdout, 'original cached-shot bug must fail'
             else:
-                assert '18 checks / 0 failures' in result.stdout, result.stdout
+                assert '17 checks / 0 failures' in result.stdout, result.stdout
 
 
 if __name__ == '__main__':

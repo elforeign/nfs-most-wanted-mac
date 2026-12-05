@@ -424,6 +424,15 @@ static void verify(int i,int value) {
     const char *env=getenv(expected[i].env);
     if(value!=expected[i].def) CHECK(env && !strcmp(env,spelling(i,value)));
 }
+static void verify_cached_finish(void) {
+    int coat = settings_get("graphics.carbon_coat");
+    int materials = settings_get("graphics.carbon_materials");
+    int hdr = settings_get("graphics.carbon_reflect_hdr");
+    uint32_t paint_tag = !coat ? 0x01000000u : materials ? 0 : 0x02000000u;
+    uint32_t lamp_tag = coat && hdr ? 0 : 0x01000000u;
+    CHECK(carbon_coat_cache_variant(0x4c70062f23adfc25ull, 0) == paint_tag);
+    CHECK(carbon_coat_cache_variant(0xb53b3a3b390249b4ull, 0) == lamp_tag);
+}
 int main(int argc,char **argv) {
     if(argc<3) return 2;
     store_path=argv[1];
@@ -479,9 +488,10 @@ int main(int argc,char **argv) {
             int b=start ? (i==7?12:0) : (i==7?19:i==6?2:1);
             Setting *s=settings_find(expected[i].id);
             selected(i); /* Prime first-use caches before changing the row. */
-            settings_set(s,a); CHECK(selected(i)==a);
-            settings_set(s,b); CHECK(selected(i)==b);
-            settings_set(s,a); CHECK(selected(i)==a);
+            verify_cached_finish();
+            settings_set(s,a); CHECK(selected(i)==a); verify_cached_finish();
+            settings_set(s,b); CHECK(selected(i)==b); verify_cached_finish();
+            settings_set(s,a); CHECK(selected(i)==a); verify_cached_finish();
         }
         /* Presets traverse the same live dispatcher; mode/hour reset now. */
         settings_set(settings_find("graphics.daynight_mode"),2);

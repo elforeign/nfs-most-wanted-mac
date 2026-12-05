@@ -4,6 +4,7 @@
 # With --name (or NFSMW_BUNDLE_NAME) the bundle directory is "NAME.app"; the executable is EXE (default NFSMW).
 # Program and game: --boot FILE (default boot) is the executable to bundle; --game mw|carbon (default mw) picks the
 # guide, copyright line and network text (Carbon's program is recomp/out/carbon/boot_carbon).
+# Combined uses the Carbon engine and signs --instance-id and --carbon-setup-version into its own bundle.
 # Environment equivalents: NFSMW_BUNDLE_NAME, NFSMW_BUNDLE_EXEC, NFSMW_BUNDLE_ID, NFSMW_BUNDLE_VERSION,
 # NFSMW_BUNDLE_BUILD_VERSION, NFSMW_SOURCE_ID. Omitting them keeps the owner defaults.
 # The app asks for the game folder on first launch (Option at launch asks again), logs to ~/Library/Logs/NFSMW-port,
@@ -20,6 +21,8 @@ BUILD_VERSION=${NFSMW_BUNDLE_BUILD_VERSION:-}
 SOURCE_ID=${NFSMW_SOURCE_ID:-}
 BOOT=boot
 GAME=mw
+INSTANCE_ID=
+CARBON_SETUP_VERSION=
 while [ $# -gt 0 ]; do
     [ $# -ge 2 ] || { echo "bundle.sh: missing option value" >&2; exit 2; }
     case "$1" in
@@ -31,6 +34,8 @@ while [ $# -gt 0 ]; do
         --source-id) SOURCE_ID=$2 ;;
         --boot) BOOT=$2 ;;
         --game) GAME=$2 ;;
+        --instance-id) INSTANCE_ID=$2 ;;
+        --carbon-setup-version) CARBON_SETUP_VERSION=$2 ;;
         *) echo "bundle.sh: unknown option $1" >&2; exit 2 ;;
     esac
     shift 2
@@ -43,6 +48,17 @@ case "$NAME" in ''|.*|*/*) echo "bundle.sh: invalid app name" >&2; exit 2 ;; esa
 case "$EXEC_NAME" in ''|.*|*[!A-Za-z0-9._-]*) echo "bundle.sh: invalid executable name" >&2; exit 2 ;; esac
 case "$BUNDLE_ID" in ''|*[!A-Za-z0-9.-]*) echo "bundle.sh: invalid bundle identifier" >&2; exit 2 ;; esac
 case "$VERSION" in *[!0-9.]*|.*|*.|*..*) echo "bundle.sh: version must contain numeric dot components" >&2; exit 2 ;; esac
+if [ "$BUNDLE_ID" = io.github.nfs-combined-native-mac ]; then
+    case "$INSTANCE_ID" in *[!0-9a-f]*) exit 2 ;; esac
+    case "$CARBON_SETUP_VERSION" in ''|*[!0-9.]*|.*|*.|*..*) exit 2 ;; esac
+    if [ "${#INSTANCE_ID}" -ne 32 ] || [ "$GAME" != carbon ]; then
+        echo "bundle.sh: Combined requires a valid instance ID and the Carbon engine" >&2
+        exit 2
+    fi
+elif [ -n "$INSTANCE_ID$CARBON_SETUP_VERSION" ]; then
+    echo "bundle.sh: instance metadata requires the Combined bundle identifier" >&2
+    exit 2
+fi
 case "$GAME" in
     mw) GUIDE=docs/guide.md
         GAME_TITLE="Need for Speed Most Wanted (PC, v1.3)"
@@ -142,6 +158,11 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+if [ -n "$INSTANCE_ID" ]; then
+    plutil -insert NFSInstanceID -string "$INSTANCE_ID" "$APP/Contents/Info.plist"
+    plutil -insert NFSProfile -string Combined "$APP/Contents/Info.plist"
+    plutil -insert NFSCarbonSetupVersion -string "$CARBON_SETUP_VERSION" "$APP/Contents/Info.plist"
+fi
 plutil -lint -s "$APP/Contents/Info.plist"
 # Sign only after all resources exist. Setup's all-in-one exporter embeds its
 # asset snapshot in a fresh copy, then repeats this final signing/verification.

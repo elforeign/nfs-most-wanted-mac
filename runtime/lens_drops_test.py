@@ -22,8 +22,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 R = ROOT / 'runtime'
-LEGACY_LOOP = '    for (int i = 0; i < n; ++i) {\n        float rr = X360E_DROP_RADIUS * d[i].size, x0 = d[i].x * 2.0f - 1.0f, y0 = 1.0f - d[i].y * 2.0f;\n        q[i].rect[0] = x0; q[i].rect[1] = y0; q[i].rect[2] = x0 + rr / aspect * 2.0f; q[i].rect[3] = y0 + rr * 2.0f;\n        q[i].lc[0] = d[i].x - rr; q[i].lc[1] = d[i].y + rr; q[i].lc[2] = rr; q[i].lc[3] = -rr;\n        q[i].ba[0] = d[i].life * X360E_DROP_LIFE; q[i].ba[1] = (float)(d[i].variant & 3) * 0.25f; q[i].ba[2] = signature ? 1.0f : 0.0f; q[i].ba[3] = 0;\n    }\n'
-LEGACY_LOOP_SHA = '98015857a99b8a8700e1f6d5fbb98cd923fe680d5b84a3ed450a9e06f6d0fc0c'
+LEGACY_LOOP = '    for (int i = 0; i < n; ++i) {\n        float rr = X360E_DROP_RADIUS * d[i].size, x0 = d[i].x * 2.0f - 1.0f, y0 = 1.0f - d[i].y * 2.0f;\n        q[i].rect[0] = x0; q[i].rect[1] = y0; q[i].rect[2] = x0 + rr / aspect * 2.0f; q[i].rect[3] = y0 + rr * 2.0f;\n        q[i].lc[0] = d[i].x + rr / (2.0f * aspect) - rr * 0.5f; q[i].lc[1] = d[i].y; q[i].lc[2] = rr; q[i].lc[3] = -rr;\n        q[i].ba[0] = d[i].life * X360E_DROP_LIFE; q[i].ba[1] = (float)(d[i].variant & 3) * 0.25f; q[i].ba[2] = signature ? 1.0f : 0.0f; q[i].ba[3] = 0;\n    }\n'
+LEGACY_LOOP_SHA = '70cc02f5a2f615dd7c4ac5e155a769dac6a64666b2b80360cf8b820d929633a8'
 
 
 def run(cmd):

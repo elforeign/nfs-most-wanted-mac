@@ -4,17 +4,6 @@
 set -e
 . "$(dirname "$0")/env.sh"; nfs_need_py
 cd "$(dirname "$0")"
-# The game-data tables (gen/*.inc) are generated from the player's own files, never kept in the repository; a no-op
-# (one stat per input) when nothing changed since the last run.
-"$TOOLS_PY" -I ../tools/gen_tables.py --if-stale
-"$TOOLS_PY" -I daynight_sky_test.py --generate ../recomp/out
-"$TOOLS_PY" -I daynight_lamps_test.py --generate ../recomp/out
-build_key=$("$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-key)
-if "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-fresh "${BOOT_OUT:-boot}" "$build_key"; then
-    "$TOOLS_PY" -I ../recomp/hook_coverage.py --host mac --binary "${BOOT_OUT:-boot}" --report ../recomp/out/hook-coverage.json
-    echo 'runtime: production inputs and output unchanged'
-    exit 0
-fi
 # cliprec.mm owns the AAC writer input and timed capture consumer. Its capture
 # and fold-down symbols come from the host/media archives below; build those
 # before this link (never rebuild shared archives from parallel test runners).
@@ -55,7 +44,7 @@ SERVER_FLAGS=""; SERVER_LIB=""
 if [ -f ../recomp/out/server/server.a ]; then
     SERVER_FLAGS="-DNFS_SERVER_LINKED=1"; SERVER_LIB=../recomp/out/server/server.a
 fi
-clang \
+exec "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-build "${BOOT_OUT:-boot}" "$BUILD_ID" \
     -O2 \
     -g \
     -w \
@@ -66,7 +55,7 @@ clang \
     -I ../recomp/out \
     -I ../third_party/ffmpeg/include \
     -fobjc-arc \
-    -DPORT_BUILD_ID="\"$BUILD_ID\"" \
+    -- \
     music_balance.c \
     trigopt.c \
     car_audio.c \
@@ -88,7 +77,9 @@ clang \
     underglow_ui.c \
     underglow_menu.c \
     headlights.m \
+    lamp_pools.m \
     headlight_profile.c \
+    autobeam.c \
     underglow_render.m \
     rain_cover.m \
     underglow_light.m \
@@ -133,10 +124,17 @@ clang \
     post_cuts.c \
     render_thread.m \
     rt_scene.m \
+    rt_bounce.m \
+    rt_shadow.m \
+    rt_sun.m \
+    rt_vehicles.m \
+    rt_world.m \
+    render_gbuffer.m \
     soft_smoke_half.m \
     gpupass.m \
     dsound.c \
     audio_limiter.c \
+    g4_capture.c \
     posaudio.c \
     dinput.c \
     ws2_32.c \
@@ -158,6 +156,11 @@ clang \
     controltype.c \
     pedals.c \
     steerresp.c \
+    simrate_tire.c \
+    simrate_launch.c \
+    simrate_brake.c \
+    simrate_busted.c \
+    simrate_engineaudio.c \
     chasecam.c \
     vinyls.m \
     widescreen.c \
@@ -175,6 +178,8 @@ clang \
     alpha_to_coverage.c \
     clearcoat.c \
     decal_depth.m \
+    car_shadow.m \
+    night_barrier.m \
     lampbatch.m \
     detail.c \
     streaming.c \
@@ -199,9 +204,13 @@ clang \
     lighting.c \
     daynight.c \
     daynight_clock.c \
+    lighting_mode.c \
+    daynight_shadows.c \
     daynight_stream.m \
     daynight_lamps.c \
+    night_lamps.c \
     daynight_carlamps.c \
+    traffic_headlights.c \
     flare_streaks.c \
     car_locallight.c \
     -x objective-c daynight_sky.c -x none \
@@ -225,6 +234,7 @@ clang \
     slowclock.c \
     gameplay_opts.c \
     fe_console.c \
+    mw_lighting_menu.c \
     attrib_x360.c \
     trees.c \
     auxlights.c \
@@ -235,6 +245,7 @@ clang \
     x360copspeech.c \
     x360nisaudio.c \
     x360_shadow_fit.cpp \
+    -- \
     ../recomp/out/speed.a \
     $SERVER_LIB \
     ../host/audio/build/libhostaudio.a \
@@ -264,7 +275,4 @@ clang \
     -framework GameController \
     -framework IOKit \
     -framework Security \
-    -framework SystemConfiguration \
-    -o "${BOOT_OUT:-boot}"
-"$TOOLS_PY" -I ../recomp/hook_coverage.py --host mac --binary "${BOOT_OUT:-boot}" --report ../recomp/out/hook-coverage.json
-"$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-record "${BOOT_OUT:-boot}" "$build_key"
+    -framework SystemConfiguration

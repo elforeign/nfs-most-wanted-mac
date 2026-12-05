@@ -39,6 +39,7 @@ PRE = r'''
 #include "settings.h"
 #include <stdlib.h>
 #include <stdarg.h>
+#include "lan_diag.h"
 // Split-menu cases have no saved LAN setting; lan_toggle_test covers the registry.
 Setting *settings_find(const char *id) { (void)id; return NULL; }
 void underglow_menu_option_added(uint32_t o) { (void)o; }

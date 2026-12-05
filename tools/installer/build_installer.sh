@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the Setup app and its disk image from this checkout:
 #   dist/NFS-Most-Wanted-Native-Setup-v<version>.dmg  and  dist/NFS-Most-Wanted-Native-Setup-v<version>.dmg.sha256
-# (--game carbon: the NFS-Carbon-Native-Setup-v<version>.dmg Setup for Carbon alone, same layout otherwise)
+# (--game carbon: the NFS-Carbon-Native-Setup-v<version>.dmg; either Setup offers Original and Combined)
 # No game files are involved. The app carries the reviewed source tree (git archive of HEAD; in the maintainer's
 # checkout passed through the publication importer, so only allowlisted files, redacted and scanned), the pinned relocatable Python with its
 # wheels, and the pinned FFmpeg source tarball (tools/installer/deps.lock.json).
@@ -191,6 +191,17 @@ else
     echo "Note: --dev build without the pinned Python and FFmpeg; do not release it." >&2
 fi
 
+combined_install=$("$PYTHON" -I -B -c '
+import runpy
+world = runpy.run_path("tools/setup_kit/combined_world.py")
+print(world["REFERENCE_INSTALL_SECONDS"], world["REFERENCE_INSTALL_BYTES"])
+')
+combined_version=$("$PYTHON" -I -B -c '
+import sys
+sys.path.insert(0, "tools")
+from setup_kit.world_choice import COMBINED
+print(COMBINED.version)
+')
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -199,6 +210,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleName</key><string>$BUNDLE_NAME</string>
   <key>CFBundleDisplayName</key><string>$NAME</string>$PRODUCT_KEY
+  <key>CombinedInstallSeconds</key><integer>${combined_install% *}</integer>
+  <key>CombinedInstallBytes</key><integer>${combined_install#* }</integer>
+  <key>CombinedAppVersion</key><string>$combined_version</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>

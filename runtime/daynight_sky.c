@@ -15,9 +15,15 @@ static int moon_flare_context;
 static unsigned moon_flare_draws[32], moon_flare_polys[32];
 
 __attribute__((constructor)) static void sky_configure(void) {
+    // The same rule as the clock (daynight.c): on unless switched off. A night
+    // sky that waits for an explicit "on" leaves the daylight sun's flare at
+    // the moon's bearing and no night dome while the clock runs by default.
     const char *e = getenv("NFS_DAYNIGHT");
-    enabled = lighting_mode_d65() || (e && (!strcmp(e, "1") || !strcasecmp(e, "on")));
+    enabled = lighting_env_d65() || !(e && (!strcmp(e, "0") || !strcasecmp(e, "off")));
 }
+
+void daynight_sky_configure(void);
+void daynight_sky_configure(void) { sky_configure(); }
 
 // J2 exposes the sampled orbit in the object, but no clock accessor. The phase
 // identifies daylight; at its endpoints the opposing light's positive Z gives

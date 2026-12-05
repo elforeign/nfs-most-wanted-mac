@@ -4,9 +4,12 @@ Failing-first controls: signature bypass accepts rewritten proof 2/2; digest
 bypass accepts changed DMG + repaired checksum 2/2 (one per implementation).
 Intact admission refuses those controls 4/4; signed originals admitted 4/4
 (both products, both implementations). Throwaway P-256 keys stay in scratch.
+Freshness controls on the starting verifiers matched 18/36 decisions, accepting
+legacy replay and a retired signer in both. With freshness, 36/36 match.
 The test is registered by offline_tests.sh's runtime/*_test.py discovery.
 """
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import hashlib
 import importlib.util
@@ -44,6 +47,20 @@ int admission(const void *data, size_t length, const void *sig, size_t sig_lengt
     }
     return (!dmg || pum_verify_file(&m.dmg, dmg)) && (!checksum || pum_verify_file(&m.checksum, checksum));
 }
+const char *trust_admission(const void *data, size_t length, const void *sig, size_t sig_length,
+                           const char *repo, const char *product, const char *tag,
+                           const unsigned char *a, const unsigned char *b, uint64_t now,
+                           uint64_t sequence, const char *retired) {
+    const uint8_t *pins[2] = {a, b};
+    PUMManifest proof;
+    PUMTrust state = {.sequence = sequence};
+    if (retired) {
+        state.retired.count = 1;
+        strcpy(state.retired.ids[0], retired);
+    }
+    return pum_admit_with_pins(data, length, sig, sig_length, repo, product, tag,
+                               &proof, pins, 2, &state, now);
+}
 int invalid_struct(const void *data, size_t length, const char *repo, const char *product,
                    const char *tag, unsigned fault) {
     PUMManifest m;
@@ -59,6 +76,21 @@ int invalid_struct(const void *data, size_t length, const char *repo, const char
         case 6: m.product[0] = 'x'; break;
     }
     return !pum_serialize(&m, out, sizeof out, &written) && !written && !out[0];
+}
+'''
+
+STORE_HARNESS = r'''
+#include "pub_update_trust.h"
+const char *admit(const void *data, size_t length, const void *sig, size_t sig_length,
+                  const char *repo, const char *product, const char *tag,
+                  const unsigned char *a, const unsigned char *b, const char *support) {
+    @autoreleasepool {
+        const uint8_t *pins[2] = {a, b};
+        PUMManifest proof;
+        return PUVerifyUpdateWithPins([NSData dataWithBytes:data length:length],
+            [NSData dataWithBytes:sig length:sig_length], repo, product, tag, &proof,
+            [NSString stringWithUTF8String:support], pins, 2);
+    }
 }
 '''
 
@@ -105,6 +137,9 @@ def build(root, label, header):
     native.pin.restype = None
     native.admission.argtypes = [string, size, string, size, string, string, string, string, string, string, string]
     native.admission.restype = ctypes.c_int
+    native.trust_admission.argtypes = [string, size, string, size, string, string, string, string, string,
+                                      ctypes.c_uint64, ctypes.c_uint64, string]
+    native.trust_admission.restype = string
     native.invalid_struct.argtypes = [string, size, string, string, string, ctypes.c_uint]
     native.invalid_struct.restype = ctypes.c_int
     return native
@@ -308,6 +343,131 @@ def crypto_checks(root, native, module, signature_mutants, digest_mutants):
     print("Signed originals admitted=4/4; wrong keys, unset pins, altered signatures/assets and bounds refused; pins A/B parity=2/2")
 
 
+def trust_checks(root, native, module):
+    a, pin_a = keypair(root, "primary")
+    b, pin_b = keypair(root, "backup")
+    retired = hashlib.sha256(pin_a).hexdigest()
+    fingerprint = retired.encode()
+    legacy, current, _, _ = fixture()
+    other, _, _, _ = fixture("carbon")
+    ahead, newer, _, _ = fixture(version="4.12.0")
+    bad_proof = "invalid"
+    cases = (
+        ("legacy bootstrap", legacy, current, a, 0, None, None),
+        ("legacy replay", legacy, current, a, 1, None, "replay"),
+        ("older signed sequence", legacy + b"sequence=4\n", current, a, 5, None, "replay"),
+        ("expired at cutoff", legacy + "sequence=6\nexpires=100\n".encode(), current, a, 5, None, "expired"),
+        ("valid just before cutoff", legacy + "sequence=6\nexpires=101\n".encode(), current, a, 5, None, None),
+        ("signed wrong product", other, current, a, 0, None, bad_proof),
+        ("duplicate sequence", legacy + "sequence=6\nsequence=7\n".encode(), current, a, 5, None, bad_proof),
+        ("duplicate expiry", legacy + "sequence=6\nexpires=101\nexpires=102\n".encode(), current, a, 5, None, bad_proof),
+        ("noncanonical sequence", legacy + b"sequence=06\n", current, a, 5, None, bad_proof),
+        ("overflow sequence", legacy + f"sequence={1 << 64}\n".encode(), current, a, 5, None, bad_proof),
+        ("malformed expiry", legacy + "sequence=6\nexpires=tomorrow\n".encode(), current, a, 5, None, bad_proof),
+        ("duplicate retirement", legacy + f"sequence=6\nretire={retired},{retired}\n".encode(),
+         current, b, 5, None, bad_proof),
+        ("malformed retirement", legacy + b"sequence=6\nretire=A\n", current, b, 5, None, bad_proof),
+        ("self retirement", legacy + b"sequence=6\nretire=" + fingerprint + b"\n",
+         current, a, 5, None, "own"),
+        ("rotate and skip releases", legacy + b"sequence=8\nretire=" + fingerprint + b"\n",
+         current, b, 5, None, None),
+        ("retired legacy signer", ahead, newer, a, 0, retired, "retired"),
+        ("retired newer signer", ahead + b"sequence=9\n", newer, a, 8, retired, "retired"),
+        ("backup works after retirement", ahead + b"sequence=9\n", newer, b, 8, retired, None),
+    )
+    failures = []
+    for label, wire, identity, key, sequence, revoked, expected in cases:
+        sig = sign(root, key, wire)
+        c = native.trust_admission(wire, len(wire), sig, len(sig),
+            *(identity[k].encode() for k in ("repo", "product", "tag")),
+            pin_a, pin_b, 100, sequence, revoked.encode() if revoked else None)
+        try:
+            state = module.TrustState(sequence, (revoked,) if revoked else ())
+            module.verify(wire, sig, **identity, pins=(pin_a, pin_b), state=state, now=100)
+            py = None
+        except module.ManifestError as error:
+            py = str(error)
+        def matches(message):
+            return message is None if expected is None else message is not None and (
+                expected == bad_proof or expected in message.lower())
+        for implementation, message in (("native", c.decode() if c else None), ("Python", py)):
+            if not matches(message):
+                failures.append(f"{label} ({implementation}): {message or 'accepted'}")
+    print(f"Trust decisions matched={2 * len(cases) - len(failures)}/{2 * len(cases)}")
+    assert not failures, "\n" + "\n".join(failures)
+
+
+def trust_store_checks(root, module):
+    source, library = root / "trust.m", root / "trust.dylib"
+    source.write_text(STORE_HARNESS)
+    command(["clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations",
+             "-dynamiclib", "-I", HEADER.parent, source, "-framework", "Foundation",
+             "-framework", "Security", "-o", library])
+    native = ctypes.CDLL(str(library))
+    string, size = ctypes.c_char_p, ctypes.c_size_t
+    native.admit.argtypes = [string, size, string, size, string, string, string, string, string, string]
+    native.admit.restype = string
+    a, pin_a = keypair(root, "persist-primary")
+    b, pin_b = keypair(root, "persist-backup")
+    fingerprint = hashlib.sha256(pin_a).hexdigest()
+    wire, mw, _, _ = fixture()
+    carbon_wire, carbon, _, _ = fixture("carbon")
+
+    def policy(signing_key, body, identity):
+        return body, sign(root, signing_key, body), identity
+
+    def admit(impl, case, support, pins=(pin_a, pin_b)):
+        body, signature, identity = case
+        if impl == "native":
+            error = native.admit(body, len(body), signature, len(signature),
+                *(identity[k].encode() for k in ("repo", "product", "tag")), *pins, str(support).encode())
+            return error.decode().lower() if error else ""
+        try:
+            module.verify_for_update(body, signature, **identity, pins=pins, support=support)
+            return ""
+        except module.ManifestError as error:
+            return str(error).lower()
+
+    legacy = policy(a, wire, mw)
+    first = policy(a, wire + b"sequence=5\n", mw)
+    expired = policy(b, wire + b"sequence=7\n" + b"expires=1\n", mw)
+    rotated = policy(b, wire + f"sequence=8\nretire={fingerprint}\n".encode(), mw)
+    stale = policy(b, wire + b"sequence=6\n", mw)
+    retired = policy(a, wire + b"sequence=9\n", mw)
+    next_b = policy(b, wire + b"sequence=9\n", mw)
+    carbon_first = policy(a, carbon_wire + b"sequence=1\n", carbon)
+
+    for writer, reader in (("native", "python"), ("python", "native")):
+        support = root / writer
+        store = support / "update-trust" / "mw.state"
+        assert not admit(writer, legacy, support) and not support.exists()
+        assert not admit(writer, first, support)
+        before = store.read_bytes()
+        assert before.decode() == "NFS-UPDATE-STATE-1\nproduct=mw\nsequence=5\n"
+        assert "expired" in admit(reader, expired, support)
+        assert store.read_bytes() == before
+        # The backup alone authorizes rotation after a jump from 5 to 8.
+        assert not admit(reader, rotated, support, (bytes(65), pin_b))
+        assert "replay" in admit(writer, stale, support)
+        assert "retired" in admit(writer, retired, support)
+        assert not admit(writer, next_b, support)
+        assert not admit(reader, next_b, support), "Equal sequence must allow a retry"
+        assert "retired" in admit(reader, retired, support), "A later proof must not clear retirement"
+        assert not admit(reader, carbon_first, support), "MW retirement must not modify Carbon"
+        assert "product" in (support / "update-trust" / "carbon.state").read_text()
+
+        concurrent = [policy(b, wire + f"sequence={n}\n".encode(), mw) for n in (10, 13, 11, 12)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda args: admit(args[0], args[1], support),
+                                    zip((writer, reader, writer, reader), concurrent)))
+        assert not results[1] and all(not result or "replay" in result for result in results)
+        assert store.read_text() == f"NFS-UPDATE-STATE-1\nproduct=mw\nsequence=13\nretire={fingerprint}\n"
+        store.write_text("damaged trust record\n")
+        assert admit(writer, next_b, support) and admit(reader, next_b, support)
+        assert store.read_text() == "damaged trust record\n"
+    print("Trust store: both write/read directions, per-product isolation, concurrent advances and corrupt-state refusal PASS")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="update-manifest-") as scratch:
         root = Path(scratch)
@@ -325,6 +485,8 @@ def main():
         native, module = build(root, "intact", header), load_module("manifest_intact")
         schema_checks(native, module)
         crypto_checks(root, native, module, sig_mutants, hash_mutants)
+        trust_checks(root, native, module)
+        trust_store_checks(root, module)
     print("pub_update_manifest_test PASS")
 
 

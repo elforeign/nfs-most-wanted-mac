@@ -349,6 +349,12 @@ static const char *reconciled_rows(Cpu *c,uint32_t original,uint32_t staged) {
 void f_005ACB70_orig(Cpu *c);
 void f_0058FD10_orig(Cpu *c);
 void carsave_public_load(Cpu *c) {
+    /* RestoreFromBackupDB retries immediately after a rejected load. Keep the
+     * first refusal visible while blocking its attempt to replace the profile. */
+    if (refused && M32(c->esp)==0x005ACE79u) {
+        c->eax&=0xFFFFFF00u; c->esp+=20;
+        return;
+    }
     uint32_t self=c->ecx,buffer=M32(c->esp+4),size=M32(c->esp+8);
     const char *why=refused?"A previous profile refusal requires restart.":NULL;
     if (!why && ((uint64_t)buffer+size>(1ull<<32) || M32(c->esp+16)>1 ||

@@ -6,6 +6,8 @@ using actual PC shader reflection. --mutate lane must fail the scalar check.
 Verified scalar max error: 1.11e-16 PASS; --mutate lane error .119508264 FAIL.
 --cpu-only exits0 here; full proof exits2 BLOCKED without a Metal device/toolchain.
 Split P2 descriptor acceptance: 2 checks pass; ID1-only mutant exits1 at the P2 check.
+Stream cycle at sim 8/80/212 s with a 16-pixel ceiling threshold:
+X360 4,344/0/8,248 cyan pixels (PASS), PC 0/0/0 (FAIL), held PC all zero.
 """
 import argparse
 import ast
@@ -70,12 +72,16 @@ typedef struct { uint32_t eax,ecx,edi,esp; } Cpu;
 static void temporal_materials_pose_append(uint32_t slot) { (void)slot; abort(); }
 static void temporal_materials_model_render(Cpu *c) { (void)c; abort(); }
 static int diag_on;
+static int aux_ab_on(void) { return 0; }
 static int split_fixture;
 static int split_view_rect(uint32_t v,uint32_t *r) { (void)r; return split_fixture && v==0x9196C0; }
 static unsigned long long host_ticks(void) { return 1; }
 static void diag_event(const char *s,...) { (void)s; }
 static void underglow_render_receiver_record(uint32_t queue) { (void)queue; }
 static void underglow_render_receiver_clear(void) {}
+static int rt_world_enabled(void) { return 0; }
+static void rt_world_scenery_loaded(uint32_t chunk, uint32_t header) { (void)chunk; (void)header; abort(); }
+static void rt_world_scenery_unloaded(uint32_t chunk, uint32_t header) { (void)chunk; (void)header; abort(); }
 HOOKS
 static unsigned append_count, lit_count;
 void f_007311F0_orig(Cpu *c) { c->eax=1; }
@@ -453,8 +459,66 @@ def check_source_space():
         print(f'capture locator: context={name} section={s} centre={tuple(round(v,3) for v in center)}; nearby source road={rn} section={rs} position={tuple(round(v,3) for v in rc)} distance={d:.2f}m (camera/occlusion unverified)')
 
 
+def check_stream_cycle(diag, times):
+    import numpy as np
+    from PIL import Image
+
+    shots = [f'simshot_{time:06.2f}.png' for time in times]
+    markers = {}
+    resident = {}
+    section_frames = {}
+    with (diag / 'events.log').open() as events:
+        for line in events:
+            if 'auxlights: ' not in line:
+                continue
+            match = re.fullmatch(r'f(\d+) t\d+ auxlights: stream (load|unload) section=(704|709) generation=(\d+)\n', line)
+            if match:
+                frame, action, section, generation = match.groups()
+                if action == 'load':
+                    resident[section] = int(generation)
+                elif resident.get(section) == int(generation):
+                    del resident[section]
+                section_frames[section, action] = int(frame)
+            match = re.fullmatch(r'f(\d+) t\d+ auxlights: shot (\S+)\n', line)
+            if match and match[2] in shots:
+                markers[match[2]] = int(match[1]), resident.copy(), section_frames.copy()
+
+    def cyan_pixels(path):
+        with Image.open(path) as image:
+            crop = image.convert('RGB').crop((0, 0, image.width, image.height * 45 // 100))
+            r, g, b = np.asarray(crop).transpose(2, 0, 1)
+            return int(np.count_nonzero((r < 40) & (g > 200) & (b > 200)))
+
+    first, away, back = shots
+    if markers.keys() != set(shots):
+        raise SystemExit('R20 stream-cycle FAIL: missing one or more shot markers')
+    initial_frame, initial, _ = markers[first]
+    away_frame, absent, unloads = markers[away]
+    return_frame, returned, loads = markers[back]
+    sections = {'704', '709'}
+    stream_ok = (initial.keys() == returned.keys() == sections and not absent and
+                 all(initial_frame < unloads.get((section, 'unload'), 0) <= away_frame <
+                     loads.get((section, 'load'), 0) <= return_frame and
+                     initial[section] < returned[section] for section in sections))
+    counts = [cyan_pixels(diag / shot) for shot in shots]
+    held = [cyan_pixels(diag / shot.replace('.png', '_pcaux.png')) for shot in shots]
+    print(f'R20 stream-cycle residency {initial} -> {absent} -> {returned}; verified={stream_ok}')
+    print(f'R20 stream-cycle ceiling cyan pixels {counts}; held PC {held}')
+    if not (stream_ok and counts[0] >= 16 and counts[1] == 0 and counts[2] >= 16 and held == [0, 0, 0]):
+        raise SystemExit('R20 stream-cycle FAIL')
+    print('R20 stream-cycle PASS')
+
+
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--mutate',choices=['lane']);parser.add_argument('--cpu-only',action='store_true');args=parser.parse_args()
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--mutate',choices=['lane'])
+    parser.add_argument('--cpu-only',action='store_true')
+    parser.add_argument('--stream-cycle',nargs=4,metavar=('DIAG','FIRST','AWAY','RETURN'))
+    args=parser.parse_args()
+    if args.stream_cycle:
+        diag, *times = args.stream_cycle
+        check_stream_cycle(Path(diag), list(map(float, times)))
+        return
     with tempfile.TemporaryDirectory(prefix='r20-draw-') as temp:
         tmp=Path(temp)
         check_host(tmp)

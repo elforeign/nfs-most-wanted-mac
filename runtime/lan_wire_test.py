@@ -11,6 +11,7 @@ HARNESS=r'''
 #include <string.h>
 int diag_on=1;
 #include "SOURCE"
+Setting *settings_find(const char *id) { (void)id; return NULL; }
 int main(void){
  setenv("NFS_LAN","1",1);LanWire w={0};unsigned checks=0,bad=0;
 #define C(x) do{++checks;bad+=!(x);}while(0)
@@ -32,7 +33,7 @@ def main():
   p=Path(td)
   for name,text in [('normal',s),('early',s.replace('w->left=size-12;','w->left=0;')),('ungated',s.replace('!lan_diag_on() || w->opaque','w->opaque'))]:
    h=p/(name+'.h');h.write_text(text);c=p/'test.c';c.write_text(HARNESS.replace('SOURCE',str(h)));exe=p/name
-   r=subprocess.run(['clang','-O1',str(c),'-o',str(exe)],capture_output=True,text=True);assert r.returncode==0,r.stderr[-1500:]
+   r=subprocess.run(['clang','-O1','-I',str(ROOT/'runtime'),str(c),'-o',str(exe)],capture_output=True,text=True);assert r.returncode==0,r.stderr[-1500:]
    r=subprocess.run([str(exe)],capture_output=True,text=True);print(name,r.stdout.strip(),flush=True)
    assert r.returncode==(0 if name=='normal' else 1),(name,r.stdout,r.stderr)
  return 0

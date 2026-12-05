@@ -1,9 +1,9 @@
-/* Optional admitted source grip. Native steering, yaw speed and torque order
- * remain in DoWheelForces; only loaded-wheel ordinary forces and C51 differ. */
+/* Source grip and brake inputs scoped to one DoWheelForces call. */
 #include "host.h"
 #include "car_grip.h"
 #include "car_grip_wheel.h"
 #include "car_grip_assist.h"
+#include "car_performance.h"
 #include "settings.h"
 #include <stdlib.h>
 #include <math.h>
@@ -11,6 +11,12 @@
 void f_006AA020_orig(Cpu *c);
 void f_0069DA90_orig(Cpu *c);
 void f_006A9760_orig(Cpu *c);
+
+static void (*stock_wheel_forces)(Cpu *) = f_006AA020_orig;
+
+void car_grip_set_stock_wheel_forces(void (*tick)(Cpu *)) {
+    stock_wheel_forces = tick;
+}
 
 typedef struct GripScope {
     struct GripScope *previous;
@@ -142,10 +148,10 @@ static __attribute__((noinline)) void grip_tick(Cpu *c) {
     scope=NULL;
     if (!identify(s.suspension,&s.owner,&pv) ||
         !select_live(c,pv,&s) || !make_overlay(&s)) {
-        f_006AA020_orig(c); scope=s.previous; grip_leave(); return;
+        stock_wheel_forces(c); scope=s.previous; grip_leave(); return;
     }
     s.native_layout=M32(s.suspension+0xa0);
-    if (!s.native_layout) { f_006AA020_orig(c); scope=s.previous; grip_leave(); return; }
+    if (!s.native_layout) { stock_wheel_forces(c); scope=s.previous; grip_leave(); return; }
     s.shadow=gmalloc(0x50);
     memcpy(G+s.shadow,G+s.native_layout,0x50);
     M16(s.shadow+2)=(uint16_t)s.overlay.yaw_count;
@@ -156,7 +162,7 @@ static __attribute__((noinline)) void grip_tick(Cpu *c) {
     /* All tires refer to the suspension's own tires instance at +98. */
     M32(s.suspension+0xa0)=s.shadow;
     scope=&s;
-    f_006AA020_orig(c);
+    stock_wheel_forces(c);
     if (M32(s.suspension+0xa0)==s.shadow)
         M32(s.suspension+0xa0)=s.native_layout;
     scope=s.previous;
@@ -164,10 +170,52 @@ static __attribute__((noinline)) void grip_tick(Cpu *c) {
     grip_leave();
 }
 
-/* Keep the disabled tick a tail call: no scope frame, TLS or guest access. */
-void f_006AA020(Cpu *c) {
-    if (!grip_on) { f_006AA020_orig(c); return; }
+static inline void wheel_forces(Cpu *c) {
+    if (!grip_on) { stock_wheel_forces(c); return; }
     grip_tick(c);
+}
+
+static void brake_sample(uint32_t layout,float mph) {
+    static unsigned sampled;
+    for (unsigned i=0;i<3;++i) {
+        unsigned bit=1u<<i;
+        if ((sampled&bit) || fabsf(mph-50.0f*i)>0.20f) continue;
+        sampled|=bit;
+        float multiplier=MF32(0x008F8A90);
+        diag_event("uc brakes: mph=%.5f full_pedal_lbft=%.5f/%.5f layout=%08X",
+                   mph,MF32(layout+8)*multiplier,MF32(layout+12)*multiplier,layout);
+        break;
+    }
+}
+
+static __attribute__((noinline)) void brake_tick(Cpu *c) {
+    uint32_t instance=c->ecx+0xac, layout=M32(instance+8);
+    const CarPerformance *record=layout ? car85_brake_curves(instance,layout) : NULL;
+    if (!record) { wheel_forces(c); return; }
+    float mph=fabsf(MF32(arg(c,0)+0xbc))*2.23699f;
+    float live[2]={MF32(layout+8),MF32(layout+12)}, scaled[2];
+    if (!car_performance_brakes(record,mph,live,scaled)) { wheel_forces(c); return; }
+    if (!memcmp(live,scaled,sizeof live)) {
+        if (diag_on) brake_sample(layout,mph);
+        wheel_forces(c);
+        return;
+    }
+    /* All four Racer tires reference this suspension's brakes instance.
+     * Its live layout already includes the installed kit and Junkman blend. */
+    uint32_t shadow=gmalloc(0x14);
+    memcpy(G+shadow,G+layout,0x14);
+    memcpy(G+shadow+8,scaled,sizeof scaled);
+    M32(instance+8)=shadow;
+    if (diag_on) brake_sample(shadow,mph);
+    wheel_forces(c);
+    if (M32(instance+8)==shadow) M32(instance+8)=layout;
+    gfree(shadow);
+}
+
+/* Keep the unmodified tick a tail call with no scope frame or guest access. */
+void f_006AA020(Cpu *c) {
+    if (car85_has_brake_curves) { brake_tick(c); return; }
+    wheel_forces(c);
 }
 
 static int current(GripScope *s) {
@@ -295,6 +343,9 @@ static uint32_t donor_layout(const GripScope *s) {
     return layout;
 }
 
+extern int simrate_tire_hz;
+void simrate_tire_loaded(Cpu *c);
+
 static __attribute__((noinline)) void grip_loaded_tick(Cpu *c) {
     GripScope *s=scope;
     int active=s && current(s);
@@ -308,12 +359,14 @@ static __attribute__((noinline)) void grip_loaded_tick(Cpu *c) {
     int restore=s && M32(s->suspension+0xa0)==s->shadow;
     uint32_t donor=restore?donor_layout(s):0;
     if (restore) M32(s->suspension+0xa0)=donor;
-    f_0069DA90_orig(c);
+    if (simrate_tire_hz) simrate_tire_loaded(c);
+    else f_0069DA90_orig(c);
     if (restore && M32(s->suspension+0xa0)==donor)
         M32(s->suspension+0xa0)=s->shadow;
 }
 
 void f_0069DA90(Cpu *c) {
-    if (!grip_on) { f_0069DA90_orig(c); return; }
-    grip_loaded_tick(c);
+    if (grip_on) grip_loaded_tick(c);
+    else if (simrate_tire_hz) simrate_tire_loaded(c);
+    else f_0069DA90_orig(c);
 }

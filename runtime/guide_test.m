@@ -3,6 +3,9 @@ static int replaySaves, replayKeyUsed;
 void replay_save_action(int unused) { (void)unused; ++replaySaves; }
 int replay_key_in_use(unsigned scan) { (void)scan; return replayKeyUsed; }
 // Streaming input adds 10 checks: good 1921/0; repeat/editor-pad/close faults have 6/1/1 failures (1921 checks).
+// 4K composition: good 1961/0; old cap 1961/10, unclipped 1961/5, ignored End 1961/10.
+// At 2x: 3234x2112 vs 1960x1280 with the old cap; End spill 0 vs 7652 unclipped;
+// final line 21367 pixels vs none with End ignored.
 // Driven by guide_test.py, including deliberate source mutations. No game or GPU.
 // Licences: wrong document 1917/4; omitted row 1917/9; good 1917/0.
 // Proof (checks/failures): good 1917/0. Broken production source controls:
@@ -278,6 +281,138 @@ static void menu_tests(NSString *resources) {
     [NSFileManager.defaultManager removeItemAtPath:[resources stringByAppendingPathComponent:@"Testing.md"] error:NULL];
     n=rows(SET_DIAGNOSTICS,rs,128); CHECK(n==2 && rs[0]==&guide_row && rs[1]==&licences_row);
 }
+// Supply window metrics without creating a window or a Metal device.
+@interface GuideRasterView : NSObject <CALayerDelegate>
+@property CGFloat backingScaleFactor;
+@end
+@implementation GuideRasterView
+- (BOOL)isKindOfClass:(Class)cls { return cls==NSView.class || [super isKindOfClass:cls]; }
+- (NSWindow *)window { return (NSWindow *)self; }
+@end
+
+enum { RASTER_W=3840, RASTER_H=2160 };
+
+static CGContextRef guide_composite(double backing) {
+    int rendered=render();
+    CHECK(rendered);
+    if (!rendered) return NULL;
+    CGContextRef ctx=bitmap(RASTER_W,RASTER_H,backing,backing);
+    if (ctx) [layer renderInContext:ctx];
+    CHECK(ctx!=NULL);
+    return ctx;
+}
+
+static CGRect guide_panel_pixels(CGContextRef image) {
+    const uint32_t *pixels=CGBitmapContextGetData(image);
+    int left=RASTER_W, top=RASTER_H, right=-1, bottom=-1;
+    for (int y=0;y<RASTER_H;++y) for (int x=0;x<RASTER_W;++x) {
+        if ((pixels[y*RASTER_W+x]>>24)<=128) continue; // above the dim layer's 45% opacity
+        if (x<left) left=x;
+        if (x>right) right=x;
+        if (y<top) top=y;
+        if (y>bottom) bottom=y;
+    }
+    if (right<0) return CGRectNull;
+    return CGRectMake(left,top,right-left+1,bottom-top+1);
+}
+
+// Keep the cached layout, baselines and scroll state while omitting selected glyphs.
+static CGContextRef guide_without_ink(double backing, NSRange omitted) {
+    NSMutableArray *saved=lines;
+    lines=[saved mutableCopy];
+    NSAttributedString *empty=[[NSAttributedString alloc] initWithString:@""];
+    id blank=CFBridgingRelease(CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)empty));
+    for (NSUInteger i=omitted.location;i<NSMaxRange(omitted);++i) lines[i]=blank;
+    CGContextRef image=guide_composite(backing);
+    lines=saved;
+    return image;
+}
+
+static unsigned guide_ink(CGContextRef image, CGContextRef reference, CGRect viewport, unsigned *spill) {
+    const uint32_t *actual=CGBitmapContextGetData(image), *blank=CGBitmapContextGetData(reference);
+    double left=CGRectGetMinX(viewport), right=CGRectGetMaxX(viewport);
+    double top=CGRectGetMinY(viewport), bottom=CGRectGetMaxY(viewport);
+    unsigned ink=0;
+    *spill=0;
+    for (int y=0;y<RASTER_H;++y) for (int x=0;x<RASTER_W;++x) {
+        int i=y*RASTER_W+x;
+        if (actual[i]==blank[i]) continue;
+        if (x>=left && x<right && y>=top && y<bottom) ++ink;
+        else ++*spill;
+    }
+    return ink;
+}
+
+static void guide_raster_page(double backing, CGRect expected, int at_end) {
+    CGContextRef image=guide_composite(backing);
+    if (!image) return;
+    if (!at_end) {
+        CGRect bounds=guide_panel_pixels(image);
+        CGImageRef contents=(__bridge CGImageRef)panel_layer.contents;
+        CHECK(contents && panel_layer.contentsScale==backing &&
+              CGImageGetWidth(contents)==expected.size.width && CGImageGetHeight(contents)==expected.size.height);
+        int bounds_match=CGRectEqualToRect(bounds,expected);
+        CHECK(bounds_match);
+        printf("guide 4K %.0fx panel=%.0fx%.0f at %.0f,%.0f expected bounds %s\n",
+               backing,bounds.size.width,bounds.size.height,bounds.origin.x,bounds.origin.y,
+               bounds_match?"matched":"mismatch");
+    }
+    // The viewport is specified in top-left panel points. Include pixels intersected by a fractional edge.
+    CGRect frame=panel_layer.frame;
+    double k=frame.size.height*backing/640;
+    CGRect viewport=CGRectIntegral(CGRectMake(frame.origin.x*backing+32*k,
+        RASTER_H-CGRectGetMaxY(frame)*backing+116*k,916*k,406*k));
+    CGContextRef blank=guide_without_ink(backing,NSMakeRange(0,lines.count));
+    if (blank) {
+        unsigned spill;
+        unsigned ink=guide_ink(image,blank,viewport,&spill);
+        printf("guide 4K %.0fx %s ink=%u spill=%u\n",backing,at_end?"End":"Home",ink,spill);
+        CHECK(ink>0 && spill==0);
+        CGContextRelease(blank);
+    }
+    if (at_end) {
+        NSUInteger end=[document.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
+        unsigned ink=0, spill=0;
+        for (NSUInteger i=lines.count;i>0;--i) {
+            CFRange range=CTLineGetStringRange((__bridge CTLineRef)lines[i-1]);
+            if (range.location<0 || (NSUInteger)range.location>=end) continue;
+            blank=guide_without_ink(backing,NSMakeRange(i-1,1));
+            if (blank) {
+                ink=guide_ink(image,blank,viewport,&spill);
+                CGContextRelease(blank);
+            }
+            break;
+        }
+        printf("guide 4K %.0fx last line ink=%u spill=%u\n",backing,ink,spill);
+        CHECK(ink>0 && spill==0);
+    }
+    CGContextRelease(image);
+}
+
+static void guide_raster_tests(void) {
+    __attribute__((objc_precise_lifetime)) GuideRasterView *view=[GuideRasterView new];
+    layer=(CAMetalLayer *)[CALayer layer]; // software composition of the production panel and dim sublayers
+    layer.delegate=view;
+    set_open(1);
+    layers(1);
+    for (int backing=1;backing<=2;++backing) {
+        @autoreleasepool {
+            view.backingScaleFactor=backing;
+            layer.bounds=CGRectMake(0,0,RASTER_W/backing,RASTER_H/backing);
+            guide_row.apply(0);
+            CGRect expected=backing==1 ? CGRectMake(940,440,1960,1280) : CGRectMake(303,24,3234,2112);
+            guide_raster_page(backing,expected,0);
+            CHECK(portmenu_key(0x23,1,0)==1); // End through production dispatch
+            CHECK(portmenu_key(0x23,0,0)==1);
+            guide_raster_page(backing,expected,1);
+        }
+    }
+    set_open(0);
+    layers(0);
+    layer.delegate=nil;
+    layer=nil;
+}
+
 static void replay_menu_tests(void) {
     static const char *const keys[]={"F8","F7","F6"}, *const pads[]={"Off","L3","R3"};
     static Setting keyEnabled={.id="controls.replay_key_enabled",.type=SET_TOGGLE,.pref="",.def=1};
@@ -336,6 +471,7 @@ int main(int argc,char **argv) {
         layout_tests(resources); shortcut_tests(); menu_tests(resources);
         replay_menu_tests();
         stream_menu_tests();
+        guide_raster_tests();
         printf("guide: %d checks, %d failures\n",checks,failures);
         free(G);
         return failures!=0;

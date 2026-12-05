@@ -10,6 +10,10 @@ void gpt_name(id<MTLCommandEncoder>);
 #include <stdio.h>
 #include <math.h>
 
+extern int diag_on;
+int postfx_look_variant(const char *name);
+int postfx_look_listed(const char *name);
+
 // The normal formula and snapped sample location intentionally match the
 // original contact-shadow kernel. Min/max separately covers every source pixel,
 // including odd dimensions, instead of bounding only the snapped samples.
@@ -27,16 +31,27 @@ static const char shared_depth_msl[] =
 " float3 u=p-sd_pos(z,uv-float2(0,t.y),k),d=sd_pos(z,uv+float2(0,t.y),k)-p;\n"
 " float3 n=cross(abs(l.z)<abs(r.z)?l:r,abs(u.z)<abs(d.z)?u:d);\n"
 " n*=rsqrt(max(dot(n,n),1e-20));return dot(n,p)>0?-n:n; }\n"
-"struct O {float4 dn [[color(0)]];float2 mm [[color(1)]];};\n"
-"fragment O sd_half(V i [[stage_in]],depth2d<float> z [[texture(0)]],constant K &k [[buffer(0)]]){\n"
-" float2 uv=(floor(i.uv/k.size.xy)+0.5)*k.size.xy;\n"
+"inline float4 sd_geometry(float2 uv,depth2d<float> z,constant K &k){\n"
+" uv=(floor(uv/k.size.xy)+0.5)*k.size.xy;\n"
 " float3 n=sd_normal(z,uv,k);float d=sd_z(sd_raw(z,uv,k),k);\n"
 #ifdef SHARED_DEPTH_TEST_FLIP_NORMALS
 " n=-n;\n"
 #endif
+" return float4(n,d); }\n"
+"fragment float4 sd_normals(V i [[stage_in]],depth2d<float> z [[texture(0)]],constant K &k [[buffer(0)]]){\n"
+" return sd_geometry(i.uv,z,k); }\n"
+"struct SmokeDepth {float4 dn [[color(0)]];float raw [[depth(any)]];};\n"
+"fragment SmokeDepth sd_normals_smoke(V i [[stage_in]],depth2d<float> z [[texture(0)]],constant K &k [[buffer(0)]]){\n"
+" constexpr sampler pt(coord::normalized,filter::nearest,address::clamp_to_edge);\n"
+" float2 center=float2(uint2(i.pos.xy)*2+1)/float2(z.get_width(),z.get_height());\n"
+" float4 raw=z.gather(pt,center);\n"
+" return {sd_geometry(i.uv,z,k),min(min(raw.x,raw.y),min(raw.z,raw.w))}; }\n"
+"struct O {float4 dn [[color(0)]];float2 mm [[color(1)]];};\n"
+"fragment O sd_half(V i [[stage_in]],depth2d<float> z [[texture(0)]],constant K &k [[buffer(0)]]){\n"
+" float4 dn=sd_geometry(i.uv,z,k);\n"
 " uint2 base=uint2(i.pos.xy)*2;float lo=INFINITY,hi=-INFINITY;\n"
 " for(uint y=0;y<2;++y)for(uint x=0;x<2;++x){float2 q=min(float2(base+uint2(x,y))+0.5,1.0/k.size.xy-0.5)*k.size.xy;float v=sd_z(sd_raw(z,q,k),k);lo=min(lo,v);hi=max(hi,v);}\n"
-" return {float4(n,d),float2(lo,hi)}; }\n"
+" return {dn,float2(lo,hi)}; }\n"
 "fragment float2 sd_reduce(V i [[stage_in]],texture2d<float,access::read> z [[texture(0)]]){\n"
 " uint2 base=uint2(i.pos.xy)*2,m=uint2(z.get_width()-1,z.get_height()-1);float lo=INFINITY,hi=-INFINITY;\n"
 " for(uint y=0;y<2;++y)for(uint x=0;x<2;++x){float2 v=z.read(min(base+uint2(x,y),m)).xy;lo=min(lo,v.x);hi=max(hi,v.y);}\n"
@@ -46,18 +61,23 @@ typedef struct {
     SharedDepthSet set;
     SharedDepthInput input;
     uint64_t requested;
-    int requested_valid, valid;
+    SharedDepthRequest request;
+    int valid;
 } DepthSlot;
 static DepthSlot slots[SHARED_DEPTH_VIEWS];
-static id<MTLRenderPipelineState> half_pso, reduce_pso;
+enum { SD_NORMALS, SD_NORMALS_MINMAX, SD_REDUCE, SD_NORMALS_SMOKE, SD_PIPELINES };
+static id<MTLRenderPipelineState> depth_pso[SD_PIPELINES];
+static id<MTLDepthStencilState> depth_smoke_write;
 
 static int build_pipelines(id<MTLDevice> device,id<MTLLibrary> lib) {
-    for (unsigned pass=0;pass<2;++pass) {
+    NSString *names[]={@"sd_normals",@"sd_half",@"sd_reduce",@"sd_normals_smoke"};
+    for (unsigned pass=0;pass<SD_PIPELINES;++pass) {
         MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
         d.vertexFunction=[lib newFunctionWithName:@"sd_vs"];
-        d.fragmentFunction=[lib newFunctionWithName:pass?@"sd_reduce":@"sd_half"];
-        d.colorAttachments[0].pixelFormat=pass?MTLPixelFormatRG32Float:MTLPixelFormatRGBA32Float;
-        if (!pass) d.colorAttachments[1].pixelFormat=MTLPixelFormatRG32Float;
+        d.fragmentFunction=[lib newFunctionWithName:names[pass]];
+        d.colorAttachments[0].pixelFormat=pass==SD_REDUCE?MTLPixelFormatRG32Float:MTLPixelFormatRGBA32Float;
+        if (pass==SD_NORMALS_MINMAX) d.colorAttachments[1].pixelFormat=MTLPixelFormatRG32Float;
+        if (pass==SD_NORMALS_SMOKE) d.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
 #ifdef SHARED_DEPTH_TEST
         NSError *error=nil;
         id<MTLRenderPipelineState> p=[device newRenderPipelineStateWithDescriptor:d error:&error];
@@ -65,13 +85,18 @@ static int build_pipelines(id<MTLDevice> device,id<MTLLibrary> lib) {
 #else
         id<MTLRenderPipelineState> p=pipeline_build_device(device,d,"shared_depth",NULL);
 #endif
-        if (pass) reduce_pso=p;else half_pso=p;
+        if (!p && pass!=SD_NORMALS_SMOKE) return 0;
+        depth_pso[pass]=p;
     }
-    return half_pso && reduce_pso;
+    MTLDepthStencilDescriptor *write=[MTLDepthStencilDescriptor new];
+    write.depthCompareFunction=MTLCompareFunctionAlways;
+    write.depthWriteEnabled=YES;
+    depth_smoke_write=[device newDepthStencilStateWithDescriptor:write];
+    return 1;
 }
 static int pipelines(id<MTLDevice> device) {
 #ifdef SHARED_DEPTH_TEST
-    if (half_pso && reduce_pso) return 1;
+    if (depth_pso[SD_REDUCE]) return 1;
     NSError *error=nil;
     id<MTLLibrary> lib=[device newLibraryWithSource:[NSString stringWithUTF8String:shared_depth_msl] options:nil error:&error];
     if (!lib) { fprintf(stderr,"shared depth: %s\n",error.localizedDescription.UTF8String);return 0; }
@@ -99,9 +124,16 @@ static id<MTLTexture> texture(id<MTLDevice> device,MTLPixelFormat format,unsigne
     d.storageMode=MTLStorageModePrivate;
     return [device newTextureWithDescriptor:d];
 }
-void shared_depth_request(unsigned view,uint64_t frame) {
+static SharedDepthRequest requested_outputs(const DepthSlot *s,uint64_t frame) {
+    return s->requested==frame?s->request:SHARED_DEPTH_NONE;
+}
+void shared_depth_request(unsigned view,uint64_t frame,SharedDepthRequest request) {
     if (view>=SHARED_DEPTH_VIEWS) return;
-    slots[view].requested=frame;slots[view].requested_valid=1;
+    DepthSlot *s=&slots[view];
+    if (request>requested_outputs(s,frame)) {
+        s->requested=frame;
+        s->request=request;
+    }
 }
 const SharedDepthSet *shared_depth_get(unsigned view,uint64_t frame) {
     if (view>=SHARED_DEPTH_VIEWS) return NULL;
@@ -112,18 +144,22 @@ static void discard(DepthSlot *s) {
     uint64_t epoch=s->set.epoch;
     s->set=(SharedDepthSet){.epoch=epoch};s->valid=0;
 }
-const SharedDepthSet *shared_depth_prepare(id<MTLDevice> device,id<MTLCommandBuffer> cb,
-    unsigned view,id<MTLTexture> resolved,const SharedDepthInput *in,int ao_on) {
+static const SharedDepthSet *prepare(id<MTLDevice> device,id<MTLCommandBuffer> cb,
+    unsigned view,id<MTLTexture> resolved,const SharedDepthInput *in,int ao_on,
+    id<MTLTexture> smoke_depth,int *smoke_prepared) {
     if (view>=SHARED_DEPTH_VIEWS || !in) return NULL; // mirrors never alias a player
     // Switching between SP and split releases inactive storage. Frame validation
     // rejects old data even when a view disappears without another hook call.
     if (!view) { discard(&slots[1]);discard(&slots[2]); }
     else discard(&slots[0]);
     DepthSlot *s=&slots[view];
-    int wanted=ao_on || (s->requested_valid && s->requested==in->frame);
-    if (!wanted || !resolved || !cb || !device || !in->width || !in->height || resolved.sampleCount!=1) {
+    SharedDepthRequest request=requested_outputs(s,in->frame);
+    if ((!ao_on && !request) || !resolved || !cb || !device || !in->width || !in->height || resolved.sampleCount!=1) {
         discard(s);return NULL;
     }
+    int minmax=request==SHARED_DEPTH_MINMAX;
+    // The eager path is used for solo timing and the same-pose visual comparison.
+    if (!minmax && diag_on && (postfx_look_listed("depthpyreager") || postfx_look_variant("depthpyrorig"))) minmax=1;
     // All spatial contents expire every frame, including same-object camera cuts.
     // Structural/identity changes additionally retire textures and advance epoch.
     int reset=!s->set.depth_normal || memcmp(&s->input.width,&in->width,
@@ -132,47 +168,67 @@ const SharedDepthSet *shared_depth_prepare(id<MTLDevice> device,id<MTLCommandBuf
     if (s->set.depth_normal && (s->input.width!=in->width || s->input.height!=in->height)) reset=0;
 #endif
     if (!reset && s->valid && s->set.frame==in->frame && s->set.resolved==resolved &&
+        !!s->set.levels==minmax &&
         !memcmp(&s->input.params,&in->params,sizeof in->params)) return &s->set;
     s->valid=0;
     if (!pipelines(device)) return NULL;
     if (reset) {
         discard(s);++s->set.epoch;
+        s->set.depth_normal=texture(device,MTLPixelFormatRGBA32Float,(in->width+1)/2,(in->height+1)/2);
+    }
+    if (!s->set.depth_normal) { discard(s);return NULL; }
+    int combine_smoke=!view && !minmax && smoke_depth && depth_pso[SD_NORMALS_SMOKE] && depth_smoke_write &&
+        resolved.width==in->width && resolved.height==in->height &&
+        smoke_depth.width==s->set.depth_normal.width && smoke_depth.height==s->set.depth_normal.height;
+    if (minmax && !s->set.levels) {
         unsigned w=(in->width+1)/2,h=(in->height+1)/2;
-        s->set.depth_normal=texture(device,MTLPixelFormatRGBA32Float,w,h);
         for (unsigned level=0;level<SHARED_DEPTH_LEVELS;++level) {
             s->set.minmax[level]=texture(device,MTLPixelFormatRG32Float,w,h);
+            if (!s->set.minmax[level]) { discard(s);return NULL; }
             s->set.levels=level+1;
             if (w==1 && h==1) break;
             w=(w+1)/2;h=(h+1)/2;
         }
     }
-    if (!s->set.depth_normal) { discard(s);return NULL; }
-    for (unsigned l=0;l<s->set.levels;++l) if (!s->set.minmax[l]) { discard(s);return NULL; }
+    if (!minmax) while (s->set.levels) s->set.minmax[--s->set.levels]=nil;
     s->input=*in;s->set.resolved=resolved;s->set.params=in->params;s->set.frame=in->frame;
-    for (unsigned level=0;level<s->set.levels;++level) {
+    unsigned passes=minmax?s->set.levels:1;
+    for (unsigned level=0;level<passes;++level) {
 #ifdef SHARED_DEPTH_TEST_SKIP_LEVEL
         if (level==1) continue;
 #endif
         MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture=level?s->set.minmax[level]:s->set.depth_normal;
         rp.colorAttachments[0].loadAction=MTLLoadActionDontCare;rp.colorAttachments[0].storeAction=MTLStoreActionStore;
-        if (!level) {
+        if (!level && minmax) {
             rp.colorAttachments[1].texture=s->set.minmax[0];
             rp.colorAttachments[1].loadAction=MTLLoadActionDontCare;rp.colorAttachments[1].storeAction=MTLStoreActionStore;
         }
+        if (combine_smoke) {
+            rp.depthAttachment.texture=smoke_depth;
+            rp.depthAttachment.loadAction=MTLLoadActionDontCare;
+            rp.depthAttachment.storeAction=MTLStoreActionStore;
+        }
 #ifndef SHARED_DEPTH_TEST
-        if (gpt_on) gpt_render(rp,level?"shared depth minmax L%u":"shared depth normals + minmax L%u",level);
+        if (gpt_on) gpt_render(rp,"%s",combine_smoke?"shared depth normals + smoke depth":
+            level?"shared depth minmax reduce":minmax?"shared depth normals + minmax L0":"shared depth normals");
 #endif
         id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:rp];
 #ifndef SHARED_DEPTH_TEST
         if (gpt_on) gpt_name(e);
 #endif
-        [e setRenderPipelineState:level?reduce_pso:half_pso];
+        [e setRenderPipelineState:depth_pso[combine_smoke?SD_NORMALS_SMOKE:level?SD_REDUCE:minmax?SD_NORMALS_MINMAX:SD_NORMALS]];
+        if (combine_smoke) [e setDepthStencilState:depth_smoke_write];
         [e setFragmentTexture:level?s->set.minmax[level-1]:resolved atIndex:0];
         if (!level) [e setFragmentBytes:&in->params length:sizeof in->params atIndex:0];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
     }
+    if (smoke_prepared) *smoke_prepared=combine_smoke;
     s->valid=1;return &s->set;
+}
+const SharedDepthSet *shared_depth_prepare(id<MTLDevice> device,id<MTLCommandBuffer> cb,
+    unsigned view,id<MTLTexture> resolved,const SharedDepthInput *in,int ao_on) {
+    return prepare(device,cb,view,resolved,in,ao_on,nil,NULL);
 }
 
 extern id<MTLDevice> mtl;
@@ -189,20 +245,20 @@ static uint32_t view_player(unsigned slot) {
     }
     return 0;
 }
-void render_shared_depth_pre_treatment(id<MTLTexture> scene,id<MTLTexture> resolved,
-    unsigned samples,unsigned hdr,const X360PostParams *p,const X360PostView *view,unsigned mode) {
+int render_shared_depth_pre_treatment(id<MTLTexture> scene,id<MTLTexture> resolved,
+    unsigned samples,unsigned hdr,const X360PostParams *p,const X360PostView *view,unsigned mode,id<MTLTexture> smoke_depth) {
     unsigned slot=view?(view->source_view==0x009196C0u?2:1):0;
     // Only the two player eViews are accepted; mirrors never inherit P0's slot.
-    if (view && view->source_view!=0x00919650u && view->source_view!=0x009196C0u) return;
+    if (view && view->source_view!=0x00919650u && view->source_view!=0x009196C0u) return 0;
     SharedDepthInput in={.frame=frame_serial};
     int ao=x360_post_ssao_enabled();
-    if (!ao && !(slots[slot].requested_valid && slots[slot].requested==frame_serial)) {
-        shared_depth_prepare(mtl,cmd,slot,nil,&in,0);return;
+    if (!ao && !requested_outputs(&slots[slot],frame_serial)) {
+        shared_depth_prepare(mtl,cmd,slot,nil,&in,0);return 0;
     }
     uint32_t platform=view?M32(view->source_view):0x009842D0u;
     float px=MF32(platform+0x40),py=MF32(platform+0x54);
     if (!resolved || !scene || !isfinite(px) || !isfinite(py) || fabsf(px)<0.01f || fabsf(py)<0.01f) {
-        discard(&slots[slot]);return;
+        discard(&slots[slot]);return 0;
     }
     in.width=(uint32_t)scene.width;in.height=(uint32_t)scene.height;in.samples=samples;
     in.hdr=hdr;
@@ -218,5 +274,7 @@ void render_shared_depth_pre_treatment(id<MTLTexture> scene,id<MTLTexture> resol
         in.params.bounds[j]=(view->depth[j]+0.5f)/sz;
         in.params.bounds[j+2]=(view->depth[j]+view->depth[j+2]-0.5f)/sz;
     }
-    shared_depth_prepare(mtl,cmd,slot,resolved,&in,ao);
+    int prepared=0;
+    prepare(mtl,cmd,slot,resolved,&in,ao,smoke_depth,&prepared);
+    return prepared;
 }

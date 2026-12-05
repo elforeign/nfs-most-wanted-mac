@@ -67,6 +67,48 @@ def breaker_diagnostic_bodies(bodies):
     return '\n'.join(result)
 
 
+def g4_diagnostic_bodies(bodies):
+    """Clone only the MW mixer call chain. The retail blocks contain no probes."""
+    sites = {
+        0x00822990: {0x008229AF: 'g4_voice_return(c, 1);',
+                     0x00822B2E: 'g4_live_restore(c);'},
+        0x00823104: {},
+        0x00823151: {0x00823151: 'g4_mix_start(c);',
+                     0x008231D0: 'g4_ramp_due(c);',
+                     0x00823205: 'g4_voice_return(c, 0);',
+                     0x00823291: 'g4_live_restore(c);'},
+        0x008233BC: {0x00823485: 'g4_chunk_pcm(c, c->ebx, M32(c->esp + 16));',
+                     0x008234DC: 'g4_chunk_end(c, M32(c->esp + 4));'},
+        0x00820DA3: {0x00820EBA: 'g4_wet_accumulate(c, 1);',
+                     0x00820EEF: 'g4_wet_accumulate(c, 0);',
+                     0x00820F60: 'g4_wet_accumulate(c, 1);',
+                     0x00820F97: 'g4_wet_accumulate(c, 0);'},
+        0x0082049E: {},
+        0x0081A86B: {0x0081A8AF: 'g4_aems_create(c->edi, c->ecx);'},
+        0x0081F98A: {},
+    }
+    clones = []
+    for addr, _, code in bodies:
+        if addr not in sites:
+            continue
+        for site, call in sites[addr].items():
+            marker = f'    /* {site:08X}: '
+            if code.count(marker) != 1:
+                raise ValueError(f'G4 render site missing: {site:08X}')
+            code = code.replace(marker, f'    {call}\n' + marker)
+        if addr == 0x0081F98A:
+            marker = 'M32(c->esp) = 0x0081F9ADu; dispatch(c, t);'
+            assert code.count(marker) == 1
+            code = code.replace(marker, marker.replace('dispatch(c, t)', 'g4_aems_dispatch(c, t)'))
+        for target in sites:
+            code = code.replace(f'f_{target:08X}(', f'g4_{target:08X}(')
+        clones.append('static ' + code)
+    if len(clones) != len(sites):
+        raise ValueError('G4 mixer function missing')
+    declarations = [f'static void g4_{addr:08X}(Cpu *c);' for addr in sites]
+    return '\n'.join(declarations + clones)
+
+
 def plausible_start(t, starts, ends):
     """A real function start: an instruction boundary that ordinary code doesn't fall into. Walks back over
     padding (int3, nop, lea r,[r+0], mov edi,edi) to the last real instruction, which must end control flow."""
@@ -393,6 +435,7 @@ def build_image(funcs, pe, out, prefix, *, jobs=None, mw_patches=True, compile=T
         bodies.append((a, name, code))
     if mw_patches:
         (Path(out) / "breaker_diag.inc").write_text(breaker_diagnostic_bodies(bodies))
+        (Path(out) / "g4_capture.inc").write_text(g4_diagnostic_bodies(bodies))
     hooks = load_hooks() if mw_patches else {}
     for k, (a, name, code) in enumerate(bodies):
         if mw_patches:
@@ -408,6 +451,16 @@ def build_image(funcs, pe, out, prefix, *, jobs=None, mw_patches=True, compile=T
             # strong f_X in the runtime overrides (weak functions aren't inlined, so every caller reaches the hook).
             code = code.replace(f"void f_{a:08X}(Cpu *restrict c) {{", f"void f_{a:08X}_orig(Cpu *restrict c) {{", 1)
             code += f"\n__attribute__((weak)) void f_{a:08X}(Cpu *c) {{ f_{a:08X}_orig(c); }}"
+            if mw_patches and a == 0x006AA020:
+                # Select the recorded wheel loop once per suspension update.
+                # The stock loop keeps its direct call to Tire::UpdateFree.
+                original, wrapper = code.rsplit("\n", 1)
+                assert original.count("f_0068E370(c);") == 1
+                recorded = original.replace(
+                    "void f_006AA020_orig(Cpu *restrict c)",
+                    "void mw_recorded_wheel_forces(Cpu *restrict c, void (*update_free)(Cpu *))", 1
+                ).replace("f_0068E370(c);", "update_free(c);")
+                code = "\n".join((original, wrapper, recorded))
             bodies[k] = (a, name, code)
         if a in private:
             bodies[k] = (a, name, private_hooks.wrap(a, code, private[a]))

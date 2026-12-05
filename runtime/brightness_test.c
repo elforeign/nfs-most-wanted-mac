@@ -9,6 +9,8 @@
 #include FE_CONSOLE_SOURCE
 
 void music_balance_options(Cpu *c, int event) { (void)c; (void)event; }
+void mw_lighting_setup(Cpu *c, uint32_t screen) { (void)c; (void)screen; }
+void mw_lighting_options(Cpu *c, int event) { (void)c; (void)event; }
 uint8_t *G;
 int diag_on;
 static unsigned checks, writes, phase_writes, init_original, act_original, gamma_writes;

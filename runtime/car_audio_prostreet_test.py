@@ -3,6 +3,13 @@
 legacy-CarID resolver control 10/62 (exit 1); fixed 62/62 through both constructors.
 
 Retained v4 Veyron playback regression, null transport and real Ginsu synthesis.
+Stock SWTN: v5 has 0/31 selections, v8 has 31/31. Both retain 62/62 TMXs.
+Stock shift: v9 selects 29/29 authored banks and calls the donor for 2/2 absent cars.
+ProStreet retail 1.1: McLaren F1 approved TMX refs 0/2 before, 2/2 after.
+The repack keeps 2/2 refs, and the two v9 packages match byte for byte.
+Veyron upshift plays slot 2 at 32000 Hz; stripping its bank drops selection to 28/29.
+Veyron release starts slot 0 at 44100 Hz, engage starts slot 1, and authored
+row 2 starts zero voices. Source byte 0x18d0 changed from 01 to 00 is rejected.
 
 Idle RPM regression: original attribute mapping gives exhaust gain 0 at 1056 RPM;
 fixed idle exhaust gain 0.638338685 at 1087 RPM;
@@ -57,6 +64,23 @@ class Boundaries(unittest.TestCase):
             car_audio_pack.resource_paths(b'unknown', 'veyron', (), game='prostreet')
         with self.assertRaises(ValueError):
             ps.tmx(bytes(96))
+
+    def test_retail_mclaren_keeps_repack_audio(self):
+        source = input_path('Need for Speed ProStreet')
+        repack, retail = (source / 'GLOBAL' / name for name in ('ATTRIBUTES.BIN', 'attributes.bak'))
+        if not repack.is_file() or not retail.is_file():
+            self.skipTest('repack and retail ProStreet attributes required')
+        paths = ('SOUND/ENGINE/CAR_047-ENGINE.TMX', 'SOUND/ENGINE/CAR_063-EXHAUST.TMX',
+                 'SOUND/ENGINE/SWTN_CAR_032.ABK', 'SOUND/SHIFTING/GEAR_LRG_BASE.ABK')
+        resources = {path: (source / path).read_bytes() for path in paths}
+        packages = []
+        for path in (repack, retail):
+            attributes = path.read_bytes()
+            graph = ps.graph(attributes, 'MCLARENF1', resources)
+            self.assertEqual([layer['bank'] for layer in graph['selection']['layers']], [47, 63], path.name)
+            self.assertEqual(graph['source']['attributes_sha256'], hashlib.sha256(attributes).hexdigest())
+            packages.append(ps.build(attributes, 'MCLARENF1', resources))
+        self.assertTrue(packages[0] == packages[1], 'retail and repack v9 bytes differ')
 
     def test_namespace_emits_required_audio(self):
         from setup_kit import ps_namespace
@@ -194,6 +218,100 @@ int main(int argc,char **argv) {
 
 
 ALL_MAIN = r'''
+static uint32_t shift_handle,shift_token;
+static void shift_hook(Cpu *c,void (*fn)(Cpu *),uint32_t object,unsigned n,const uint32_t *args) {
+    Cpu saved=*c; c->ecx=object;
+    for(unsigned i=n;i;i--) { c->esp-=4; M32(c->esp)=args[i-1]; }
+    c->esp-=4; M32(c->esp)=0xfeedf00d; fn(c); *c=saved;
+}
+static void fixture_shift_update(Cpu *c) {
+    const uint32_t args[]={shift_handle,0x2e000,0x2f000};
+    shift_hook(c,f_00831A8A,0,3,args); shift_token=M32(0x2f000);
+    c->eax=0; c->esp+=8;
+}
+static void sweetener_proof(Cpu *c,Engine *e) {
+    const uint32_t sfx=0x2c000,members=0x2e000,time=0;
+    M32(sfx+0x14)=M32(e->object+0x14);
+    shift_handle=0x9147ec;
+    /* Index, target CarID, RPM, volume, angle, rate adjustment, reserved. */
+    const int32_t values[7]={0,11,0,32767,0,0,0};
+    memcpy(G+members,values,sizeof values);
+    if(e->package->version==5) {
+        shift_hook(c,f_004F33B0,sfx,1,&time);
+        assert(!shift_token);
+        return;
+    }
+    Resource *r=e->package->resource+e->tier->secondary[1];
+    assert(r->event_identity==68);
+    for(unsigned row=0;row<3;row++) {
+        M32(members)=row;
+        M32(members+4)=11;
+        shift_hook(c,f_004F33B0,sfx,1,&time);
+        Secondary *s=secondary_token(shift_token);
+        assert(s && s->owner==e && s->instance.bank==&r->bank);
+        const CarAudioRuntimePlayerPlan *player=s->instance.module->players;
+        shift_hook(c,f_0083179C,s->token,1,&members);
+        uint32_t starts=backend.next_handle;
+        car_audio_tick(c,e->object);
+        const uint32_t refs=0x2f004;
+        shift_hook(c,f_008311AA,s->token,1,&refs);
+        if(row==2) {
+            assert(backend.next_handle==starts && !s->instance.bank && M32(refs)==1);
+        } else {
+            assert(s->instance.bank && M32(s->state+player->offset+20)==row && M32(refs)==2);
+            const CarAudioPlayer *p=s->instance.players;
+            assert(p->owned && p->voice>=0);
+            const CarAudioVoice *voice=NULL;
+            for(unsigned i=0;i<512;i++) if(voices[i].owned && voices[i].handle==p->voice) voice=voices+i;
+            assert(voice && voice->sample.pcm==r->samples[row].pcm && voice->sample.rate==44100);
+            assert(voice->sample.frames==(row==0?5167u:5651u) && voice->volume>0);
+            if(!row) {
+                char hash[65]; uint8_t bytes[32];
+                digest(r->sample_source+16,5167*2,bytes);hex(bytes,hash);
+                assert(!strcmp(hash,"17f0a47cb79d731eefa0b59bcbd346d96fe9c6be9700af294fcee83b60e87223"));
+            }
+        }
+        shift_hook(c,f_00831782,s->token,0,NULL);
+        assert(!secondary_token(shift_token));
+    }
+    shift_handle=0x91488c;
+    shift_hook(c,f_004F33B0,sfx,1,&time);
+    assert(!shift_token);
+}
+static int gear_proof(Cpu *c,Engine *e,const char *expected) {
+    const uint32_t sfx=0x2c000,members=0x2e000,time=0;
+    M32(sfx+0x14)=M32(e->object+0x14);
+    shift_handle=0x914874;
+    /* The same upshift member values as the Undercover controller fixture. */
+    const int32_t values[6]={2,20000,4096,16384,0,1};
+    memcpy(G+members,values,sizeof values);
+    unsigned calls=donor_shift_calls;
+    shift_hook(c,f_004F33B0,sfx,1,&time);
+    if(!shift_token) {
+        assert(donor_shift_calls==calls+1);
+        return !strcmp(expected,"-");
+    }
+    assert(donor_shift_calls==calls && strcmp(expected,"-"));
+    Secondary *s=secondary_token(shift_token);
+    assert(s && s->owner==e && s->instance.bank);
+    Resource *r=e->package->resource+e->tier->secondary[3];
+    assert(s->instance.bank==&r->bank);
+    char bank[65]; hex(r->digest,bank);
+    if(!strcmp(e->package->name,"veyron")) {
+        shift_hook(c,f_0083179C,s->token,1,&members);
+        car_audio_tick(c,e->object);
+        const CarAudioRuntimePlayerPlan *player=s->instance.module->players;
+        const CarAudioVoice *voice=NULL;
+        assert(s->instance.bank && M32(s->state+player->offset+20)==2);
+        for(unsigned i=0;i<512;i++)
+            if(voices[i].owned && voices[i].handle==s->instance.players[0].voice) voice=voices+i;
+        assert(voice && voice->sample.pcm==r->samples[2].pcm && voice->sample.rate==32000 && voice->volume>0);
+        puts("Veyron stock upshift: slot 2, 32000 Hz");
+    }
+    shift_hook(c,f_00831782,s->token,0,NULL);
+    assert(!secondary_token(shift_token));
+    return !strcmp(bank,expected);
+}
 int main(int argc,char **argv) {
     assert(argc==5); G=calloc(1,0x2000000); assert(G);
     M32(0x9c21f4)=0x80000; M16(0x9c218c)=128; M8(0x9c204a)=128;
@@ -206,20 +324,29 @@ int main(int argc,char **argv) {
     while(spans--) { uint32_t at,n; assert(fread(&at,4,1,mem)==1 && fread(&n,4,1,mem)==1); assert(at+n<0x1000000); assert(fread(G+at,1,n,mem)==n); } fclose(mem);
     MF32(0x9c1b54)=10; M32(0x9c2528)=0x825310;
     FILE *manifest=fopen(argv[1],"r"); assert(manifest);
-    char car[16],path[1024],expected[2][65]; unsigned matches[2]={0},cars=0;
-    while(fscanf(manifest,"%15s %1023s %64s %64s",car,path,expected[0],expected[1])==4) {
+    char car[16],path[1024],expected[2][65],swtn[65],gear[65];
+    unsigned matches[2]={0},cars=0,selections=0,version,shifts=0,donors=0,authored=0;
+    int gear_ok=1;
+    while(fscanf(manifest,"%15s %1023s %u %64s %64s %64s %64s",car,path,&version,expected[0],expected[1],swtn,gear)==7) {
+        authored+=strcmp(gear,"-")!=0;
         for(unsigned cycle=0;cycle<2;cycle++) {
             /* Each constructor starts with a fresh freed guest heap. */
             assert(allocated==freed && packets_created==packets_destroyed);
             allocated=freed=0; heap=0x1000000;
-            assert(car_audio_load(77,1,car,path)==1);
+            FILE *bin=fopen(path,"rb"); assert(bin);
+            assert(car_audio_load_stream(77,1,car,version,bin)==1); fclose(bin);
             setup(77); MF32(0x20000+0x3c)=0;
             Cpu c={0}; c.esp=0x1f00000;c.cw=0x37f;c.ecx=0x20000;
             f_004EE3E0_orig(&c); c.esp=0x1f00000;
             if(!cycle) f_004EE1C0(&c); else f_004DC360(&c);
             MF32(0x20000+0x3c)=1;
-            Engine *e=engine(0x20000); assert(e && e->replaced && e->package->version==5);
+            Engine *e=engine(0x20000); assert(e && e->replaced && e->package->version==version);
             Package *p=e->package; unsigned voice=0;
+            if(has_prostreet_swtn(version)) {
+                char bank[65]; hex(p->resource[e->tier->secondary[1]].digest,bank);
+                assert(!strcmp(bank,swtn));
+                if(!cycle) ++selections;
+            }
             float low=0,high=100000;
             for(unsigned role=0;role<2;role++) {
                 Resource *r=p->resource+e->tier->layer[role][0];unsigned bounds=rd(r->source+0x4c);
@@ -259,6 +386,13 @@ int main(int argc,char **argv) {
                 for(unsigned k=0;k<4;k++)pump(&c);
             }
             assert(nonzero_ginsu>prior_gin && nonzero_bank>prior_bank);
+            if(!strcmp(car,"veyron") && matches[cycle]==2*(cars+1)) sweetener_proof(&c,e);
+            int selected=gear_proof(&c,e,gear);
+            gear_ok &= selected;
+            if(!cycle) {
+                if(strcmp(gear,"-")) shifts+=selected;
+                else donors+=selected;
+            }
             M32(0x27000)=16384;car_audio_tick(&c,0x20000);
             for(unsigned k=0;k<voice;k++)assert(transport[(unsigned)e->ginsu[k].voice-1000].gain==0);
             double muted=total_energy;for(unsigned k=0;k<4;k++)pump(&c);assert(total_energy==muted);
@@ -271,10 +405,24 @@ int main(int argc,char **argv) {
         ++cars;
     }
     fclose(manifest);printf("stock native player identities: %u/62, %u/62; cars=%u\n",matches[0],matches[1],cars);
+    printf("stock SWTN selections: %u/31\n",selections);
+    printf("stock shift selections: %u/%u; donor fallbacks: %u/%u\n",shifts,authored,donors,cars-authored);
     free(stock_source[0]);free(stock_source[1]);free(G);
-    return matches[0]==62 && matches[1]==62 && cars==31?0:1;
+    return matches[0]==62 && matches[1]==62 && cars==31 && gear_ok?0:1;
 }
 '''
+
+def stock_controller(harness):
+    stub = 'void f_004F33B0_orig(Cpu *c) { c->eax=0; c->esp+=8; }'
+    assert harness.count(stub)==1
+    native_create = 'void f_00831A8A_orig(Cpu *c) { M32(arg(c,2))=0; c->eax=0; c->esp+=4; }'
+    assert harness.count(native_create)==1
+    return harness.replace(stub, 'static void fixture_shift_update(Cpu *);\n'
+                           'void f_004F33B0_orig(Cpu *c) { fixture_shift_update(c); }').replace(
+        native_create, 'static unsigned donor_shift_calls;\n'
+        'void f_00831A8A_orig(Cpu *c) { if(arg(c,0)==0x914874) ++donor_shift_calls; '
+        'M32(arg(c,2))=0; c->eax=0; c->esp+=4; }')
+
 
 def live(folder, package, *, original=False, broken_mix=False, double_mix=False, broken_rpm=False, stock=False, control=False,
          harness_main=None, implementation=None, check=None, harness_transform=None, console=False, overrides=None):
@@ -325,6 +473,8 @@ def live(folder, package, *, original=False, broken_mix=False, double_mix=False,
     harness = harness.replace('NATIVE_STUBS', stubs).replace('VOICE_WRAPPERS', wrappers)
     harness = harness.replace('void diag_event(const char *fmt,...) { (void)fmt; }',
         'void diag_event(const char *fmt,...) { va_list args; va_start(args,fmt); vprintf(fmt,args); putchar(10); va_end(args); }')
+    if stock:
+        harness = stock_controller(harness)
     if harness_transform is not None:
         harness=harness_transform(harness)
     (folder/'harness.c').write_text(harness)
@@ -550,8 +700,9 @@ void oracle_gain(const float *input,float *original,float *adapted) {
 def catalog_proof(folder, source):
     """Exercise real conversion/admission with a disposable test trust root.
 
-    This proves the Python/native boundary without installing approvals in the
-    checkout; shipped approval generation remains a separate release check.
+    Packaged pins come from the exported payload under Setup's locked interpreter, so the
+    private checkout cannot match them; this proves the Python/native boundary without
+    installing approvals in the checkout.
     """
     from setup_kit import car_catalog as catalog, car_import, car_selection
     before=next(r for r in car_selection.load() if r['origin']['folder']=='VEYRON')
@@ -559,11 +710,12 @@ def catalog_proof(folder, source):
     engine=car_import.CarImporter(folder/'catalog',folder/'work')
     plan=engine.plan(source,mw_pc=mw,cars=[car_selection.spec(before)],measure=True)
     after=plan['cars'][0]['contract']
-    assert after['outputs']['AUDIO.BIN']['sha256']=='5fef0aea88488249d4d0064343686fb2f0c586049c4bdc6dfbd2475f1d9b0ada'
-    assert {k:v for k,v in after['outputs'].items() if k!='AUDIO.BIN'} == {k:v for k,v in before['outputs'].items() if k!='AUDIO.BIN'}
-    names={n.upper() for n in ps.resource_paths((source/'GLOBAL/ATTRIBUTES.BIN').read_bytes(),'VEYRON',
-                     (p.relative_to(source).as_posix() for p in (source/'SOUND/ENGINE').iterdir()))}
-    assert {n for n in after['inputs']['source'] if n.startswith('SOUND/ENGINE/')}==names
+    assert before['inputs']['source']==after['inputs']['source']
+    assert before['outputs']==after['outputs']
+    assert {n for n in after['inputs']['source'] if n.startswith('SOUND/')}=={
+        'SOUND/ENGINE/CAR_106-ENGINE.TMX', 'SOUND/ENGINE/CAR_126-EXHAUST.TMX',
+        'SOUND/ENGINE/SWTN_CAR_068.ABK', 'SOUND/SHIFTING/GEAR_MED_BASE.ABK',
+    }
     rows=car_selection.load()
     rows=[after if r['slot']==before['slot'] and r['origin']==before['origin'] else r for r in rows]
     doc=json.loads(catalog.packaged_policy().data)
@@ -593,10 +745,11 @@ int main(int argc,char **argv) {
     if(n<0) { fprintf(stderr,"%s\n",car_catalog_error()); return 1; }
     assert(n==1 && car_catalog_count()==1);
     const CarCatalogSlot *s=car_catalog_get(0); assert(s && !strcmp(s->source_folder,"VEYRON"));
-    assert(s->outputs[CAR_CATALOG_AUDIO].present && s->outputs[CAR_CATALOG_AUDIO].version==5);
+    assert(s->outputs[CAR_CATALOG_AUDIO].present && s->outputs[CAR_CATALOG_AUDIO].version==9);
     FILE *f=car_catalog_open_sidecar(s->slot,CAR_CATALOG_AUDIO); assert(f);
-    unsigned char h[8]; assert(fread(h,1,8,f)==8 && !memcmp(h,"A7CA\5\0\0\0",8)); fclose(f);
-    puts("native Veyron AUDIO.BIN admission 1/1, version 5"); return 0;
+    unsigned char h[8]; const unsigned char expected[]={'A','7','C','A',9,0,0,0};
+    assert(fread(h,1,sizeof h,f)==sizeof h && !memcmp(h,expected,sizeof h)); fclose(f);
+    puts("native Veyron AUDIO.BIN admission 1/1, version 9"); return 0;
 }
 ''')
     original=(ROOT/'runtime/car_catalog.c').read_text()
@@ -614,11 +767,11 @@ int main(int argc,char **argv) {
         result=subprocess.run([str(folder/'catalog_reader'),str(engine.root)],capture_output=True,text=True,timeout=15)
         assert result.returncode==(1 if broken else 0),result.stderr[-3000:]
         print('original Carbon-only catalog admission 0/1 (exit 1)' if broken else result.stdout.strip())
-    print('Veyron converter: original non-audio hashes unchanged; exact two-resource closure')
+    print('Veyron converter: exact four-resource closure under a disposable trust root')
 
 
 def player_expectations(attributes, source):
-    """Independent roster and typed NG refs, without adapter admission/description."""
+    """Independent roster, typed NG refs and shift bank field."""
     from setup_kit.car_convert import hash32
     from setup_kit.ps_attrib import pvehicle_key
     rows=json.loads((ROOT/'tools/setup_kit/car_selections.json').read_text())
@@ -626,7 +779,8 @@ def player_expectations(attributes, source):
     assert len(cars)==31 and len(set(cars))==31
     attrib=car_audio.AudioAttributes(attributes)
     files={p.name.casefold():p for p in (source/'SOUND/ENGINE').iterdir() if p.is_file()}
-    expected={}
+    shift_files={p.name.casefold():p for p in (source/'SOUND/SHIFTING').iterdir() if p.is_file()}
+    expected,sweeteners,shifts={},{},{}
     for car in cars:
         vehicle=attrib.field(hash32('pvehicle'),pvehicle_key(attrib,car),hash32('vehicle'))['values'][0]
         audio=attrib.field(int(vehicle['class'],16),int(vehicle['key'],16),hash32('CARAUDIO'))['values'][0]
@@ -637,8 +791,17 @@ def player_expectations(attributes, source):
             name=attrib.field(0x6d483f8f,int(ref['key'],16),0x0eb1c9d2)['values'][0]['text']
             layers.append(files[name.casefold()])
         expected[car]=layers
+        bank=attrib.field(0x6d483f8f,int(ref['key'],16),0xa7468316)['values'][0]['text']
+        sweeteners[car]=files[bank.casefold()]
+        field=attrib.field(int(audio['class'],16),int(audio['key'],16),0x364efa6a)
+        name=field['values'][0]['text'] if field and field['values'] else None
+        if name:
+            shifts[car]=shift_files[name.casefold()]
     assert [p.name.lower() for p in expected['MCLARENF1']]==['car_047-engine.tmx','car_063-exhaust.tmx']
-    return attrib,files,expected
+    assert len(sweeteners)==31 and len(set(sweeteners.values()))==20
+    assert set(cars)-shifts.keys()=={'GTO65','MUSTANG03'} and len(set(shifts.values()))==3
+    assert shifts['VEYRON'].name.casefold()=='gear_med_base.abk'
+    return attrib,files,expected,sweeteners,shifts
 
 
 def legacy_description(attrib, car):
@@ -656,25 +819,44 @@ def legacy_description(attrib, car):
     return dict(layers=layers)
 
 
-def legacy_v4(attributes, resources):
-    """Retain the exact released v4 closure and RPM attributes as a fixture."""
+def primary_package(car, resources, paths, *, version=5):
+    """Rebuild primary-only v5 and the released Veyron v4 wire fixtures."""
     from setup_kit import car_audio_codec as codec
     rows=[]
     for path,data in sorted(resources.items()):
         sounds=[t['sound'] for t in ps.tmx(data)['tracks'] if t['sound']] if path.endswith('.TMX') else []
         rows.append((path,data,sounds))
     indices={p:i for i,(p,_,_) in enumerate(rows)}
-    payload=bytearray(struct.pack('<2I4f',indices['SOUND/ENGINE/CAR_068-ENGINE.TMX'],
-        indices['SOUND/ENGINE/CAR_062-EXHAUST.TMX'],900,6683,1056,8732))+bytes.fromhex(ps.ATTRIBUTES)
+    bounds=(900,6683,1056,8732) if version==4 else [v for p in paths for v in ps.tmx(resources[p])['rpm']]
+    payload=bytearray(struct.pack('<2I4f',*(indices[p] for p in paths),*bounds))+bytes.fromhex(ps.ATTRIBUTES[0])
     for path,data,sounds in rows:
         payload+=struct.pack('<4I',3 if path.endswith('.TMX') else 2,len(data),0,len(sounds))
         payload+=hashlib.sha256(data).digest()+data
         for sound in sounds:
             pcm=codec.decode_sound(sound).pcm
-            payload+=struct.pack('<4I',sound.frames,sound.rate,sound.loop_start+1,len(pcm))+pcm
-    result=car_audio_pack.HEADER.pack(b'A7CA',4,68+len(payload),4,1,b'veyron'.ljust(16,b'\0'),hashlib.sha256(payload).digest())+payload
-    assert hashlib.sha256(result).hexdigest()=='471356c3aa5a0ba5c561c887ed61db3ca031388d22ff86d51faf6bd98c1925a7'
-    return result
+            payload+=struct.pack('<4I',sound.frames,sound.rate,
+                                 0 if sound.loop_start is None else sound.loop_start+1,len(pcm))+pcm
+    return car_audio_pack.HEADER.pack(b'A7CA',version,68+len(payload),len(rows),1,
+        car.lower().encode().ljust(16,b'\0'),hashlib.sha256(payload).digest())+payload
+
+
+def without_shift(package, *, version):
+    """Project v9 to the v8 wire or emulate an absent bank on the v9 wire."""
+    header=car_audio_pack.HEADER
+    magic,original,_,count,layout,name,_=header.unpack_from(package)
+    assert original==9 and count in (3,4)
+    gear_at=header.size+60
+    gear,=struct.unpack_from('<I',package,gear_at)
+    assert gear==(3 if count==4 else 0xffffffff)
+    start=end=gear_at+4
+    # Sorted SOUND/ENGINE resources precede the optional SOUND/SHIFTING bank.
+    for _ in range(3):
+        _,size,plan,samples=struct.unpack_from('<4I',package,end)
+        end+=48+size+plan
+        for _ in range(samples):
+            end+=16+struct.unpack_from('<I',package,end+12)[0]
+    payload=package[header.size:gear_at]+(b'\xff'*4 if version==9 else b'')+package[start:end]
+    return header.pack(magic,version,header.size+len(payload),3,layout,name,hashlib.sha256(payload).digest())+payload
 
 
 def private():
@@ -685,11 +867,14 @@ def private():
     if not all(p.is_file() for p in required):
         print('SKIP private ProStreet/native synthesis inputs absent'); return False
     attributes=(source/'GLOBAL/ATTRIBUTES.BIN').read_bytes()
-    attrib,files,expected=player_expectations(attributes,source)
-    resources={f'SOUND/ENGINE/{p.name.upper()}':p.read_bytes() for paths in expected.values() for p in paths}
-    assert len(resources)==42
+    attrib,files,expected,sweeteners,shifts=player_expectations(attributes,source)
+    primary={f'SOUND/ENGINE/{p.name.upper()}':p.read_bytes() for paths in expected.values() for p in paths}
+    secondary={f'SOUND/ENGINE/{p.name.upper()}':p.read_bytes() for p in set(sweeteners.values())}
+    assert len(primary)==42
+    shift_resources={f'SOUND/SHIFTING/{p.name.upper()}':p.read_bytes() for p in set(shifts.values())}
+    resources=primary|secondary|shift_resources
     counts=set();gin_rates=set();snr_rates=set();curves=set();empty=False
-    for data in resources.values():
+    for data in primary.values():
         plan=ps.tmx(data);counts.add(len(plan['tracks']))
         curves.update(c['curve'] for c in plan['controls'])
         for b in plan['bins']:
@@ -704,34 +889,89 @@ def private():
           'GIN rates',sorted(gin_rates),'SNR rates',sorted(snr_rates),'empty bins',empty)
     with tempfile.TemporaryDirectory(prefix='prostreet-audio-') as work:
         folder=Path(work).resolve()
-        gain_oracle(folder,(source/'nfs.exe').read_bytes(),resources)
-        pins={};manifest=[];control=[]
+        gain_oracle(folder,(source/'nfs.exe').read_bytes(),primary)
+        pins={};manifest=[];v8=[];legacy=[];control=[]
         for car,paths in expected.items():
+            layer_paths=[f'SOUND/ENGINE/{p.name.upper()}' for p in paths]
+            bank=f'SOUND/ENGINE/{sweeteners[car].name.upper()}'
+            gear=f'SOUND/SHIFTING/{shifts[car].name.upper()}' if car in shifts else None
             selected=ps.resource_paths(attributes,car,resources)
             actual={p:resources[p] for p in selected}
-            assert set(selected)=={f'SOUND/ENGINE/{p.name.upper()}' for p in paths}
+            assert set(selected)=={*layer_paths,bank}|({gear} if gear else set())
             for missing in selected:
                 with unittest.TestCase().assertRaises(ValueError):
                     ps.build(attributes,car,{p:b for p,b in actual.items() if p!=missing})
+            if car=='VEYRON':
+                data=actual[bank]
+                assert hashlib.sha256(data).hexdigest()=='8e70a0d06361512dd3db2fa0e9e6fae0a205e00b995e0401071a562cc26adb04'
+                assert data[0x18cc:0x18d8].hex()=='00003c0001000000ffffffff'
+                assert data[0x18e4:0x18f0].hex()=='ffff00000000000000000000'
+                assert data[0x1b8c:0x1b94].hex()=='0400ac440000142f'
+                changed=bytearray(data); changed[0x18d0]=0
+                with unittest.TestCase().assertRaisesRegex(ValueError,'source selector sample identity'):
+                    ps.build(attributes,car,dict(actual)|{bank:bytes(changed)})
+                print('rejected Veyron selector control at 0x18d0: 01 -> 00')
             package=ps.build(attributes,car,actual)
+            if car=='VEYRON':
+                directory_package=car_audio_pack.from_directory(attributes,car,source,Path.read_bytes,game='prostreet')
+                assert directory_package==package
             path=folder/(car+'.bin');path.write_bytes(package)
             identities=' '.join(hashlib.sha256(p.read_bytes()).hexdigest() for p in paths)
-            manifest.append(f'{car.lower()} {path} {identities}\n')
+            swtn=hashlib.sha256(actual[bank]).hexdigest()
+            shift=hashlib.sha256(actual[gear]).hexdigest() if gear else '-'
+            manifest.append(f'{car.lower()} {path} 9 {identities} {swtn} {shift}\n')
+            if car=='VEYRON':
+                stripped=without_shift(package,version=9)
+                stripped_path=folder/'veyron-no-shift.bin';stripped_path.write_bytes(stripped)
+                stripped_row=manifest[-1].replace(str(path),str(stripped_path))
+                veyron_pin=hashlib.sha256(package).hexdigest()
+            path=folder/(car+'-v8.bin')
+            path.write_bytes(without_shift(package,version=8))
+            v8.append(f'{car.lower()} {path} 8 {identities} {swtn} -\n')
+            path=folder/(car+'-v5.bin')
+            path.write_bytes(primary_package(car,{p:primary[p] for p in layer_paths},layer_paths))
+            legacy.append(f'{car.lower()} {path} 5 {identities} - -\n')
             broken=legacy_description(attrib,car)
-            old={p:files[p.split('/')[-1].casefold()].read_bytes() for e in broken['layers'] for p in e['paths']}
-            with mock.patch.object(ps,'describe',return_value=broken):
-                package=ps.build(attributes,car,old)
+            legacy_paths=[e['paths'][0] for e in broken['layers']]
+            old={p:files[p.split('/')[-1].casefold()].read_bytes() for p in legacy_paths}
+            package=primary_package(car,old,legacy_paths)
             path=folder/(car+'-legacy.bin');path.write_bytes(package)
             pins[car.lower()]=hashlib.sha256(package).hexdigest()
-            control.append(f'{car.lower()} {path} {identities}\n')
+            control.append(f'{car.lower()} {path} 5 {identities} - -\n')
         (folder/'stock.txt').write_text(''.join(manifest));(folder/'control.txt').write_text(''.join(control))
+        (folder/'v5.txt').write_text(''.join(legacy))
+        (folder/'v8.txt').write_text(''.join(v8))
         (folder/'control_pins.json').write_text(json.dumps(pins))
-        live(folder,folder/'stock.txt',stock=True)
+        for name,count in (('stock.txt',31),('v8.txt',31),('v5.txt',0)):
+            output=live(folder,folder/name,stock=True)
+            assert f'stock SWTN selections: {count}/31' in output
+            if name=='stock.txt':
+                assert 'stock shift selections: 29/29; donor fallbacks: 2/2' in output
+                assert 'Veyron stock upshift: slot 2, 32000 Hz' in output
+            else:
+                assert 'stock shift selections: 0/0; donor fallbacks: 31/31' in output
+        stripped_manifest=folder/'stripped.txt'
+        stripped_manifest.write_text(''.join(stripped_row if row.startswith('veyron ') else row for row in manifest))
+        implementation=(ROOT/'runtime/car_audio.c').read_text()
+        assert implementation.count(veyron_pin)==1
+        implementation=implementation.replace(veyron_pin,hashlib.sha256(stripped).hexdigest())
+
+        def rejected(result):
+            assert result.returncode==1, result.stderr[-3000:]
+            assert 'stock shift selections: 28/29; donor fallbacks: 2/2' in result.stdout
+            assert 'Veyron stock upshift:' not in result.stdout
+            print('stripped Veyron shift resource: 28/29 selections (exit 1)')
+
+        live(folder,stripped_manifest,stock=True,implementation=implementation,check=rejected)
+        print('Veyron SWTN release: slot 0 at 44100 Hz; engage: slot 1; null row: 0 voices')
         live(folder,folder/'control.txt',stock=True,control=True)
         # Every released v4 byte and its original lifecycle/mix regressions stay checked.
         old={f'SOUND/ENGINE/{n}':files[n.lower()].read_bytes() for n in
              ('CAR_068-ENGINE.TMX','CAR_062-EXHAUST.TMX','SWTN_CAR_068.ABK','SWTN_CAR_062.ABK')}
-        path=folder/'v4.bin';path.write_bytes(legacy_v4(attributes,old))
+        path=folder/'v4.bin'
+        data=primary_package('veyron',old,['SOUND/ENGINE/CAR_068-ENGINE.TMX','SOUND/ENGINE/CAR_062-EXHAUST.TMX'],version=4)
+        assert hashlib.sha256(data).hexdigest()=='471356c3aa5a0ba5c561c887ed61db3ca031388d22ff86d51faf6bd98c1925a7'
+        path.write_bytes(data)
         gain_oracle(folder,(source/'nfs.exe').read_bytes(),old)
         for options in (dict(original=True),dict(broken_mix=True),dict(double_mix=True),dict(broken_rpm=True),{}):
             live(folder,path,**options)

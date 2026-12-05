@@ -3,11 +3,16 @@
 #include "sign_diag.h"
 #include "brightness.h"
 #include "rt_scene.h"
+#include "rt_bounce.h"
+#include "rt_vehicles.h"
+#include "rt_world.h"
 #include "hdr_output.h"
+#include "hdrclip.h"
 #import <Cocoa/Cocoa.h>
 #include "settings.h"
 #include "framecap.h"
 #include "cliprec.h"
+#include "rt_native.h"
 #include <stdatomic.h>
 #include <errno.h>
 #include <time.h>
@@ -57,6 +62,59 @@ static pthread_mutex_t presentation_mu = PTHREAD_MUTEX_INITIALIZER;
 static RenderPresentation presentation;
 static double last_presented;
 static double gpu_average;              // seconds; completion-thread EMA, only used by opt-in adaptive scheduling
+#if NFS_GAME == NFS_GAME_MW
+// The loop starts recording against an estimate of when the last submitted frame will finish.
+// The upload fence still bounds the number of live frames independently of this estimate.
+static int tree_pace_next;
+static uint64_t tree_pace_start;       // game thread, after both loop waits
+static uint64_t tree_cpu_serial, tree_cpu_ns;  // these and the GPU samples are protected by done_mu
+static uint64_t tree_gpu_serial, tree_gpu_end, tree_gpu_ns;
+
+static int tree_pace_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *control = diag_on ? getenv("BOOT_DIAG_TREE_PACING") : NULL;
+        enabled = !control || strcmp(control, "queued") != 0;
+    }
+    return enabled;
+}
+
+static uint64_t tree_pace_average(uint64_t previous, uint64_t sample) {
+    return previous ? (3 * previous + sample) / 4 : sample;
+}
+
+int render_frame_pace_deadline(uint64_t *deadline) {
+    *deadline = 0;
+    if (!tree_pace_next) return 0;
+    uint64_t submitted = frame_serial - 1;
+    pthread_mutex_lock(&done_mu);
+    if (tree_gpu_serial && tree_gpu_serial < submitted && submitted - tree_gpu_serial <= 2 &&
+        tree_cpu_serial && tree_cpu_serial >= submitted - 1) {
+        uint64_t finish = tree_gpu_end + (submitted - tree_gpu_serial) * tree_gpu_ns;
+        // Leave 2.25 ms of overlap even when recording happens to be faster than the GPU.
+        uint64_t lead = MAX(tree_cpu_ns, tree_gpu_ns) + 2250000;
+        if (finish > lead) *deadline = finish - lead;
+    }
+    pthread_mutex_unlock(&done_mu);
+    return 1;
+}
+
+void render_frame_pace_started(uint64_t acquired) {
+    tree_pace_start = acquired;
+}
+
+static void tree_pace_submitted(uint64_t serial, uint64_t start) {
+    uint64_t elapsed = host_ticks() - start;
+    if (elapsed > 50000000) return;      // skip loads and diagnostic pauses
+    pthread_mutex_lock(&done_mu);
+    if (serial > tree_cpu_serial) {
+        uint64_t previous = serial == tree_cpu_serial + 1 ? tree_cpu_ns : 0;
+        tree_cpu_ns = MAX(elapsed, tree_pace_average(previous, elapsed));  // react immediately to slower recording
+        tree_cpu_serial = serial;
+    }
+    pthread_mutex_unlock(&done_mu);
+}
+#endif
 static double next_display;
 void render_presentation_changed(void) { next_display = 0; }
 // Called on the game thread. This is presentation policy, never a sim clock.
@@ -162,8 +220,6 @@ static void png_after(id<MTLCommandBuffer> cb, id<MTLBuffer> buf, const char *pa
         (void)b;
         dispatch_async(png_q, ^{
             diag_png(p, buf.contents, w, h, w * 4, 0);
-            void report_shot_ready(const char *path);
-            report_shot_ready(p);
             free(p);
             if (bounded) dispatch_semaphore_signal(png_slots);
         });
@@ -294,6 +350,10 @@ static void hdr_output_frame_boundary(void) {
     __block float h=1;
     void (^sample)(void)=^{ h=(float)hdr_output_screen().maximumExtendedDynamicRangeColorComponentValue; };
     if(NSThread.isMainThread)sample();else dispatch_sync(dispatch_get_main_queue(),sample);
+    // NFS_TEST_HDR_HEADROOM=<x>: a background test window never gets EDR headroom from the screen; force the composition path.
+    static float forced=-1;
+    if(forced<0){const char *e=getenv("NFS_TEST_HDR_HEADROOM");forced=e?(float)atof(e):0;}
+    if(forced>1)h=forced;
     // Poll the actual window.screen every frame: moves, HDR mode changes and
     // wake need no asynchronous notification that could mutate a world frame.
     // Transport stays linear/16F for this renderer's lifetime. H<=1 uses the
@@ -472,6 +532,16 @@ static int present_copy(void) {
         blackbox_render_host(frame_serial, BB_HOST_HDR);
         if(!hdr_present_tex || !hdr_output_blit(cmd,backbuffer_tex,hdr_present_tex,0,present_graded))return 0;
     } else if (present_graded) gamma_blit();
+#if NFS_GAME == NFS_GAME_MW
+    else if (!hdr_output_on && !float_scene_on && bb_rt.ms.sampleCount == 2 &&
+             backbuffer_tex.pixelFormat == MTLPixelFormatBGRA8Unorm &&
+             backbuffer_tex.width == 3840 && backbuffer_tex.height == 2160 &&
+             present_tex.width == 3840 && present_tex.height == 2160 &&
+             render_mw_world_resolve_enabled()) {
+        presenting = 1;
+        return 2;
+    }
+#endif
     else {
         blackbox_render_host(frame_serial, BB_HOST_COPY);
         id<MTLBlitCommandEncoder> b = gpt_blit(cmd, "blit present copy");
@@ -575,6 +645,10 @@ static void present_show(PresentTiming timing) {
 
 void render_present(void) {
     if (!mtl) return;
+#if NFS_GAME == NFS_GAME_PRIVATE
+    // A partial frame can reach Present without the native HUD target bind.
+    render_float_scene_final(1);
+#endif
     frame_pool_cycle();
     PresentTiming timing = present_timing_begin(frame_serial);
     if (bb_rt.ms && (probe_sig & PROBE_MSAA)) bb_rt.stale = resolve_magenta = 1;   // BOOT_DIAG_PROBE msaa (probe.m)
@@ -583,7 +657,8 @@ void render_present(void) {
     end_pass();
     ensure_cmd();
     void probe_present(id<MTLCommandBuffer> cb, id<MTLTexture> shown);
-    if (rt_scene_enabled()) rt_scene_flush(cmd);
+    if (rt_scene_enabled() || rt_world_enabled() || rt_vehicles_enabled()) rt_scene_flush(cmd);
+    if (rt_bounce_enabled()) rt_bounce_present(cmd);
     probe_present(cmd, backbuffer_tex);   // BOOT_DIAG_PROBE: what is shown, captured (probe.m)
     int show = present_copy();
     if (!show) blackbox_render_present(frame_serial, BB_PRESENT_SUPPRESSED, 0, 0, 0, 0);
@@ -611,14 +686,29 @@ void render_present(void) {
     detail_ab_shot(shot_path, sizeof shot_path);
     int envcube_ab_shot(char *path, size_t n);
     envcube_ab_shot(shot_path, sizeof shot_path);
-    int report_shot(char *path, size_t n);                                    // report.m: a capture requested by this report save
-    report_shot(shot_path, sizeof shot_path);
-    int due = shot_path[0] ? 0 : diag_shot_due(dev.frames);
+    uint64_t report_generation = shot_path[0] ? 0 : report_shot();
+    int due = (shot_path[0] || report_generation) ? 0 : diag_shot_due(dev.frames);
     if (due) snprintf(shot_path, sizeof shot_path, "%s/frame_%05llu.%s", diag_dir, (unsigned long long)dev.frames, due == 2 ? "png" : "jpg");
     if (due == 2) { postfx_ab_shot(shot_path, sizeof shot_path); carpaint_ab_shot(shot_path, sizeof shot_path); } // full-size front-end A/B sets
-    if (shot_path[0]) {
-        id<MTLTexture> shot_src = hdr_shot_source(cmd, show); // SDR bytes for BOOT_DIAG and F10 reports
+#if NFS_GAME == NFS_GAME_MW
+    if (diag_on && (strstr(shot_path, "_treeproofexact.png") || strstr(shot_path, "_treeproofbreak.png") ||
+                    strstr(shot_path, "_worldproof.png"))) {
+        NSString *prefix = [@(shot_path) stringByDeletingPathExtension];
+        uint32_t w = (uint32_t)backbuffer_tex.width, h = (uint32_t)backbuffer_tex.height;
+        rt_frame_comparison(cmd, backbuffer_tex, ^(NSArray<id<MTLBuffer>> *captures, uint32_t pitch) {
+            NSArray<NSString *> *labels = @[@"A0", @"A1", @"B", @"A2"];
+            for (NSUInteger i = 0; i < labels.count; ++i) {
+                NSString *file = [NSString stringWithFormat:@"%@_%@.png", prefix, labels[i]];
+                diag_png(file.fileSystemRepresentation, captures[i].contents, w, h, pitch, 0);
+            }
+        });
+    }
+#endif
+    if (shot_path[0] || report_generation) {
         shot = [mtl newBufferWithLength:backbuffer_tex.width * backbuffer_tex.height * 4 options:MTLResourceStorageModeShared];
+    }
+    if (shot) {
+        id<MTLTexture> shot_src = hdr_shot_source(cmd, show); // SDR bytes for BOOT_DIAG and F10 reports
         id<MTLBlitCommandEncoder> b = gpt_blit(cmd, "blit diag shot");
         [b copyFromTexture:shot_src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                 sourceSize:MTLSizeMake(backbuffer_tex.width, backbuffer_tex.height, 1) toBuffer:shot destinationOffset:0
@@ -663,8 +753,27 @@ void render_present(void) {
         }
     }
     if (diag_on && sign_diag_on && sign_diag_active()) sign_diag_present(cmd, hdr_shot_source(cmd, show));
-    if (shot) png_after(cmd, shot, shot_path, (uint32_t)backbuffer_tex.width, (uint32_t)backbuffer_tex.height, 1);
+    if (report_generation) {
+        uint32_t w = (uint32_t)backbuffer_tex.width, h = (uint32_t)backbuffer_tex.height;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> b) {
+            if (b.status != MTLCommandBufferStatusCompleted || !shot) {
+                report_shot_ready(report_generation, nil);
+                return;
+            }
+            report_shot_ready(report_generation, ^int(const char *path) {
+                return diag_png(path, shot.contents, w, h, w * 4, 0);
+            });
+        }];
+    } else if (shot) png_after(cmd, shot, shot_path, (uint32_t)backbuffer_tex.width, (uint32_t)backbuffer_tex.height, 1);
     uint64_t serial = frame_serial;
+#if NFS_GAME == NFS_GAME_MW
+    int batched = render_tree_depth_batched(serial);
+    int pace = batched && tree_pace_enabled();
+    uint64_t pace_start = tree_pace_start;
+    tree_pace_next = pace;
+    tree_pace_start = 0;
+    if (diag_on) render_tree_samples_submit(cmd, serial);
+#endif
     gpt_frame(cmd, serial);
     gpt_phase = "game";
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> b) {
@@ -687,11 +796,23 @@ void render_present(void) {
             hdr_output_error("frame-command-buffer", b.error);
         }
         pthread_mutex_lock(&done_mu);
+#if NFS_GAME == NFS_GAME_MW
+        if (pace && serial > tree_gpu_serial && gpu_time > 0 && gpu_time < .05) {
+            uint64_t previous = serial == tree_gpu_serial + 1 ? tree_gpu_ns : 0;
+            uint64_t duration = (uint64_t)(gpu_time * 1e9);
+            tree_gpu_ns = MIN(duration, tree_pace_average(previous, duration));  // react immediately to faster completion
+            tree_gpu_end = (uint64_t)(b.GPUEndTime * 1e9);
+            tree_gpu_serial = serial;
+        }
+#endif
         if (serial > done_serial) __atomic_store_n(&done_serial, serial, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&done_cv);
         pthread_mutex_unlock(&done_mu);
     }];
     [cmd commit];
+#if NFS_GAME == NFS_GAME_MW
+    if (pace && pace_start) rt_after_commit(cmd, ^{ tree_pace_submitted(serial, pace_start); });
+#endif
     if (blackbox_enabled()) rt_after_commit(cmd, ^{
         blackbox_render_present(serial, BB_RENDER_SUBMIT, 0, 0, 0, 0);
     });
@@ -700,21 +821,35 @@ void render_present(void) {
                    (unsigned long long)timing.frame, host_ticks() / 1e9);
     });
     if (diag_on && sign_diag_on && sign_diag_active()) sign_diag_finish_present(cmd);
+#if NFS_GAME == NFS_GAME_MW
+    if (show == 2) {
+        // The presenter retains the finished resolve. Its previous texture
+        // becomes the next resolve target, in command-queue order.
+        id<MTLTexture> spare = present_tex;
+        present_tex = backbuffer_tex;
+        bb_rt.tex = backbuffer_tex = spare;
+        bb_rt.stale = 1;
+    }
+#endif
     if (show) present_show(timing);
     cmd = nil;
     render_float_scene_present_end();
     hdr_output_frame_boundary();             // latch display state for the next complete frame
-    // One frame in flight: wait for the previous frame, not this one. The upload ring of the next frame was last
-    // used two frames ago, so it is free.
+    uint64_t fence = serial - 1;
+#if NFS_GAME == NFS_GAME_MW
+    // With the foliage depth batch, recording and GPU work can take about the same time. Let the
+    // recorder start the next frame while the previous one completes, before the GPU runs out of work.
+    // There are three upload buffers, so the recorder must still wait for the one it will reuse.
+    if (fence && batched) --fence;
+#endif
     uint64_t w0 = host_ticks();
-    // The frame/encoders are closed and committed, cmd is nil, and serial is a host value. Move on to the next frame
-    // (its ring was freed by the previous present's wait) before unlocking, so a D3D call from another guest thread
-    // during the wait never writes into the ring the GPU may still be reading.
+    // Advance the frame before releasing the GIL. If another guest thread starts drawing during the wait,
+    // the first allocation from the next upload buffer checks its previous frame's fence.
     ++frame_serial;
-    ring_idx = (ring_idx + 1) % 3;
+    ring_idx = (ring_idx + 1) % UPLOAD_RING_COUNT;
     ring_off = 0;
     gil_release();
-    wait_serial(serial - 1);
+    wait_serial(fence);
     uint64_t woke = host_ticks();
     gil_acquire();
     uint64_t acquired = host_ticks();

@@ -15,7 +15,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOTS = ('runtime', 'host', 'media', 'recomp')
-START = re.compile(r'^\s*(?:(?:clang(?:\+\+)?|gcc|g\+\+|cc|c\+\+|\$[A-Za-z_]\w*)\s|[A-Za-z_]\w*=)')
+START = re.compile(r'^\s*(?:(?:clang(?:\+\+)?|gcc|g\+\+|cc|c\+\+|\$[A-Za-z_]\w*|exec "\$TOOLS_PY")\s|[A-Za-z_]\w*=)')
 FILE = re.compile(r'[^\s=]+\.(?:c|m|mm|cpp|a)$')
 # These driver options consume the next token when their value is separate.
 # Attached values are excluded along with every other option token below.
@@ -105,6 +105,8 @@ def main():
     assert findings('clang -I vendor/generated.c \\\n    one.c two.c\n') == [(2, 2)]
     assert findings('clang -I vendor/generated.c main.c\nclang one.c two.c\n') == [(2, 2)]
     assert findings('# clang a.c b.c\nsed s/a.c/b.c/ in.c > out.c\n') == []
+    driver = 'exec "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-build boot fixture \\\n'
+    assert findings(driver + '    -- \\\n    one.c two.c\n') == [(3, 2)]
     paths = [Path(arg) for arg in sys.argv[1:]] or scripts()
     assert paths, 'no build scripts found'
     failures = [(str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p), line, count)

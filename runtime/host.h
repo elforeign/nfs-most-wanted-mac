@@ -70,6 +70,8 @@ void diag_idle(int idle);
 void diag_call_ring(const char *name, int nargs, const uint32_t *args, uint32_t ret, uint32_t ra);   // a call, formatted lazily
 void diag_report(const char *file, const char *why);
 void diag_frame(uint64_t frame, uint64_t draws);
+// Most Wanted, game thread: drain strict Present interval counts through this frame since the last perf.tsv row.
+void diag_take_present_hitches(uint64_t *over_12_5_ms, uint64_t *over_16_7_ms);
 int diag_shot_due(uint64_t frame);
 void diag_shot_request(uint64_t frame);  // a full-size shot of that frame (test switches)
 int diag_frame_wanted(uint64_t frame, const char *list_env);
@@ -202,12 +204,13 @@ void feedback_last_levels(float *heavy, float *light);   // feedback.c: the moto
 int x360_shadow_map_size(void);         // x360.m: the shadow map's size when shadows are on
 int user32_window_occluded(void);
 double render_gpu_wall_ms(void);       // render_present.m: mean kernelStart..GPUEnd of the command buffers since the last call (perf.tsv gpu_wall)
-void diag_png(const char *path, const void *bgra, uint32_t w, uint32_t h, uint32_t pitch, int keep_alpha);
+int diag_png(const char *path, const void *bgra, uint32_t w, uint32_t h, uint32_t pitch, int keep_alpha);
 void threads_set_main_cpu(Cpu *c);
 
 // Screen-reach probe (probe.m, BOOT_DIAG_PROBE): the feature whose signature this pass draws, and what each reports
 enum { PROBE_POSTFX = 1, PROBE_MSAA = 2, PROBE_HDTEX = 4, PROBE_SHADOWS = 8, PROBE_CARPAINT = 16, PROBE_MIRROR = 32, PROBE_RAINDROPS = 64, PROBE_ROADREFL = 128, PROBE_RIPPLES = 256, PROBE_GRASS = 512 };
 extern int probe_sig;
+int probe_shadows_raster(void);
 int probe_mirror_ab(void);              // BOOT_DIAG_MIRROR_AB: 1 = mirror at exposure 1.4 this pass, 2 = untreated, else 0
 void probe_applied(int bit, int n);     // the feature drew its signature (n times) in this pass
 void probe_tint(uint32_t fmt, uint8_t *level, size_t size, int bgra32);   // hdtex: a level's colour made magenta

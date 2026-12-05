@@ -108,6 +108,7 @@ static struct { void *pc, *start; } sess_pc[SESS_PCS];
 static ProfFn sess_fn[SESS_FNS];
 static uint64_t sess_samples, sess_idle, sess_missed, sess_t0, sess_written;
 static pthread_mutex_t sess_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t sess_file_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t prof_hash(void *p) { uint64_t v = (uint64_t)(uintptr_t)p; v ^= v >> 33; v *= 0xff51afd7ed558ccdull; return (uint32_t)(v >> 32); }
 static void *sess_start_of(void *pc) {
     for (uint32_t h = prof_hash(pc) % SESS_PCS, k = 0; k < 64; ++k, h = (h + 1) % SESS_PCS) {
@@ -145,29 +146,25 @@ static void sess_add(void *const *pcs, int depth) {
     pthread_mutex_unlock(&sess_mu);
 }
 static int sess_period_ms(void) {
-    static int ms = -1;
-    if (ms < 0) ms = getenv("BOOT_DIAG_PROFILE_SESSION") ? atoi(getenv("BOOT_DIAG_PROFILE_SESSION")) : 20;
-    return ms;
+    const char *value = getenv("BOOT_DIAG_PROFILE_SESSION");
+    return value ? atoi(value) : 20;
 }
-// Writes <dir>/profile_session.txt (via a temporary file) from the counts so far.
-void diag_profile_session_write(void) {
-    if (!diag_on || !diag_dir || sess_period_ms() <= 0) return;
-    static ProfFn fns[SESS_FNS];
+// Profile reports use their own staged file. Only the copy of the counts needs the sampler's lock.
+static int sess_write(const char *path, int period) {
+    ProfFn fns[SESS_FNS];
     pthread_mutex_lock(&sess_mu);
     int nf = 0;
     for (int k = 0; k < SESS_FNS; ++k) if (sess_fn[k].pc) fns[nf++] = sess_fn[k];
     uint64_t n = sess_samples, idle = __atomic_load_n(&sess_idle, __ATOMIC_RELAXED),
              missed = __atomic_load_n(&sess_missed, __ATOMIC_RELAXED),
              t0 = __atomic_load_n(&sess_t0, __ATOMIC_RELAXED), now = host_ticks();
-    __atomic_store_n(&sess_written, now, __ATOMIC_RELAXED);
-    char path[1024], tmp[1100], nm[256];
-    snprintf(path, sizeof path, "%s/profile_session.txt", diag_dir);
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
-    if (!f) { pthread_mutex_unlock(&sess_mu); return; }
+    pthread_mutex_unlock(&sess_mu);
+    char nm[256];
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
     fprintf(f, "session CPU profile of the game thread: one stack every %d ms while it draws\n"
                "%llu samples over %.0f s up to frame %llu (%llu skipped while idle on purpose, %llu not answered)\n",
-            sess_period_ms(), (unsigned long long)n, t0 && now > t0 ? (now - t0) / 1e9 : 0.0,
+            period, (unsigned long long)n, t0 && now > t0 ? (now - t0) / 1e9 : 0.0,
             (unsigned long long)__atomic_load_n(&frame_now, __ATOMIC_ACQUIRE), (unsigned long long)idle,
             (unsigned long long)missed);
     double div = n ? (double)n : 1.0;
@@ -177,9 +174,26 @@ void diag_profile_session_write(void) {
     qsort(fns, (size_t)nf, sizeof *fns, cmp_self);
     fprintf(f, "\n-- self (innermost function) --\n");
     for (int k = 0; k < nf && k < 60 && fns[k].self; ++k) { prof_name(fns[k].pc, nm, sizeof nm); fprintf(f, "%8d %5.1f%%  %s\n", fns[k].self, 100.0 * fns[k].self / div, nm); }
-    fclose(f);
-    rename(tmp, path);
-    pthread_mutex_unlock(&sess_mu);
+    int ok = !ferror(f);
+    return fclose(f) == 0 && ok;
+}
+int diag_profile_report_write(const char *path) {
+    int period = sess_period_ms();
+    if (!diag_on || !diag_dir || period <= 0) return 0;
+    return sess_write(path, period);
+}
+// Writes <dir>/profile_session.txt (via a temporary file) from the counts so far.
+void diag_profile_session_write(void) {
+    int period = sess_period_ms();
+    if (!diag_on || !diag_dir || period <= 0) return;
+    pthread_mutex_lock(&sess_file_mu);
+    __atomic_store_n(&sess_written, host_ticks(), __ATOMIC_RELAXED);
+    char path[1024], tmp[1100];
+    snprintf(path, sizeof path, "%s/profile_session.txt", diag_dir);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (sess_write(tmp, period)) rename(tmp, path);
+    else unlink(tmp);
+    pthread_mutex_unlock(&sess_file_mu);
 }
 
 // Sleeps ~100 ms in 2 ms steps: samples the game thread while its frame is late (profile_N.txt) and every

@@ -67,6 +67,13 @@ static _Thread_local CarAudioRuntimeInstance *executing;
 static _Thread_local jmp_buf *import_escape;
 static void secondary_destroy(Engine *);
 static int secondary_tick(Cpu *,Engine *);
+enum { PROSTREET_SWTN_VERSION=8, PROSTREET_SHIFT_VERSION=9 };
+static int has_prostreet_swtn(uint32_t version) {
+    return version==PROSTREET_SWTN_VERSION || version==PROSTREET_SHIFT_VERSION;
+}
+static int has_secondary(uint32_t version) {
+    return version==7 || has_prostreet_swtn(version);
+}
 static uint32_t native_call(Cpu *c,uint32_t fn,uint32_t object,int n,const uint32_t *args) {
     Cpu saved=*c; c->ecx=object;
     uint32_t value=call_guest(c,fn,n,args); *c=saved; return value;
@@ -459,6 +466,72 @@ static const struct { const char *car, *sha; } prostreet_packages[] = {
     {"ttn","cae8f8424e354e4d6e976ee2f984830c139f85c34ff86162f1e900ecba243108"},
     {"veyron","5fef0aea88488249d4d0064343686fb2f0c586049c4bdc6dfbd2475f1d9b0ada"},
 };
+static const struct { const char *car, *sha; } prostreet_swtn_packages[] = {
+    {"997gt2","1ceb521d66886eec91047295ebc69a9d98759cf50b78342205bd36efe8310692"},
+    {"997gt3","49fa778049f99f56a4221e53b32aa3829e23cb5a70c762154f28718eaa06490f"},
+    {"bmwm3e92","8303fbda2508fd331461740947333c383e41ef3abb3beb64a4e759e7f2d05bf6"},
+    {"bmwmz4","d3e0f638e418d84ba105f3e657a98e7b0cc6a063f116b44c35f46e84c41fb8d8"},
+    {"civichb","465084b1a7ea3ce229f471bdc5650c96d33d351b2bbe712f76c52cb9ac789f6e"},
+    {"civicsi","d649bccdeb51eef878aa40b8541c08de9f212372d56bea76875a5549f8eea1f3"},
+    {"corvette67","7ec62dc48809b26894969c82bb8d5e8851dc098555c2a5d9e6726c13d2e8ccdc"},
+    {"cosworth","9367e3262a639ca771f98a564f182370ebbba1411fbed8c09b0fe029a334fd58"},
+    {"ctsv","4e4610bfb0772dae59b185c04a2f0f10adf717e1a560267355cf572426cd2319"},
+    {"dbr9","4686fce4ff0312191c2a6d9a43c23485d749a72fa92eb5181b0e7ac62c07083e"},
+    {"focusst","a5c8ef556532b7b859b5c18c00926d1b84e8fefceeac7a84e7e21c85122d37ea"},
+    {"gto65","7be07920525c013ccbc13d9f73608c7c04bad772fefe9effe26e1b32eceaf906"},
+    {"gtrproto","e04287a008faa7c9a44396335a7a300c52375b9e73c28cf08a15c21686141952"},
+    {"integrals","e84e0b62044c3b3a0cf54fece27d2dba3b460f4201d10fb545dd47700e74af0a"},
+    {"integratyper","8f1a3679d04da731f3684ffc8b9e92141448fc104e83a8ddfe6fee0615b12920"},
+    {"is350","9f8fe379cc22be08c3a39ae21625273224249caf5136c9c55b9bfaf4c8a9f20e"},
+    {"lancerevox","5aaf66b64d6f511348509b2ab82580fca96cd365f98309c1972f3c11bcb2660c"},
+    {"leoncupra","664aa1ec60925d14ba1bf4849d2b304db3d595dc64eecb3e2bcf6161838caff4"},
+    {"mclarenf1","015290fbc8a352633b8c163a54fd79b104ababb8bb5292ac3f7b0651d5e68e62"},
+    {"mustang03","b751a81fb9666bcccace394b3905cdc79fdad472e4561fd9c84f4aadd2c0888c"},
+    {"nsx","b8487580d796fd721710b63bfdd042b6fb60fa4737c1bbdafb4474b43e5558b4"},
+    {"rs4","1e64a11107342e0a483b61fa78106983295b828c368f6fc29b0f2923dc81fb00"},
+    {"rsx","0446b451b1badbeb004bfbb7f88925c5a58017c5e2fc7089dc5499a5fc308769"},
+    {"s2000","fd74b7de653651030df15799f67ef54fe410d7043c1d96c90f7bf9e9165dd20d"},
+    {"s3","1148e38f51b3361dfde9342576b806adffccdae71c64848393eabbb7d7f6a8da"},
+    {"s4","46daa34c8d5232f7fc12586df7f0675356565a9ff17a0698c5d2d7db13bb1241"},
+    {"silvia","985efd84b5b1ebafd68bfef61243c7ebe3ef16778986b3ac318c3385bdd66221"},
+    {"skyliner35","3ce15dbf661597e7b0983fe4bcc58233485ddc4eaf5ccda2cd68e989419cf1ff"},
+    {"solsticegxp","b9c5d3b4c425d9ff387d0f285b458070d987658834534e4c23ad39ba614e792c"},
+    {"ttn","23c5a5f1c4aeca58270c8d0ab1d853c48085b11f15628bd5ceb3583ec4853813"},
+    {"veyron","62ff16f235912265c52671e85e6c809a85ce5d271103d7313a65508f12391ee6"},
+};
+static const struct { const char *car, *sha; } prostreet_shift_packages[] = {
+    {"997gt2","bfb409bf119e28b1166513caf70cb1fd4eefc08623be1c74ca577c37f0b0c6cb"},
+    {"997gt3","45bc8002938e77e5f358d5c02b14cb388a0826a8b1426c4f972ed154501eadc2"},
+    {"bmwm3e92","a893c1e5ef32ab4e7853af4ca6df9cb142a62109880d9d2e13d873feb0e468ee"},
+    {"bmwmz4","3895e575e85af991da316f249023fd4d6767d1451f6686326f84ce838de74a17"},
+    {"civichb","721d294803aa88a295418b162a90b97673d7e9fd8302bcc405b494e243965c8a"},
+    {"civicsi","85568e957d4a357e44c4c2bfedc1febdba2db51adb1b2496f91dafeb3b2a4ae4"},
+    {"corvette67","631826b3113046acd0f2c923048092dc0f4b004bbf88ca00574795258dfae444"},
+    {"cosworth","f48b70f743a62de5168a3af810cf6f20dd9ad005b83d4c6860a74f866d7d5e96"},
+    {"ctsv","2af0f98838fea04a56373b831f59888b9c7c943e1c0d2675255185f1bddf1e9d"},
+    {"dbr9","13be0dbb9ab37a755a090a476d6fc8cd3f67075cc2d4ed6ae8a58c56908993dc"},
+    {"focusst","f611bde019da6130a17be5d3f2d317276ced656d7e95105730b5b13807200db2"},
+    {"gto65","5b85a5d222190f6bcbe9c50b955dac079467afed611a1a9d1972aecb37fd205d"},
+    {"gtrproto","be1492f01773d0c9f65b81739fa47c95472ff851ae3c4adbc0c46e80635355c6"},
+    {"integrals","961217f1c6de3b1a2b2f590ea6a0e59d3eb6d51189c78b6c6ebeff14190a6b16"},
+    {"integratyper","cc6d9b7ba2897a1e6e30551e1428dbd61b73028b644185eb74062125147f05f2"},
+    {"is350","bb9439e9b8c240cf14cd66f4d9a226d83bfc872fa77781b09713189452f23d8c"},
+    {"lancerevox","5c165a12641cd436297092346708fe045eaee6beecd41013bcce53af11bd9533"},
+    {"leoncupra","fed324fcee940480be518f4ac715df61078b7e1edab5d0aaeec4272093e6a9b4"},
+    {"mclarenf1","144ca3d520224a9bc4f3725a12b0b648d6f097cb5b4d31d263fa47c505e37896"},
+    {"mustang03","4b1021e617cc993503966fadf05025b313cf93d988ef28014c006e933c9ce268"},
+    {"nsx","6d9752990b687bb94066b67ef0fcc3cf81deab6b2eb53012c0f52dddefbaeac1"},
+    {"rs4","9d0c556575e0c315e6671265e1f0b7c270bd74357784bec14eeb9eb6d8c718cf"},
+    {"rsx","28f55d3616692be6a1cffa7b292963d2477a48c6178d2063722dffc4d1dd679f"},
+    {"s2000","65f84e8173befcc8b1134ce3be8face2895b2aa784335d961a95ed3a63e426a5"},
+    {"s3","da93de86f5a039b63dac631a9fc5abe2772e431fafc18a52003eae0ac77d54f6"},
+    {"s4","a7b6b79a30e171c80a715d0e0189d51b135a6fb6432ea45fb66451c2e9c489c8"},
+    {"silvia","642521d186155d820a5409989af4fd9207da6c245b13e9df06210f33c0ec73f0"},
+    {"skyliner35","90a6e1d53c57bdfd65eff254893b402841e6784d92c01d2df1431dcec8194028"},
+    {"solsticegxp","f1566e4051530615eb43764862c1d16612fa64abdec5f712c2114b33f0af35ea"},
+    {"ttn","b4dc44c02ad2e33b304776ccfd71d2f2fff1e9202910c8c7ed35c6f82e55cd63"},
+    {"veyron","28a2c1ec4673c440d06075f482d4e1d120a43a8235971be239a5e28fa65f1d7e"},
+};
 static const struct { const char *car,*sha; } undercover_stock_packages[]={
     {"aud_s5_stk_08","cb5388a497c7c0c610041a690cfac1a86e21cda8cf31784266ebc55648a625c6"},
     {"bmw_m6_stk_08","1c63b8e776541102f79841986731928b578e5c26f410f04292b4a4aaea4c45f7"},
@@ -516,6 +589,10 @@ static const char *package_pin(const char *name,uint32_t version) {
         return "471356c3aa5a0ba5c561c887ed61db3ca031388d22ff86d51faf6bd98c1925a7";
     if(version==5) for(size_t i=0;i<sizeof prostreet_packages/sizeof *prostreet_packages;i++)
         if(!strcasecmp(name,prostreet_packages[i].car)) return prostreet_packages[i].sha;
+    if(version==PROSTREET_SWTN_VERSION) for(size_t i=0;i<sizeof prostreet_swtn_packages/sizeof *prostreet_swtn_packages;i++)
+        if(!strcasecmp(name,prostreet_swtn_packages[i].car)) return prostreet_swtn_packages[i].sha;
+    if(version==PROSTREET_SHIFT_VERSION) for(size_t i=0;i<sizeof prostreet_shift_packages/sizeof *prostreet_shift_packages;i++)
+        if(!strcasecmp(name,prostreet_shift_packages[i].car)) return prostreet_shift_packages[i].sha;
     if(version==1 && !strcasecmp(name,"jaguarxk"))
         return "66b587fa9e179b69180bcae26c8111d4b94c96dabc2a949f8e262c0289e2c02c";
     if(version==2) for(size_t i=0;i<sizeof carbon_pc_packages/sizeof *carbon_pc_packages;i++)
@@ -618,25 +695,34 @@ int car_audio_load_stream(uint32_t key,uint64_t vault,const char *name,unsigned 
         p->tier_count=version==7?layout:1;
         if(version==7) {
             if(!layout || layout>MAX_TIERS || !take(&in,32)) goto fail;
-        } else {
-        if(layout!=1 || resources!=(version>=5?2u:4u)) goto fail;
-        }
+        } else if(layout!=1) goto fail;
+        else if(version==PROSTREET_SHIFT_VERSION) {
+            if(resources!=3 && resources!=4) goto fail;
+        } else if(resources!=(version==PROSTREET_SWTN_VERSION?3u:version>=5?2u:4u)) goto fail;
         for(unsigned tier=0;tier<p->tier_count;tier++) {
-        Tier *t=p->tiers+tier;
-        for(unsigned k=0;k<2;k++) {
-            t->layer[k][0]=word(&in);
-            if(t->layer[k][0]>=p->count) goto fail;
-        }
-        const uint8_t *rpm=take(&in,16);
-        if(!rpm || (version!=7 && !take(&in,32))) goto fail;
-        for(unsigned k=0;k<2;k++) {
-            t->minimum_rpm[k]=rf(rpm+8*k); t->maximum_rpm[k]=rf(rpm+8*k+4);
-            if(!isfinite(t->minimum_rpm[k]) || !isfinite(t->maximum_rpm[k]) ||
-               t->minimum_rpm[k]<=0 || t->minimum_rpm[k]>=t->maximum_rpm[k]) goto fail;
-        }
-        if(version==7) for(unsigned k=0;k<4;k++) {
-            t->secondary[k]=word(&in); if(t->secondary[k]>=p->count) goto fail;
-        }
+            Tier *t=p->tiers+tier;
+            for(unsigned k=0;k<2;k++) {
+                t->layer[k][0]=word(&in);
+                if(t->layer[k][0]>=p->count) goto fail;
+            }
+            const uint8_t *rpm=take(&in,16);
+            if(!rpm || (version!=7 && !take(&in,32))) goto fail;
+            for(unsigned k=0;k<2;k++) {
+                t->minimum_rpm[k]=rf(rpm+8*k); t->maximum_rpm[k]=rf(rpm+8*k+4);
+                if(!isfinite(t->minimum_rpm[k]) || !isfinite(t->maximum_rpm[k]) ||
+                   t->minimum_rpm[k]<=0 || t->minimum_rpm[k]>=t->maximum_rpm[k]) goto fail;
+            }
+            if(version==7) for(unsigned k=0;k<4;k++) {
+                t->secondary[k]=word(&in); if(t->secondary[k]>=p->count) goto fail;
+            }
+            if(has_prostreet_swtn(version)) {
+                t->secondary[1]=word(&in); if(t->secondary[1]>=p->count) goto fail;
+            }
+            if(version==PROSTREET_SHIFT_VERSION) {
+                uint32_t shift=t->secondary[3]=word(&in);
+                if(shift==UINT32_MAX ? resources!=3 :
+                   resources!=4 || shift>=p->count || shift==t->secondary[1]) goto fail;
+            }
         }
     } else if(version==1) {
         if(layout>4*1024*1024 || !take(&in,layout)) goto fail;
@@ -655,6 +741,7 @@ int car_audio_load_stream(uint32_t key,uint64_t vault,const char *name,unsigned 
     }
     for(unsigned i=0;i<p->count;i++) {
         Resource *r=p->resource+i;
+        const int prostreet_shift=version==PROSTREET_SHIFT_VERSION && i==p->tiers[0].secondary[3];
         r->kind=word(&in); r->size=word(&in); r->plan_size=word(&in); r->sample_count=word(&in);
         const uint8_t *d=take(&in,32); if(!d) goto fail; memcpy(r->digest,d,32);
         if((r->kind!=1 && r->kind!=2 && !(version>=4 && r->kind==3)) || r->size>16*1024*1024 ||
@@ -664,22 +751,33 @@ int car_audio_load_stream(uint32_t key,uint64_t vault,const char *name,unsigned 
         digest(r->source,r->size,sha); if(memcmp(sha,r->digest,32)) goto fail;
         if(r->kind==1 && (r->size<40 || memcmp(r->source,"Gnsu20",6) || r->plan_size || r->sample_count)) goto fail;
         if(r->kind==2 && (r->size<0x60 || memcmp(r->source,"ABKC",4))) goto fail;
-        if(version>=4 && !(version==7 && r->kind==2) &&
+        if(version>=4 && !(has_secondary(version) && r->kind==2) &&
            (r->plan_size || r->sample_count>(r->kind==3?6u:0u))) goto fail;
-        if((version==3 || version==7) && r->kind==2) {
+        if((version==3 || has_secondary(version)) && r->kind==2) {
             Reader exec={r->plan,r->plan_size,0};
             r->translated_size=word(&exec);
             r->translated=take(&exec,r->translated_size);
-            if(version==7) r->event_identity=word(&exec);
+            if(has_secondary(version)) r->event_identity=word(&exec);
             if(!r->translated || r->translated_size<0x60 || r->translated_size>256*1024 ||
                !exec.n || !r->sample_count) goto fail;
             r->plan=exec.p; r->plan_size=(uint32_t)exec.n;
-            r->console=version==7?(rd(r->source+20)==r->size?0:2):1;
+            if(version==3) r->console=1;
+            if(version==7 && rd(r->source+20)!=r->size) r->console=2;
+            if(has_prostreet_swtn(version) && (rd(r->source+20)!=r->size ||
+               (prostreet_shift ? r->event_identity!=UINT32_MAX : r->event_identity>200))) goto fail;
         }
         for(uint32_t j=0;j<r->sample_count;j++) {
             uint32_t frames=word(&in),rate=word(&in),loop=word(&in),n=word(&in);
-            if(frames>10000000 || n!=(r->console?0:(uint64_t)frames*2) || loop>frames ||
-               (frames?(version>=6?(rate!=22050 && rate!=24000 && rate!=32000 && rate!=36000 && rate!=44100 && rate!=48000):version==5?(rate!=32000 && rate!=44000 && rate!=48000):rate!=(version==3 || version==4?48000u:44100u)):rate!=0) || !take(&in,n)) goto fail;
+            int valid_rate;
+            if(!frames) valid_rate=rate==0;
+            else if(version==6 || version==7)
+                valid_rate=rate==22050 || rate==24000 || rate==32000 || rate==36000 || rate==44100 || rate==48000;
+            else if(prostreet_shift)
+                valid_rate=rate==32000 || rate==44100;
+            else if(version==5 || (has_prostreet_swtn(version) && r->kind==3))
+                valid_rate=rate==32000 || rate==44000 || rate==48000;
+            else valid_rate=rate==(version==3 || version==4?48000u:44100u);
+            if(frames>10000000 || n!=(r->console?0:(uint64_t)frames*2) || loop>frames || !valid_rate || !take(&in,n)) goto fail;
         }
     }
     if(in.failed || in.n) goto fail;
@@ -717,10 +815,14 @@ int car_audio_load_stream(uint32_t key,uint64_t vault,const char *name,unsigned 
         if(t->tmx_rpm_span<=0) goto fail;
         if(version==7) for(unsigned k=0;k<4;k++)
             if(p->resource[t->secondary[k]].kind!=2 || !p->resource[t->secondary[k]].translated) goto fail;
+        if(has_prostreet_swtn(version) &&
+           (p->resource[t->secondary[1]].kind!=2 || t->layer[0][0]==t->layer[1][0])) goto fail;
+        if(version==PROSTREET_SHIFT_VERSION && t->secondary[3]!=UINT32_MAX &&
+           p->resource[t->secondary[3]].kind!=2) goto fail;
     }
     memcpy(p->name,b+20,sizeof p->name);
     if(diag_on) diag_event("addcar_audio: loaded car=%s key=%08X vault=%llu bytes=%zu sha256=%s resources=%u tiers=%u platform=%s",
-        p->name,key,(unsigned long long)vault,p->size,package_id,p->count,p->tier_count,(version==3 || version>=6)?"x360":"pc");
+        p->name,key,(unsigned long long)vault,p->size,package_id,p->count,p->tier_count,(version==3 || version==6 || version==7)?"x360":"pc");
     return 1;
 fail:
     clear_package(p); return -1;
@@ -775,14 +877,34 @@ static Engine *engine(uint32_t object) {
     for(unsigned i=0;i<MAX_ENGINES;i++) if(engines[i].object==object) return engines+i;
     return NULL;
 }
+static uint32_t object_collection(uint32_t object) {
+    uint32_t state=M32(object+0x14),car=state?M32(state+0x34):0;
+    return car?M32(car+0x204):0;
+}
 static Package *for_object(uint32_t object) {
-    uint32_t state=M32(object+0x14),car=state?M32(state+0x34):0,collection=car?M32(car+0x204):0;
-    uint32_t key=collection?M32(collection+0x20):0;
-    Package *selected=NULL;
+    uint32_t collection=object_collection(object);
+    if(!collection) return NULL;
+    uint32_t key=M32(collection+0x20),owner_key=0;
+    /* UpgradeInternal (00678730) gives the override collection a generated
+     * key. The first vault-owned parent carries the registered pvehicle key.
+     * Stop there even if that car has no source audio. */
+    if(!M32(collection+0x24)) {
+        uint32_t parent=M32(collection+0x10);
+        for(unsigned depth=0;parent && depth<32;++depth,parent=M32(parent+0x10)) {
+            if(M32(parent+0x24)) {
+                owner_key=M32(parent+0x20);
+                break;
+            }
+        }
+    }
+    Package *selected=NULL,*owner=NULL;
     for(unsigned i=0;i<MAX_PACKAGES;i++) {
         Package *p=packages+i;
-        if(key && p->key==key && !p->retiring && (!selected || p->vault>selected->vault)) selected=p;
+        if(!p->key || p->retiring) continue;
+        if(p->key==key && (!selected || p->vault>selected->vault)) selected=p;
+        if(p->key==owner_key && (!owner || p->vault>owner->vault)) owner=p;
     }
+    if(!selected && owner && owner->version>=6) selected=owner;
     return selected;
 }
 static int execute(void *context,uint32_t entry,uint32_t input) {
@@ -850,17 +972,24 @@ static int start_ginsu(Cpu *c,Engine *e) {
         e->ginsu[k].work=gmalloc_try(overhead+0x8a4);
         if(!e->ginsu[k].data || !e->ginsu[k].synth || !e->ginsu[k].work) return -1;
         uint32_t gin=e->ginsu[k].gin;
-        if(track && e->package->version>=6) M32(gin+24)=track->frames;
+        if(track && (e->package->version==6 || e->package->version==7)) M32(gin+24)=track->frames;
         if(!(native_call(c,0x004e1280,e->ginsu[k].data,1,&gin)&255)) return -1;
         uint32_t args[]={e->ginsu[k].work,overhead+0x8a4};
         native_call(c,0x004e8be0,e->ginsu[k].synth,2,args);
-        if((int32_t)M32(e->ginsu[k].synth+0x1c)<0) return -1;
+        int32_t packet=(int32_t)M32(e->ginsu[k].synth+0x1c);
+        if(packet<0) {
+            if(diag_on) diag_event("addcar_audio: Ginsu packet rejected object=%08X stream=%u result=%d",e->object,k,packet);
+            return -1;
+        }
         e->ginsu[k].constructed=1;
         uint32_t data=e->ginsu[k].data;
         if(!(native_call(c,0x004e1c10,e->ginsu[k].synth,1,&data)&255)) return -1;
         uint32_t rpm=float_word(rf(G+gin+8));
         e->ginsu[k].voice=(int32_t)native_call(c,0x004e8ca0,e->ginsu[k].synth,1,&rpm);
-        if(e->ginsu[k].voice<0) return -1;
+        if(e->ginsu[k].voice<0) {
+            if(diag_on) diag_event("addcar_audio: Ginsu start rejected object=%08X stream=%u result=%d",e->object,k,e->ginsu[k].voice);
+            return -1;
+        }
         if(tmx) {
             uint32_t mute[]={(uint32_t)e->ginsu[k].voice,0}; native_call(c,0x0081d7ef,0,2,mute);
         }
@@ -1119,11 +1248,16 @@ replace:;
     }
     if(diag_on) {
         if(p->version>=4) {
+            if(p->version>=6) {
+                uint32_t collection=object_collection(object);
+                diag_event("addcar_audio: lookup car=%s object=%08X requested_key=%08X resolved_key=%08X",
+                    p->name,object,collection?M32(collection+0x20):0,p->key);
+            }
             char engine_id[65],exhaust_id[65];
             hex(p->resource[e->tier->layer[0][0]].digest,engine_id);
             hex(p->resource[e->tier->layer[1][0]].digest,exhaust_id);
-            diag_event("addcar_audio: attached car=%s object=%08X key=%08X engine=%s exhaust=%s native_ginsu=%u source=%s",
-                p->name,object,p->key,engine_id,exhaust_id,ginsu_count(e),p->version==6?"undercover":"prostreet");
+            diag_event("addcar_audio: attached car=%s object=%08X key=%08X tier=%u engine=%s exhaust=%s native_ginsu=%u source=%s",
+                p->name,object,p->key,tier,engine_id,exhaust_id,ginsu_count(e),p->version>=6?"undercover":"prostreet");
             return;
         }
         char ids[2][3][65];
@@ -1140,7 +1274,7 @@ replace:;
     }
     return;
 fail:
-    if(diag_on) diag_event("addcar_audio: attach failed car=%s tier=%u",p->name,tier);
+    if(diag_on) diag_event("addcar_audio: attach failed car=%s object=%08X tier=%u",p->name,object,tier);
     detach_engine(c,e,1);
 }
 void car_audio_tick(Cpu *c,uint32_t object) {
@@ -1160,7 +1294,7 @@ void car_audio_tick(Cpu *c,uint32_t object) {
     if(e->recovering) { *c=saved; return; }
     e->mix_gain=engine_mix_gain(e);
     if(e->package->version>=4) {
-        if(update_tmx(c,e) || (e->package->version==7 && secondary_tick(c,e))) goto fail;
+        if(update_tmx(c,e) || (has_secondary(e->package->version) && secondary_tick(c,e))) goto fail;
         car_audio_backend_tick(&backend);
         *c=saved; return;
     }

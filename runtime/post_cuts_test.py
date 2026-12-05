@@ -7,6 +7,9 @@ AO production entry: 6 same-frame depth preparations, 0 failures (exit 0),
 13,824 identical On/Off R8 bytes. Serial-cache mutation: 1 preparation and
 5 failures (exit 1) with cuts both On and Off; the old harness passed (exit 0).
 Empty/incremental/changed-depth/proof/split paths use the production replay hook.
+The coverage fold matches all 13,824 bytes with 3 standalone depth passes
+instead of 6. The AO/smoke fold matches all 75,264 SDR and 75,264 EDR pixels
+(exit 0). Wrong gather order changes 12,804 SDR and 16,030 EDR pixels (exit 1).
 Split/partial targets preserve all stored channels and pixels outside the rectangle.
 Exact new cuts at 3440x2160 2x: five held SDR + five held EDR frames,
 74,304,000 pixels, changed=0 / max stored code=0 (exit 0).
@@ -61,8 +64,10 @@ Logged `BOOT_DIAG_GPUPASS=1` observations below are encoder counts per frame and
 The treatment and full-copy attachment labels change from `cL` to `cD`; all later stores remain. The switch stays Off pending a solo matrix measurement at the target resolution.
 """
 from pathlib import Path
+import csv
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -137,9 +142,38 @@ def held_game(directory):
     print('held game proof PASS; artifact:', artifact)
     return 0
 
+def gpu_budget(directory):
+    """Midnight at 3840×2160 2×, sim 4–45. Main 1.627 ms fails, fixed 1.007 ms passes."""
+    limit = 1.10
+    with (directory/'tree_gpu.tsv').open() as stream:
+        sim = {int(row['frame']): float(row['sim']) for row in csv.DictReader(stream, delimiter='\t')}
+    bucket = re.compile(r'^frames (\d+)-(\d+) n=(\d+)')
+    treatment = re.compile(r'^\s+(\d+\.\d+) ms .* x360 vt bb 3840x2160 x2 ')
+    resolve = re.compile(r'^\s+(\d+\.\d+) ms .* resolve bb 3840x2160 x2$')
+    covered = total = 0
+    vt_ms = resolve_ms = 0.0
+    with (directory/'gpupass.log').open() as stream:
+        for line in stream:
+            if match := bucket.match(line):
+                first, last, count = map(int,match.groups())
+                covered = count if 4 <= sim.get(first,-1) <= sim.get(last,-1) <= 45 else 0
+                total += covered
+            elif covered and (match := treatment.match(line)):
+                vt_ms += covered*float(match[1])
+            elif covered and (match := resolve.match(line)):
+                resolve_ms += covered*float(match[1])
+    if total < 3000 or not vt_ms:
+        raise ValueError('expected a complete midnight race trace with 4K 2× treatment')
+    cost = (vt_ms+resolve_ms)/total
+    print(f'4K treatment and BB resolve {cost:.3f} ms <= {limit:.2f} ms over {total} frames: '
+          f'{"PASS" if cost <= limit else "FAIL"}')
+    return int(cost > limit)
+
 def main():
     if len(sys.argv)==3 and sys.argv[1]=='--held-game':
         return held_game(sys.argv[2])
+    if len(sys.argv)==3 and sys.argv[1]=='--gpu-budget':
+        return gpu_budget(Path(sys.argv[2]))
     post = mw_source(ROOT/'render_post.m')
     shader = section(post, 'static const char *x360_src =', '#include "lampglow_shader.h"')
     assert hashlib.sha256(shader.encode()).hexdigest() == 'a7b0ddc42942bd19ebada259861bd6503c9253474d2a881130c1b3f0fe594146'
@@ -155,6 +189,16 @@ def main():
         generated += 'typedef struct { float off[16][4],wgt[16][4],p0[4]; } XK;\n'
         generated += section(post, 'static void x_gauss5(', '// what the bloom chain makes')
         (d/'shader.inc').write_text(generated)
+        soft = (ROOT/'soft_smoke_half.m').read_text()
+        composite = section(post, 'static const char *ssao_src =', '// Native post callers')
+        composite += section(soft, 'const char soft_half_up_msl[] =', 'static const char soft_half_msl[] =')
+        old = re.search(r'^\s*(".*fragment float4 fs_ao_smoke_half[^\n]*")\];', post, re.M)[1]
+        composite += 'static const char *ssao_smoke_src = '+old+';\n'
+        fold = section(post, 'static const char *ssao_fold_src =', 'static id<MTLRenderPipelineState> x_contact_smoke_fold_multiply(')
+        wrong = fold.replace('ssao_fold_src', 'ssao_fold_broken_src').replace('fs_ao_smoke_fold', 'fs_ao_smoke_broken')
+        assert wrong.count('.wzxy') == 3
+        wrong = wrong.replace('.wzxy', '.xyzw', 2)
+        (d/'ao_composite.inc').write_text(composite + fold + wrong)
         (d/'destination.inc').write_text(section(post, 'static void x_destination(', '// Crop before any filtered tap.'))
         render=mw_source(ROOT/'render.m')
         quad=section(render, 'void quad_into(', 'void render_stretch(')
@@ -162,11 +206,11 @@ def main():
         legacy_quad=quad.replace('void quad_into(', 'void quad_legacy(').replace('complete ? MTLLoadActionDontCare : MTLLoadActionLoad','MTLLoadActionLoad')
         (d/'quad.inc').write_text(section(render, 'static const char *blit_src =', '// Startup-only hidden EDR transport;')+quad+legacy_quad)
         coverage=section(render, 'static const MTLSamplePosition ssao_samples[4]', 'static int ssao_prepare(')
-        coverage+=section(render, 'static id<MTLRenderPipelineState> ssao_depth_pipeline;', 'id<MTLTexture> render_ssao_cpu_reference_coverage(')
+        coverage+=section(render, 'static id<MTLRenderPipelineState> ssao_depth_pipeline', 'id<MTLTexture> render_ssao_cpu_reference_coverage(')
         depth_encoder='id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:rp];'
         assert coverage.count(depth_encoder)==1
         coverage=coverage.replace(depth_encoder,'observe_depth_prepare();'+depth_encoder)
-        coverage=coverage.replace('enc=[cmd renderCommandEncoderWithDescriptor:rp];', 'observe_coverage(rp,allow_cuts);enc=[cmd renderCommandEncoderWithDescriptor:rp];')
+        coverage=coverage.replace('enc=[cmd renderCommandEncoderWithDescriptor:rp];', 'observe_coverage(rp,allow_cuts,resolved_depth!=nil);enc=[cmd renderCommandEncoderWithDescriptor:rp];')
         (d/'coverage.inc').write_text(coverage)
         action=next(line for line in post.splitlines() if 'loadAction = proof<4 || post_cuts_full_target' in line)
         (d/'load.inc').write_text('static MTLLoadAction final_load(int split,unsigned dl,unsigned dsl,unsigned w,unsigned h,id<MTLTexture> out) { int proof=4; void *view=split?(void*)1:NULL; MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];'+action+'return rp.colorAttachments[0].loadAction;}')
@@ -186,6 +230,12 @@ def main():
         if p.returncode == 3:
             return 3
         assert p.returncode == 0, p.returncode
+        vt21 = run([exe,'--vt21'])
+        print(vt21,end='',flush=True)
+        proof += vt21
+        mutant21 = subprocess.run([str(exe),'--vt21-broken'],text=True,capture_output=True)
+        assert mutant21.returncode == 1, mutant21.stdout+mutant21.stderr
+        proof += '20-tap control: '+mutant21.stdout+mutant21.stderr
         for mode in ('--exact','--exact-broken'):
             p=subprocess.run([str(exe),mode],text=True,capture_output=True)
             result=mode+': '+p.stdout+p.stderr
@@ -193,6 +243,11 @@ def main():
             print(result,end='',flush=True)
             assert p.returncode==(1 if mode.endswith('broken') else 0), result
             assert ('exact post cuts failures=8' if mode.endswith('broken') else 'exact post cuts failures=0') in p.stdout, result
+        for mode in ('--ao-composite', '--ao-composite-broken'):
+            p=subprocess.run([str(exe),mode],text=True,capture_output=True)
+            result=mode+': '+p.stdout+p.stderr
+            print(result,end='',flush=True);proof+=result
+            assert p.returncode==(1 if mode.endswith('broken') else 0), result
         for on in ('0','1'):
             result=run([exe,'--coverage',d/('ao-'+on)],env={**os.environ,'NFS_POST_CUTS':on})
             proof+=result
@@ -200,6 +255,9 @@ def main():
         off=(d/'ao-0').read_bytes();on=(d/'ao-1').read_bytes()
         assert off==on, f'AO coverage differs in {sum(a!=b for a,b in zip(off,on))} bytes'
         proof+=f'AO coverage exact: {len(off)} bytes\n'
+        result=run([exe,'--coverage',d/'ao-fold','fold'],env={**os.environ,'NFS_POST_CUTS':'1'})
+        print(result,end='',flush=True);proof+=result
+        assert (d/'ao-fold').read_bytes()==off, 'fused depth/coverage changed the mask'
         # Compile the same extracted production path with only the serial cache
         # mutation. It must skip preparation on calls 2..6 in the same frame.
         original='if (!ssao_depth_prepare(depth)) return nil;'

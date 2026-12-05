@@ -3,6 +3,8 @@
 A 650 ms export models slow filesystem/privacy work. Maximum permitted write gap: 200 ms.
 Pinned original: request 1069.00 ms / sound gap 1070.54 ms (40 checks / 2 failures).
 Queued writer with report capture: request 0.92 ms / sound gap 45.02 ms (84 checks / 0 failures).
+Large offline report on main: menu 30.64 ms, quit 23.05 s. Bounded writer: menu 1.06 ms, quit 2.01 s.
+Six-second staging stall: bounded quit 2.02 s with private staging, original join 6.12 s.
 Log budget: unbounded 11 checks / 1 failure; bounded 11 / 0.
 Regex resource error: unchecked 1 / 1 failure; fail-closed 1 / 0.
 The same fixture compares every bundle attachment byte for byte except the added position line; no game or audio device needed.
@@ -12,8 +14,11 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import runpy
+import select
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / 'runtime'
@@ -174,6 +179,8 @@ ORIGINAL_SAVE = r'''static void report_save(int v) {
 '''
 assert hashlib.sha256(ORIGINAL.encode()).hexdigest() == '163318de6d9cf0d8025c589eefaa61645349900c206579040ce5283ce8c13218'
 assert hashlib.sha256(ORIGINAL_SAVE.encode()).hexdigest() == '04ed1585e4c8bcc36baf6dc0bd5c5ee949869bf007da4eff288b0f23362a3bf3'
+ORIGINAL_DRAIN = 'static void report_drain(void) { if (report_queue) dispatch_sync(report_queue, ^{}); }\n'
+assert hashlib.sha256(ORIGINAL_DRAIN.encode()).hexdigest() == '0f680760d52afcb8928ac63d7b02a889fe35b64a387ecbe6bd1ec9fcd9dd87db'
 
 
 def private_attachments(exe, profile, broken):
@@ -220,12 +227,18 @@ def run(work, baseline, *, budget=False, unbounded=False, unsafe_regex=False, re
         exclusion = ' && !report_private_attachment(r->attach)'
         assert writer.count(exclusion) == 1
         writer = writer.replace(exclusion, '')
-    (work / 'report_writer.inc').write_text(('static double shot_at;\n' if baseline else '') + source[shot_start:writer_start] + writer)
+    shot = (runpy.run_path(str(RUNTIME / 'report_shot_test.py'))['ORIGINAL']
+            if baseline else source[shot_start:writer_start])
+    (work / 'report_writer.inc').write_text(shot + writer)
     sec = next(line for line in source.splitlines() if line.startswith('typedef struct { double t;'))
     (work / 'report_sec.inc').write_text(sec + '\n')
     a = source.index('static void print_render(')
     b = source.index('static void refresh_power_thermal(void) {', a)
     (work / 'report_format.inc').write_text(source[a:b])
+    diag = (RUNTIME / 'diag.c').read_text()
+    a = diag.index('int diag_png(')
+    b = diag.index('\nconst char *diag_symbol', a)
+    (work / 'report_png.inc').write_text(diag[a:b])
     settings = (RUNTIME / 'settings_port.c').read_text()
     a = settings.index('static void report_save(int v) {')
     b = settings.index('static void report_saved_text(', a)
@@ -235,7 +248,7 @@ def run(work, baseline, *, budget=False, unbounded=False, unsafe_regex=False, re
                '-DREPORT_LOCK_BASELINE=' + str(int(baseline)),
                '-I' + str(ROOT / 'recomp'), '-I' + str(ROOT / 'recomp/out'), '-I' + str(RUNTIME), '-I' + str(work),
                str(work / 'report_lock_test.m'), str(RUNTIME / 'blackbox.c'), '-framework', 'Cocoa', '-framework', 'Metal',
-               '-framework', 'QuartzCore', '-framework', 'IOKit', '-framework', 'SystemConfiguration',
+               '-framework', 'QuartzCore', '-framework', 'IOKit', '-framework', 'SystemConfiguration', '-framework', 'ImageIO',
                '-o', str(work / 'check')]
     compiled = subprocess.run(command, capture_output=True, text=True, timeout=90)
     (work / 'compile.log').write_text(compiled.stdout + compiled.stderr)
@@ -262,45 +275,89 @@ def run(work, baseline, *, budget=False, unbounded=False, unsafe_regex=False, re
     else:
         assert result.returncode == 0 and '0 failures' in result.stdout, result.stdout + result.stderr
     if not baseline:
-        drained = work / 'exit-profile'
-        result_exit = subprocess.run([str(work / 'check'), str(drained), '--exit'],
-                                     capture_output=True, text=True, timeout=30,
-                                     env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
-        assert result_exit.returncode == 0, result_exit.stdout + result_exit.stderr
-        bundles = list((drained / 'reports').iterdir())
-        assert len(bundles) == 1 and len(list(bundles[0].iterdir())) == (6 if baseline else 7)
-        print('PASS: exit drains the pending report (including blackbox attachment)', flush=True)
+        for capture in (True, False):
+            drained = work / ('exit-profile' if capture else 'exit-no-frame-profile')
+            action = '--exit' if capture else '--exit-no-frame'
+            result_exit = subprocess.run([str(work / 'check'), str(drained), action],
+                                         capture_output=True, text=True, timeout=10,
+                                         env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
+            assert result_exit.returncode == 0, result_exit.stdout + result_exit.stderr
+            bundles = list((drained / 'reports').iterdir())
+            assert len(bundles) == 1 and not bundles[0].name.startswith('.')
+            assert (bundles[0] / 'screenshot.png').exists() == capture
+            assert (bundles[0] / 'blackbox.txt').is_file()
+        print('PASS: quit completes a small report both with and without a captured frame', flush=True)
     match = re.search(r'^bundle=(.+)$', result.stdout, re.M)
     assert match, result.stdout + result.stderr
     return Path(match[1])
 
 
 def shot_hook(source):
-    start = source.index('dispatch_async(png_q, ^{')
-    end = source.index('            free(p);', start)
-    block=source[start:end]
-    assert 'report_shot_ready(p);' in block, 'encoded screenshot must reach report snapshot cache'
-    ready=block.index('report_shot_ready(p);')
-    for producer in ('diag_png(p,',):
-        assert block.index(producer)<ready, 'every encoded format must precede report readiness'
+    start = source.index('    if (report_generation) {')
+    end = source.index('    } else if (shot) png_after(', start)
+    block = source[start:end]
+    shot_ready_at = block.index('report_shot_ready(report_generation, ^int(')
+    assert block.index('addCompletedHandler:') < shot_ready_at < block.index('return diag_png(')
+    assert 'png_after(' not in block
+    assert 'report_shot_ready' not in source[source.index('static void png_after('):source.index('// ---------------- presenting')]
+
+
+def slow_exit(exe, profile, broken):
+    with subprocess.Popen([str(exe), str(profile), '--slow-exit'], stdout=subprocess.PIPE, text=True,
+                          env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0')) as proc:
+        try:
+            assert select.select([proc.stdout], [], [], 15)[0], 'writer never reached the staging barrier'
+            line = proc.stdout.readline()
+            started = time.monotonic()
+            out, _ = proc.communicate(timeout=15)
+            elapsed_ms = (time.monotonic() - started) * 1000
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        assert proc.returncode == 0 and line.startswith('quit menu_ms='), line + out
+    folders = list((profile / 'reports').iterdir())
+    assert len(folders) == 1 and folders[0].name.startswith('.report-') == (not broken), folders
+    png = folders[0] / 'screenshot.png'
+    blackbox = folders[0] / 'blackbox.txt'
+    with png.open('rb') as image:
+        header = image.read(24)
+        assert header[:8] == b'\x89PNG\r\n\x1a\n' and int.from_bytes(header[16:20], 'big') == 3336
+        assert int.from_bytes(header[20:24], 'big') == 2160
+        image.seek(-12, os.SEEK_END)
+        assert image.read(8) == b'\0\0\0\0IEND'
+    with blackbox.open() as history:
+        assert 'snapshot=menu' in history.readline()
+    assert png.stat().st_size > 6_000_000 and blackbox.stat().st_size > 3_500_000
+    print(f"{'original join' if broken else 'bounded quit'}: {line.strip()}, quit_ms={elapsed_ms:.2f}, "
+          f"PNG={png.stat().st_size} bytes blackbox={blackbox.stat().st_size} bytes", flush=True)
+    if broken:
+        assert elapsed_ms > 5000
+    else:
+        assert elapsed_ms < 2750
 
 
 def main():
     presenter = (RUNTIME / 'render_present.m').read_text()
     shot_hook(presenter)
-    early=presenter.replace('            report_shot_ready(p);','')
-    early=early.replace('size_t plen=strlen(p);','report_shot_ready(p);\n            size_t plen=strlen(p);',1)
-    for label,broken in [('removed',presenter.replace('            report_shot_ready(p);','')),('early',early)]:
-        try:
-            shot_hook(broken)
-        except AssertionError:
-            print('PASS: PNG/BMP producer hook present; '+label+' readiness rejected')
-        else:
-            raise AssertionError(label+' screenshot producer hook escaped detection')
+    try:
+        shot_hook(presenter.replace('report_shot_ready(report_generation, ^int(', 'other_sink(report_generation, ^int('))
+    except ValueError:
+        print('PASS: removed report screenshot completion step rejected')
+    else:
+        raise AssertionError('removed report screenshot completion step escaped detection')
     scratch = ROOT / '.metal-cache'
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='report-lock-', dir=scratch) as temporary:
         work = Path(temporary)
+        source = (RUNTIME / 'report.m').read_text()
+        drain = source.index('static void report_drain(')
+        next_fn = source.index('void portmenu_status(', drain)
+        unbounded = source[:drain] + ORIGINAL_DRAIN + source[next_fn:]
+        for broken, variant in ((False, source), (True, unbounded)):
+            case = work / ('original-join' if broken else 'bounded-quit')
+            exe = run(case, False, staging_source=variant)
+            slow_exit(exe, case / 'profile', broken)
         original = run(work / 'original', True)
         fixed = run(work / 'fixed', False)
         run(work / 'private_fault', False, private_fault=True)

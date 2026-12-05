@@ -443,7 +443,12 @@ class Lifecycle(unittest.TestCase):
                                (11, 'PRE_UC_PERFORMANCE_POLICY_SHA256'),
                                (12, 'PRE_SIBLING_PERFORMANCE_POLICY_SHA256'),
                                (13, 'PRE_CACHE_PUBLISH_POLICY_SHA256'),
-                               (18, 'PRE_STOCK_PLAYER_AUDIO_POLICY_SHA256')):
+                               (18, 'PRE_STOCK_PLAYER_AUDIO_POLICY_SHA256'),
+                               (26, 'PRE_UC_BRAKE_POLICY_SHA256'),
+                               (27, 'PRE_PROSTREET_SWTN_POLICY_SHA256'),
+                               (28, 'PRE_PROSTREET_SHIFT_POLICY_SHA256'),
+                               (29, 'PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256'),
+                               (30, 'PRE_SIBLING_DRIVETRAIN_POLICY_SHA256')):
             with self.subTest(revision=revision):
                 self.policy_doc['revision'] = revision
                 self.save_policy()

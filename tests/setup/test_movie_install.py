@@ -352,9 +352,11 @@ class StartupMovieTests(unittest.TestCase):
 #include <strings.h>
 #include <sys/stat.h>
 const char *game_dir;
-int boot_trace;
+int boot_trace, boot_com_timing, boot_com_dump;
 static const char *app_start(int argc, char **argv) { (void)argc; return argv[1]; }
 static void settings_init(void) {}
+void lighting_mode_register(void) {}
+void lighting_mode_load(void) {}
 void car_grip_init(void) {}
 static void private_cars_boot(void) {}
 static void settings_language_setup(const char *p) { (void)p; }

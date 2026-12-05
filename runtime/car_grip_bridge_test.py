@@ -1,6 +1,6 @@
 """Production grip bridge, real generated originals and admitted source solver.
 
-Generated originals: 18/18 CPU/FPU + 16 MiB snapshots PASS; changed originals
+Generated originals: 18/18 CPU/FPU + 16 MiB snapshots PASS with NFS_SIMRATE_TIRE=1 at 60 Hz; changed originals
 FAIL 3/3. CPU/bytes/helpers mutants each FAIL 18/18; wrong admission FAIL 1/1.
 Zero scale originally admitted (0/1 refusals); fixed singular admission 12/12.
 Native fallback at 10 m/s: zero-scale/overflow refusals stock and finite 6/6;
@@ -12,6 +12,8 @@ Integration/lifetime: 12/12 PASS; 15/15 omitted-term controls FAIL.
 Hook/link/default registry: 8/8 PASS; omission/default controls FAIL 8/8.
 F10 toggle: 8/8 cases, 185/185 checks PASS. Deliberate mid-scope apply:
 FAIL 4/4 cases (15 failed assertions); setting/lifetime/startup controls FAIL 7/7.
+UC brake scope: 4/4 tire observations and 2/2 unaffected CPU + 16 MiB snapshots.
+Omitting the brake shadow binding fails the scaled slot check.
 Integration orchestration uses explicit doubles; all bypass snapshots and native
 refusal forces use full SHA-256-pinned generated originals. Native scalar
 constants come from the local PC executable; no game runs. Bare trees exit 3
@@ -39,6 +41,7 @@ def switch_registry(root):
 HARNESS=r'''
 #include "host.h"
 #include "car_grip.h"
+#include "car_performance.h"
 #include "settings.h"
 #include <assert.h>
 #include <stdlib.h>
@@ -46,6 +49,11 @@ HARNESS=r'''
 #include <float.h>
 uint8_t *G;
 int diag_on;
+int car85_has_brake_curves;
+static CarPerformance fixture_brakes;
+const CarPerformance *car85_brake_curves(uint32_t instance,uint32_t layout) {
+    return instance==0x10ac && layout==0x8400 ? &fixture_brakes : NULL;
+}
 const char *game_dir;
 static char saved_pref[8];
 const char *app_pref(const char *key) { return !strcmp(key,"cars.added_grip") ? saved_pref : NULL; }
@@ -72,6 +80,8 @@ void gfree(uint32_t a) { (void)a; ++releases; }
 static unsigned env_calls, scope_accesses;
 static char *bridge_getenv(const char *name) { ++env_calls; return getenv(name); }
 static unsigned nested, nesting, expire, reuse, force_lock;
+static unsigned brake_observations;
+static float observed_brakes[2];
 static unsigned toggle_in_scope;
 static uint32_t other_suspension=0x7000;
 static float applied_torque;
@@ -102,17 +112,67 @@ uint32_t call_guest(Cpu *c,uint32_t fn,int n,const uint32_t *a) {
 #include "car_grip_bridge.c"
 #undef getenv
 #undef enabled
+void simrate_tire_set_hz(int hz);
+void f_0068E2E0(Cpu *c);
 static void orig(Cpu *c,unsigned id,unsigned args) {
     M32(0x200+id*4)^=c->ecx+id;
     c->eax^=0x12345678+id; c->edx+=id; c->sw^=0x100; c->st[c->top]+=id;
     c->esp+=4+args*4;
 }
 void f_006A9760_orig(Cpu *c) { ++drift_calls; last_event=1; orig(c,2,1); }
+static unsigned tire_case;
+void f_0068E2E0_orig(Cpu *c) {
+    float w=MF32(c->ecx+0xd0);
+    if (M32(c->ecx+0x138)==0 && w<0) w=0;
+    MF32(c->ecx+0xd0)=w;
+    M32(c->ecx+0x138)=w>1e-6f?0:w>=-1e-6f?1:2;
+    c->esp+=4;
+}
 void f_0069DA90_orig(Cpu *c) {
+#ifdef TIRE_LAUNCH_REPLAY
+    if (tire_case == 88) {
+        uint32_t t = c->ecx;
+        float dt = argf(c, 4), radius = MF32(t + 0xc4);
+        float traction = MF32(t + 0x110);
+        float slip = radius * MF32(t + 0xd0);
+        float acceleration = -traction * (1 - traction) * slip / (dt * radius);
+        MF32(t + 0xf0) = slip;
+        MF32(t + 0x108) = acceleration;
+        MF32(t + 0xd0) += dt * acceleration;
+        c->esp -= 4;
+        M32(c->esp) = 0x0069E215;
+        f_0068E2E0(c);
+        c->esp += 24;
+        return;
+    }
+#endif
+    if (tire_case) {
+        // Stock integration just before CheckSign. Wheel speed here is after
+        // the unlocked brake reset or recontact, as appropriate.
+        float base=tire_case==81?0:tire_case==82?12:-2;
+        MF32(c->ecx+0xf4)=50;
+        MF32(c->ecx+0x108)=10;
+        if (tire_case==85) M8(c->ecx+0x134)=1;
+        if (tire_case==80) M32(c->ecx+0x138)=0;
+        MF32(c->ecx+0xd0)=base+argf(c,4)*10;
+        c->esp-=4; M32(c->esp)=0x0069E215; f_0068E2E0(c);
+        c->esp+=24;
+        return;
+    }
     if(scope && expire) CHECK(M32(scope->suspension+0xa0)==scope->native_layout);
     ++original_wheels; orig(c,1,5);
 }
 void f_006AA020_orig(Cpu *c) {
+    if (M32(c->ecx+0xb4)) {
+        for (unsigned i=0;i<4;++i) {
+            uint32_t tire=M32(c->ecx+0x1b4+4*i);
+            uint32_t layout=M32(M32(tire+0x104)+8), axle=M32(tire+0x10c);
+            CHECK(layout==M32(c->ecx+0xb4));
+            CHECK(MF32(layout+4)==17 && MF32(layout+0x10)==23);
+            observed_brakes[axle]=MF32(layout+8+4*axle);
+            ++brake_observations;
+        }
+    }
     /* A bypassed recursive call hides TLS while its parent's scope is live. */
     if (toggle_in_scope && (!nested || nesting)) {
         GripScope *active=scope;
@@ -198,11 +258,105 @@ static Cpu cpu(unsigned hook) {
     for(unsigned i=0;i<8;++i) c.st[i]=i*.25;
     return c;
 }
+#ifdef TIRE_LAUNCH_REPLAY
+void f_006484E0(Cpu *c);
+static int launch_spin(int hz, float slip, const char *arm) {
+    tire_case = 88;
+    unsetenv("NFS_FRAMEPACE");
+    if (!strcmp(arm, "off")) setenv("NFS_SIMRATE_TIRE", "off", 1);
+    else unsetenv("NFS_SIMRATE_TIRE");
+    setenv("NFS_SIMHZ", hz == 60 ? "60" : "120", 1);
+    Cpu c = cpu(1);
+    f_006484E0(&c);
+    float step = MF32(c.esp + 4);
+    assert(fabsf(step * hz - 1.f) < 1e-6f);
+    uint32_t t = c.ecx;
+    MF32(t + 0xc4) = .5f;
+    MF32(t + 0xd0) = slip / MF32(t + 0xc4);
+    MF32(t + 0x110) = .5f;
+    MF32(0x008f8ab0) = 2;
+    for (int tick = 0; tick < hz / 10; ++tick) {
+        c = cpu(1);
+        MF32(c.esp + 20) = step;
+        f_0069DA90(&c);
+    }
+    printf("%.8f\n", MF32(t + 0xd0) * MF32(t + 0xc4));
+    free(G);
+    return 0;
+}
+#endif
 int main(int argc,char **argv) {
+#ifdef TIRE_LAUNCH_REPLAY
+    if (argc == 4) {
+        G = calloc(1, 0x1000000);
+        assert(G);
+        return launch_spin(atoi(argv[1]), strtof(argv[2], NULL), argv[3]);
+    }
+#endif
     assert(argc==2); G=calloc(1,0x1000000); assert(G);
     int target=atoi(argv[1]); int explicit_off=target>=30 && target<33;
     if(explicit_off) target-=30;
-    if(target<15) {
+    if(target>=80) {
+        tire_case=target;
+        if (target==86) setenv("NFS_SIMRATE_TIRE","0",1);
+        else if (target==87) setenv("NFS_SIMRATE_TIRE","off",1);
+        else unsetenv("NFS_SIMRATE_TIRE");
+        grip_on=target==82;  // Stock fallback with source grip enabled globally.
+        int hz=target==83?30:target==84?480:120;
+        simrate_tire_set_hz(60); CHECK(!simrate_tire_hz);
+        simrate_tire_set_hz(hz); CHECK(simrate_tire_hz==(target==86 || target==87?0:hz));
+        Cpu c=cpu(1);
+        uint32_t t=c.ecx;
+        MF32(c.esp+20)=.01f;
+        MF32(t+0xc4)=.5f; MF32(0x008f8ab0)=2;
+        MF32(t+0x110)=target==81?0:.5f;
+        MF32(t+0xf0)=8; MF32(t+0xf4)=20;
+        MF32(t+0xd0)=20; M32(t+0x138)=target==82?0:1;
+        f_0069DA90(&c);
+        double n=60.0/hz;
+        double tr=target==81?0:.5;
+        double torque=(target>=85)?50:20+60*(1-pow(.5,n));
+        double delta=(target>=85)?0:(1-tr)*(torque-50)/2+
+            (tr*(1-tr)-(1-pow(1-tr*(1-tr),n)))*8/(.01*.5);
+        double base=target==81?0:target==82?12:-2;
+        CHECK(fabs(MF32(t+0xf4)-torque)<1e-5);
+        CHECK(fabs(MF32(t+0x108)-(10+delta))<1e-4);
+        double omega=base+.01*(10+delta);
+        CHECK(fabs(MF32(t+0xd0)-(target==80 && omega<0?0:omega))<1e-5);
+        simrate_tire_set_hz(60); CHECK(!simrate_tire_hz);
+    } else if(target>=70) {
+        fixture();
+        unsetenv("NFS_ADDCAR_GRIP"); car_grip_init();
+        car85_has_brake_curves=1;
+        fixture_brakes.version=5;
+        fixture_brakes.source=target==72 ? CAR_PERFORMANCE_PROSTREET : CAR_PERFORMANCE_UNDERCOVER;
+        fixture_brakes.brakes[0]=(CarPerformanceSpline){.count=2,.x={0,1},.y={0,1},.bounds={0,100,100,200}};
+        fixture_brakes.brakes[1]=(CarPerformanceSpline){.count=2,.x={0,1},.y={0,1},.bounds={0,100,200,500}};
+        uint32_t layout=target==71 ? 0x8500 : 0x8400;
+        M32(0x10b4)=layout;
+        MF32(layout+4)=17; MF32(layout+8)=40; MF32(layout+12)=60; MF32(layout+0x10)=23;
+        MF32(0x90bc)=100/2.23699f;
+        for (unsigned i=0;i<4;++i) M32(M32(0x11b4+4*i)+0x104)=0x10ac;
+        uint8_t *before=malloc(0x1000000), *expected=malloc(0x1000000);
+        assert(before && expected);
+        Cpu a=cpu(0), b=a;
+        memcpy(before,G,0x1000000);
+        f_006AA020_orig(&a);
+        memcpy(expected,G,0x1000000);
+        memcpy(G,before,0x1000000); brake_observations=0;
+        f_006AA020(&b);
+        CHECK(!memcmp(&a,&b,sizeof a) && brake_observations==4 && M32(0x10b4)==layout);
+        if (target==70) {
+            CHECK(allocations==1 && releases==1);
+            CHECK(observed_brakes[0]==80 && observed_brakes[1]==150);
+            CHECK(!memcmp(G+layout,before+layout,0x14));
+        } else {
+            CHECK(!allocations && !releases);
+            CHECK(observed_brakes[0]==40 && observed_brakes[1]==60);
+            CHECK(!memcmp(G,expected,0x1000000));
+        }
+        free(before); free(expected);
+    } else if(target<15) {
         fixture(); unsigned kind=target/3,hook=target%3;
         if(kind==0) { if(explicit_off) setenv("NFS_ADDCAR_GRIP","off",1); else unsetenv("NFS_ADDCAR_GRIP"); }
         if(kind==1) M32(0x6020)=0x3344;
@@ -305,7 +459,7 @@ int main(int argc,char **argv) {
 '''
 
 
-def compile_run(tmp, text, case, tag, wrong_admission=False, harness=HARNESS):
+def compile_run(tmp, text, case, tag, wrong_admission=False, harness=HARNESS, tire_source=None):
     text=text.replace('static _Thread_local GripScope *scope;', 'static _Thread_local GripScope *scope;\nstatic GripScope **test_scope_access(void) { ++scope_accesses; return &scope; }\n#define scope (*test_scope_access())')
     bridge=tmp/'car_grip_bridge.c'; bridge.write_text(text)
     car=(ROOT/'runtime/car85.c').read_text()
@@ -318,12 +472,13 @@ def compile_run(tmp, text, case, tag, wrong_admission=False, harness=HARNESS):
     p=subprocess.run(['clang','-std=c11','-O0' if 'baseline_006AA020' in harness else '-O1','-g','-fsanitize=address,undefined','-Werror','-Wall','-Wextra','-Wno-parentheses-equality',
         '-I'+str(tmp),'-I'+str(ROOT/'runtime'),'-I'+str(ROOT/'recomp'),'-I'+str(ROOT/'recomp/out'),str(tmp/'harness.c'),
         *[str(ROOT/'runtime'/('car_grip'+s+'.c')) for s in ('','_force','_wheel','_assist')],
-        str(ROOT/'runtime/settings.c'),str(ROOT/'runtime/offline_stubs.c'),
+        str(tire_source or ROOT/'runtime/simrate_tire.c'),str(ROOT/'runtime/settings.c'),str(ROOT/'runtime/offline_stubs.c'),str(ROOT/'runtime/car_performance.c'),
         '-o',str(exe)],capture_output=True,text=True)
     assert p.returncode==0,p.stderr[-3500:]
     results=[]
     for i in case:
-        p=subprocess.run([str(exe),str(i)],capture_output=True,text=True,timeout=10)
+        args = i if isinstance(i, tuple) else (i,)
+        p=subprocess.run([str(exe),*map(str,args)],capture_output=True,text=True,timeout=10)
         results.append(p)
     return results
 
@@ -379,7 +534,7 @@ def native_checks(tmp, text):
     for a,body in originals.items():
         assert hashlib.sha256(body.encode()).hexdigest()==NATIVE_DIGESTS[a],a
     helpers=''.join(generated_function(a) for a in (
-        '00401B80','00401D10','0040FE20','005C5E80','0068E180','0068E220','0068E2E0'))
+        '00401B80','00401D10','0040FE20','005C5E80','0068E180','0068E220'))+generated_function('0068E2E0', True)
     # Read only the scalar constants the translated functions actually name.
     # Their bytes stay in the disposable harness, never in the source tree.
     image=executable.read_bytes()
@@ -401,8 +556,13 @@ def native_checks(tmp, text):
         value=int.from_bytes(image[matches[0]:matches[0]+size],'little') if matches else 0
         constants.append(f'M{width}(0x{address:x})=0x{value:x}'+('ULL' if width=='64' else 'u')+';')
     support=NATIVE_SUPPORT+helpers
-    baseline=''.join(body.replace('f_'+a+'_orig(', 'baseline_'+a+'(',1) for a,body in originals.items())
+    baseline=''.join(body.replace('f_'+a+'_orig(', 'baseline_'+a+'(',1)
+                     .replace('f_0068E2E0(c);','f_0068E2E0_orig(c);')
+                     for a,body in originals.items())
     harness=HARNESS.replace('static uint32_t other_suspension=0x7000;', '')
+    harness=harness.replace('    int target=atoi(argv[1]);', '''    setenv("NFS_SIMRATE_TIRE","1",1);
+    simrate_tire_set_hz(60);
+    int target=atoi(argv[1]);''')
     begin=harness.index('static void orig('); end=harness.index('static void fixture(void)')
     harness=harness[:begin]+support+'ORIGINALS\n'+baseline+harness[end:]
     # Set valid donor tyres, external interfaces, wheel inputs and native constants.
@@ -432,6 +592,10 @@ def native_checks(tmp, text):
     harness=harness.replace('{f_006AA020_orig,f_0069DA90_orig,f_006A9760_orig}',
                             '{baseline_006AA020,baseline_0069DA90,baseline_006A9760}')
     # Nothing in the native run may use the integration doubles' positive cases.
+    start=harness.index('    if(target>=80)')
+    end=harness.index('    } else if(target<15)',start)
+    harness=harness[:start]+'    car85_has_brake_curves=1;\n    if(target<15) {'+harness[end+len('    } else if(target<15) {'):]
+    harness=harness.replace('static unsigned brake_observations;\nstatic float observed_brakes[2];\n','')
     harness=harness[:harness.index('    } else if(target>=50)')]+r"""
     } else if(target>=40 && target<46) {
         fixture();
@@ -491,7 +655,7 @@ def native_checks(tmp, text):
     controls=compile_run(tmp,text,[0,1,2],'native_changed_originals',
                          harness=harness.replace('ORIGINALS',broken))
     assert all(p.returncode==1 for p in controls),[(p.returncode,p.stdout,p.stderr[-1000:]) for p in controls]
-    print('real generated originals: 18/18 CPU/FPU + 16 MiB snapshots PASS; changed originals FAIL 3/3')
+    print('real generated originals: 18/18 CPU/FPU + 16 MiB snapshots PASS with NFS_SIMRATE_TIRE=1 at 60 Hz; changed originals FAIL 3/3')
     bypass=[*range(15),30,31,32]
     for name,injected in [('bytes','M32(0x300)^=1;'),
                           ('cpu','c->st[c->top]+=1;'),
@@ -535,6 +699,11 @@ def off_fast_path(tmp):
     accepted=0
     for address in NATIVE_DIGESTS:
         body=source.split('_f_'+address+':',1)[1].split('.cfi_endproc',1)[0]
+        if address=='006AA020':
+            assert re.search(r'(?m)^_stock_wheel_forces:\n\s*\.quad\s+_f_006AA020_orig$',source)
+            assert re.search(r'(?m)^\tldr\s+(x\d+), .*_stock_wheel_forces@PAGEOFF\]\n\tbr\s+\1$',body)
+        else:
+            assert re.search(r'(?m)^\tb\s+_f_'+address+r'_orig\s*$',body),address
         if not re.search(r'(?m)^\t(?:st[a-z]*|bl(?:r)?|sub|add)\s|\bsp\b|_scope|_getenv',body):
             accepted+=1
     assert accepted==3,f'Off wrapper assembly: {accepted}/3 without helper calls or frame/scope writes'
@@ -546,6 +715,26 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         tmp=Path(d)
         off_fast_path(tmp)
+        tire_cases=compile_run(tmp,text,range(80,88),'simrate_tire')
+        for p in tire_cases: assert p.returncode==0,p.stdout+p.stderr[-3000:]
+        tire_source = (ROOT/'runtime/simrate_tire.c').read_text()
+        for tag, old, new, case in (
+            ('skip_zero', 'traction >= 0', 'traction > 0', 81),
+            ('undo_reset', 'MF32(tire + 0xD0) + entry->dt * delta', '20 + entry->dt * delta', 81),
+        ):
+            assert old in tire_source
+            mutant = tmp/f'{tag}.c'
+            mutant.write_text(tire_source.replace(old, new, 1))
+            result, = compile_run(tmp,text,[case],tag,tire_source=mutant)
+            assert result.returncode==1,result.stdout+result.stderr
+        print('Tire spin: 8/8 cases pass at 30/120/480 Hz, locked/unlocked, zero grip, sign, recontact, and rate changes; zero-traction and reset mutations FAIL 2/2')
+        brake_cases=compile_run(tmp,text,[70,71,72],'uc_brakes')
+        for p in brake_cases: assert p.returncode==0,p.stdout+p.stderr[-3000:]
+        no_shadow='M32(instance+8)=shadow;'
+        assert no_shadow in text
+        brake_control=compile_run(tmp,text.replace(no_shadow,'(void)shadow;',1),[70],'uc_brakes_no_shadow')[0]
+        assert brake_control.returncode==1,brake_control.stdout+brake_control.stderr
+        print('UC brake scope: 4/4 tires see the scaled live slots; 2/2 native/non-UC CPU and 16 MiB snapshots identical')
         settings_cases=[50,51,52,53,60,61,62,63]
         settings_good=compile_run(tmp,text,settings_cases,'settings')
         for p in settings_good: assert p.returncode==0,p.stdout+p.stderr[-3000:]

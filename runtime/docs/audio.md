@@ -29,6 +29,56 @@ controls. [Category routing, implementation and PCM proof](music_balance.md).
 - `NFS_AUDIO_TEST_DROP=<seconds>[/<failed-opens>],...` (test-only; default no drops): simulates output loss and failed reopen attempts; `0/N` fails N opens at creation.
 - `NFS_DSOUND_LOG=1` (test-only; default unset/off): enables verbose host DirectSound logging; any set value enables it.
 
+## MW voice capture
+
+`BOOT_DIAG_G4_CAPTURE=1` with `BOOT_DIAG` and `NFS_AUDIO=null` captures positioned gameplay voices. It is Off by default.
+Ginsu uses the car's synthesis handles. Bank voices follow the Csis instance through its AEMS graph and player to
+the full Snd handle and child slot. Collision impacts use the queued stitch wrapper, and scrapes use the moving
+controller. The coverage classes include engine layers and banks, traffic, sirens, rotor, collisions and world objects.
+`g4_voices.bin` starts with `G4TRACE1`. It carries lifetime events, source and listener XYZ, the Snd azimuth word,
+and the old and target dry and FX gains. Each render record carries the source frame, DSP identifiers, and a
+copy of the post-DSP mono floats in Snd's 16-bit sample units. The two paths record the 16-frame transition and its
+remainder separately. A host writer drains the bounded capture queue and reports drops and I/O status.
+
+`BOOT_DIAG_G4_PCM=1` also works with the voice observer Off. It records successful MW Snd DirectSound writes in
+`g4_pcm.s16le`, in FL, FR, C, LFE, BL, BR order. `mutant` requires the voice observer and changes one output sample
+for the null-sink identity control. `runtime/g4_capture_trace.py` summarizes a voice trace or compares two PCM files.
+`runtime/g4_capture_test.py` runs the translated MW refill with deterministic DSP inputs and checks the Off, On, and
+one-sample mutation outputs. Pass `--trace` with a voice trace to replay overlapping Ginsu and siren samples with fixed
+gain and bearing controls. A guard cutoff can leave voices active and truncate the last trace record.
+
+`BOOT_DIAG_G4_CAPTURE=null` records the inputs to the original 5.1 mixer and enables DirectSound PCM capture.
+The `G4NULL01` trace adds every render slot, the pending stop tails, and the mono FX returns before the game pans
+them into the master mix. It also records the game's interleaved output to verify the DirectSound frame alignment.
+With `NFS_AUDIO=null NFS_SND_MODE=3`, pass the resulting diagnostic directory to
+`runtime/g4_capture_test.py --null`. The replay runs the translated gain, ramp, tail, conversion and interleave
+kernels, using the gains computed by the game for each recorded position. The FX return is captured after its
+stateful reverb DSP. The report checks the reconstructed PCM against the matching DirectSound frames and repeats
+the comparison with a one-frame delay as a broken control.
+
+`NFS_G4_OBJECTS=on` (MW, default Off, `runtime/g4_live.h`) pans each bound, positioned gameplay voice's dry block
+live with the 5.1 pair panner (C 0°, fronts ±30°, surrounds ±110°, EA's own per-voice azimuth, 256-frame glide) into
+EA's master planes at the voice's chunk offset, and hides its EA dry gains (all but LFE) while both dry accumulation
+paths (flat 00823205..00823291, ramp 008229AF..00822B2E) run; the stop/declick residual 00822E1A takes the panned
+level. EA wet sends, LFE and unbound voices stay EA's mix. Objects ride EA's chunk, so they share its clock through
+pause, seek and device re-creation; a voice whose next block does not start where its last ended counts as a clock
+break. `unrouted` runs the hooks with no voice admitted (it must equal Off). Every 10 s of mixer audio and at exit,
+`events.log` gets `g4 objects: ... voices routed_frames unrouted_frames omitted_blocks chunks clock_breaks
+max_drift_frames residuals`. `G4_REPLAY_LIVE=1 runtime/g4_capture_test.py`'s harness (`--null` replay of a
+`G4NULL01` capture) runs the same live path on the captured gains, so Off and On replays are sample matched.
+`runtime/g4_live_test.py` checks Off = unrouted, LFE unchanged and the routed change against a model, with an
+omission-broken control. Not yet: 7.1 (the guest mix is six channels), per-voice distance and occlusion.
+
+`runtime/g4_capture_trace.py --coverage <diag>/g4_voices.bin` counts gameplay render frames and render-slot lifetimes
+with and without a position. A voice with both types of frames appears in both counts. Unclassified slots include the
+diffuse bed. Each bound voice logs up to one control observation per 1,024 rendered frames, including source and
+camera velocities, five-channel dry gain norm, Snd's pitch multiplier and the low-pass setting (Nyquist for bypass).
+Vehicle positions use the car centre. Impacts use a fixed contact point, and scrape velocities are estimated from
+successive captured positions.
+The table reports Pearson r and slope for distance in metres and signed radial velocity in m/s (positive receding),
+with gain in dB, pitch in cents and cutoff in Hz. The fits centre each voice individually. They can still include RPM,
+authored controls or changes in environment alongside the spatial terms.
+
 **Engine sound (`posaudio.c`, 2026-10-25; default Realistic):** F10 Audio > "Engine sound" / `NFS_ENGINE_SOUND=retail|realistic` (live). Retail: the player engine is one full-gain point that `SFXCTL_3DRearPos::UpdateParams` 004E5A80 puts 2 m behind the car centre in the hood/bumper cameras for every car, so 5.1 plays it from SL+SR only (chase camera: C only). Realistic changes only the pan of the player's own Ginsu engine voice (CARSFX_GinsuEngine 004EE3E0 whose CSTATE, +0x14, is the Rear Car Pos controller's): the engine sits at the car's real layout (table `kEngineCars`, keyed by the pvehicle collection key at `EAX_CarState+0x200`, Collection+0x20 = Attrib hash of the name; unknown cars keep the 2 m-behind point) relative to the camera (2D position/facing at 009144A0/009144C0 per view, the same inputs as `SetCameraAngle` 004B5D70), spread over an arc by its apparent size, plus a 10 % diffuse share, scaled to the retail gains' power. The controller output the mix map reads stays retail (its level curves depend on angle and distance), so loudness is unchanged. Measured hood camera: 0.2-0.6 m ahead of the car centre. `BOOT_DIAG` `posaudio:` lines gain `player_engine[realistic= key= layout= az= dist= cam_along= retail_check= updates= spread=] shares retail=C,FR,SR,SL,FL realistic=... power_db=` (`retail_check`: the retail source's azimuth recomputed from those inputs minus the one the game wrote, 0 +-14 of 65536 in races). Offline test: `runtime/posaudio_test.py`. **Player's tyre/road/body voices:** Realistic also moves the bank voices on the Rear Car Pos controller (the same 2 m-behind point) to the four wheels, matched by the angle word that controller gave the mix map (`rear` in `posaudio.c`, `rear_voice`): quarter power per wheel (track 1.56 m, wheelbase 2.7 m), each spread by apparent size, power unchanged. BOOT_DIAG: `soundstage:` gains `rear[seen= wheels=]` and a `rearpos[...]` speaker-use class; `soundstage-ctl:` one line per 3D controller class (vtable 008974F8 Col, 00897540 Scrape, 00897588 Car, 00898420 Left Wheel, 00898468 Right Wheel, 008984B0/008984F8 Right/Left Wind, 00898540 Fountain, 00898588 Woosh, 008985D0 Rear; view 0 another car, 1 the player's car in chase, 2 in hood/bumper) with where its source sits relative to the player's car and the speaker shares of the bank voices that carry its angle word; `soundstage-vrec:` / `soundstage-slots:` (every 30 s) voice-record words and voice slots per controller class.
 
 **Soundstage (same Engine sound switch):** Realistic also spreads AI racers' and cops' engines (CARSFX_GinsuEngine / CARSFX_AEMSEngine), traffic engines and cop sirens. How the game pans a source: the 3D controller (`SFXCTL_3DObjPos::GenerateSinglePlayerMix` 004B5E50, the player's `SFXCTL_3DRearPos` 004E5A80) writes a camera-relative azimuth and distance, the mix map turns them into the object's input words (`**(obj+0x10) & 0xFFFF` is the angle), the object hands the angle to Snd: the Ginsu engines synchronously (`_SND3dpos` in 004EE820/004EEA00), traffic/siren/AEMS engines through a Csis member block that the AEMS script reads later on the Snd thread (`SNDAEMSI_bankazimuth` 0081A0AC, FUN_0081F207 caller 0081A0D1; music/NIS streams `_SNDSTRM_setazimuth` 0081CF56), and `FUN_0081FE64` turns the angle into five gains. Realistic changes only that last step for these voices: the gains become the panner's average over the arc the car subtends at its distance (engine at its layout offset, siren on the roof; power of the game's gains kept), and the asynchronous voices are matched to their source by the angle word (a match whose angle is further from the source's recomputed azimuth than 3 deg + 1 m of travel is left retail). Retail, mix maps, levels, music, ambience and every other sound are untouched. BOOT_DIAG: `soundstage:` per second (registered/matched voices, spread/skipped/rejected, the azimuth gap, and per class player/ai/cop/traffic/siren/bank/stream/other the mean speaker shares and how many updates reach C / SL+SR) and `soundstage-callers:` (the pan call sites outside the source hooks). Offline test: `runtime/posaudio_test.py` (Retail byte-identical for AI/cop/traffic/siren, async matching, nine broken variants fail).

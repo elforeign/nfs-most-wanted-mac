@@ -342,7 +342,8 @@ static void session_open(void) {
 #if NFS_GAME == NFS_GAME_MW
                         "thermal\tlow_power\tapp_active\toccluded\tfullscreen\tgpu_wall\t"
                         "gpu_dev_util\tgpu_self_ms\tgpu_other_ms\tgpu_top\tgpu_mhz\t" SLOWLOG_COLUMNS
-                        "\tcpu_game_ms\tproc_cpu_ms\tproc_pcore_pct\tproc_ghz\tproc_faults\tsys_cpu_pct\tmem_pressure\tclock_low\n");   // slowclock.c
+                        "\tcpu_game_ms\tproc_cpu_ms\tproc_pcore_pct\tproc_ghz\tproc_faults\tsys_cpu_pct\tmem_pressure\tclock_low"   // slowclock.c
+                        "\tpresent_over_12_5_ms\tpresent_over_16_7_ms\n");
 #else
                         "thermal\tlow_power\tapp_active\toccluded\tfullscreen\tgpu_wall\n");
 #endif
@@ -603,6 +604,9 @@ void report_frame(uint64_t frame, uint32_t flow) {
             int clock_fresh = slow_sample.serial && slow_sample.serial != clock_serial;
             clock_serial = slow_sample.serial;
             slowclock_second(perf_f, slow_sample.enabled, frame, slow_sample.gpu.states, clock_fresh, report_session_dir(), s->t, report_note);
+            uint64_t over_12_5_ms, over_16_7_ms;
+            diag_take_present_hitches(&over_12_5_ms, &over_16_7_ms);
+            fprintf(perf_f, "\t%llu\t%llu", (unsigned long long)over_12_5_ms, (unsigned long long)over_16_7_ms);
 #endif
             fputc('\n', perf_f);
             fflush(perf_f);
@@ -653,72 +657,46 @@ void report_live(float *fps, float *p99, float *gpu) {
 
 // ---------------- the screenshot: one request per report save ----------------
 static int shot_wanted, shot_finished;
-static char shot_file[1100];
 static uint64_t shot_generation;
 static pthread_mutex_t shot_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t shot_condition = PTHREAD_COND_INITIALIZER;
-static CFDataRef shot_data;
-// The PNG queue calls this after encoding, so retaining the image never reads a file under the guest lock.
-void report_shot_ready(const char *path) {
+static ReportShot shot_encode;
+// Metal has filled the shared buffer. Hand it to the report writer without encoding on this callback.
+void report_shot_ready(uint64_t generation, ReportShot encode) {
     pthread_mutex_lock(&shot_lock);
-    int ours = shot_file[0] && !strcmp(path, shot_file);
-    pthread_mutex_unlock(&shot_lock);
-    // Each request has its own file, so an older encoder can never publish a newer request's image.
-    char prefix[1100];
-    snprintf(prefix, sizeof prefix, "%s/reports/.menu_frame-", userdata_dir());
-    int temporary = !strncmp(path, prefix, strlen(prefix));
-    if (!ours) { if (temporary) unlink(path); return; }
-    @autoreleasepool {
-        NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]];
-        CFDataRef image = data.length ? CFRetain((__bridge CFDataRef)data) : NULL;
-        pthread_mutex_lock(&shot_lock);
-        if (!strcmp(path, shot_file)) {
-            CFDataRef old = shot_data;
-            shot_data = image;
-            image = old;
-            shot_finished = 1;
-            pthread_cond_broadcast(&shot_condition);
-        }
-        pthread_mutex_unlock(&shot_lock);
-        if (image) CFRelease(image);
+    if (generation && generation == shot_generation && !shot_finished && !shot_wanted) {
+        shot_encode = encode;
+        shot_finished = 1;
+        pthread_cond_broadcast(&shot_condition);
     }
-    if (temporary) unlink(path);
+    pthread_mutex_unlock(&shot_lock);
 }
 static const char *reports_dir(void) {
     static char dir[1100];
     if (!dir[0]) { snprintf(dir, sizeof dir, "%s/reports", userdata_dir()); mkdir(dir, 0755); }
     return dir;
 }
-void report_request_shot(void) {
+static uint64_t report_request_shot(void) {
     pthread_mutex_lock(&shot_lock);
-    ++shot_generation;
+    uint64_t generation = ++shot_generation;
     shot_wanted = 1;
     shot_finished = 0;
-    shot_file[0] = 0;
-    CFDataRef old = shot_data;
-    shot_data = NULL;
+    shot_encode = nil;
     pthread_cond_broadcast(&shot_condition);
     pthread_mutex_unlock(&shot_lock);
-    if (old) CFRelease(old);
+    return generation;
 }
-// render_present.m: the next back buffer is encoded off the game thread to a request-specific file.
-int report_shot(char *path, size_t n) {
-    if (path[0]) return 0;
+// render_present.m claims the request when a frame is available with no competing capture.
+uint64_t report_shot(void) {
     pthread_mutex_lock(&shot_lock);
-    if (!shot_wanted) { pthread_mutex_unlock(&shot_lock); return 0; }
-    int length = snprintf(shot_file, sizeof shot_file, "%s/.menu_frame-%llu.png", reports_dir(),
-                          (unsigned long long)shot_generation);
-    if (length < 0 || (size_t)length >= sizeof shot_file || (size_t)length >= n) {
-        pthread_mutex_unlock(&shot_lock); return 0;
-    }
+    uint64_t generation = shot_wanted ? shot_generation : 0;
     shot_wanted = 0;
-    memcpy(path, shot_file, (size_t)length + 1);
     pthread_mutex_unlock(&shot_lock);
-    return 1;
+    return generation;
 }
 
-// Only the report writer waits. The guest, render and PNG queues must remain free to finish the capture.
-static CFDataRef report_wait_shot(uint64_t generation) {
+// Only the report writer waits for the GPU copy. It then owns the encoder and its shared buffer.
+static ReportShot report_wait_shot(uint64_t generation) {
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_sec += 2;
@@ -726,9 +704,15 @@ static CFDataRef report_wait_shot(uint64_t generation) {
     while (generation && generation == shot_generation && !shot_finished) {
         if (pthread_cond_timedwait(&shot_condition, &shot_lock, &deadline)) break;
     }
-    CFDataRef image = generation && generation == shot_generation && shot_finished && shot_data ? CFRetain(shot_data) : NULL;
+    ReportShot encode = nil;
+    if (generation && generation == shot_generation) {
+        encode = shot_encode;
+        shot_encode = nil;
+        shot_finished = 1;
+        shot_wanted = 0;
+    }
     pthread_mutex_unlock(&shot_lock);
-    return image;
+    return encode;
 }
 
 // ---------------- writing a report ----------------
@@ -771,21 +755,22 @@ const char *report_last_path(void) {
 
 // One owned, immutable snapshot. Only capture reads guest memory/settings/rings; the writer never does.
 typedef struct {
-    char *text[5];
-    size_t size[5];
+    char *text[4];
+    size_t size[4];
     char root[1100], log[1024];
-    CFDataRef shot;
     uint64_t shot_generation;
+    BlackboxExport blackbox;
+    BlackboxTrigger blackbox_trigger;
     char *category, *attach;
     struct tm tm;
 } ReportSnapshot;
 
 static void report_snapshot_free(ReportSnapshot *r) {
     if (!r) return;
-    for (int i = 0; i < 5; ++i) free(r->text[i]);
+    for (size_t i = 0; i < sizeof r->text / sizeof r->text[0]; ++i) free(r->text[i]);
     free(r->category);
     free(r->attach);
-    if (r->shot) CFRelease(r->shot);
+    blackbox_export_release(&r->blackbox);
     free(r);
 }
 
@@ -839,21 +824,11 @@ static ReportSnapshot *report_capture(const char *category, const char *note, co
         diag_ring_dump(f, 400);
         if (fclose(f)) goto fail;
     }
-    // Numeric history is copied before the asynchronous writer sees this snapshot.
-    f = open_memstream(&r->text[4], &r->size[4]);
-    if (!f) goto fail;
-    BlackboxTrigger blackbox_trigger = !attach ? BB_F10 : !strncmp(why ? why : "", "stall", 5) ? BB_STALL :
+    r->blackbox_trigger = !attach ? BB_F10 : !strncmp(why ? why : "", "stall", 5) ? BB_STALL :
         !strncmp(why ? why : "", "hang", 4) ? BB_HANG : BB_CRASH;
-    blackbox_export(f, blackbox_trigger);
-    if (fclose(f)) goto fail;
+    r->blackbox = blackbox_export_capture(r->blackbox_trigger, blackbox_now_ns());
     // Only copy paths here. File reads, image copying and redaction belong to the writer.
     fcntl(2, F_GETPATH, r->log);
-    pthread_mutex_lock(&shot_lock);
-    if (!attach) {
-        r->shot_generation = shot_generation;
-        if (shot_finished && shot_data) r->shot = CFRetain(shot_data);
-    }
-    pthread_mutex_unlock(&shot_lock);
     // report.txt, the summary on top
     f = open_memstream(&r->text[3], &r->size[3]);
     if (!f) goto fail;
@@ -881,7 +856,7 @@ static ReportSnapshot *report_capture(const char *category, const char *note, co
         fprintf(f, "game:       %s (game-flow %u), frame %llu, %.0f s since start%s\n", flow_name(flow), flow,
                 (unsigned long long)diag_current_frame(), uptime(), diag_on ? ", BOOT_DIAG on" : "");
         report_position(f, flow);
-        blackbox_summary(f, blackbox_trigger);
+        blackbox_summary(f, r->blackbox_trigger);
         fprintf(f, "display:    %s\n", sys_display);
         fprintf(f, "display:    %s\n", sys_edr);
         fprintf(f, "render:     ");
@@ -942,7 +917,7 @@ static void report_remove_stale_staging(const char *root) {
 // No guest lock needed. The potentially slow file, image and privacy work runs on the report queue for F10.
 static int report_store(ReportSnapshot *r, char *dir, size_t n) {
     dir[0] = 0;
-    if (!r->attach && !r->shot) r->shot = report_wait_shot(r->shot_generation);
+    ReportShot encode = r->shot_generation ? report_wait_shot(r->shot_generation) : nil;
     char stage[1400], path[1500];
     mkdir(r->root, 0755);
     int length = snprintf(stage, sizeof stage, "%s/" REPORT_STAGE_PREFIX "XXXXXX", r->root);
@@ -954,15 +929,12 @@ static int report_store(ReportSnapshot *r, char *dir, size_t n) {
         rmdir(stage);
         return 0;
     }
-    int have_shot = 0;
-    if (r->shot) {
+    int ok = 1, have_shot = 0;
+    if (encode) {
         snprintf(path, sizeof path, "%s/screenshot.png", stage);
-        FILE *image = fopen(path, "wb");
-        if (image) {
-            size_t bytes = (size_t)CFDataGetLength(r->shot);
-            have_shot = fwrite(CFDataGetBytePtr(r->shot), 1, bytes, image) == bytes;
-            if (fclose(image)) have_shot = 0;
-        }
+        have_shot = encode(path);
+        if (!have_shot && unlink(path) && errno != ENOENT) ok = 0;
+        encode = nil;
     }
     int have_log = r->log[0] && !report_private_attachment(r->log);
     int have_attach = r->attach != NULL && !report_private_attachment(r->attach);
@@ -976,26 +948,25 @@ static int report_store(ReportSnapshot *r, char *dir, size_t n) {
     }
     int have_profile = 0;                  // BOOT_DIAG: the session's CPU profile so far (diag_profile.h)
     if (diag_on && diag_dir) {
-        void diag_profile_session_write(void);
-        diag_profile_session_write();
-        char from[1200];
-        snprintf(from, sizeof from, "%s/profile_session.txt", diag_dir);
+        int diag_profile_report_write(const char *path);
         snprintf(path, sizeof path, "%s/profile.txt", stage);
-        if (!access(from, R_OK)) { copy_tail(from, path, 0); have_profile = !access(path, R_OK); }
+        have_profile = diag_profile_report_write(path);
+        if (!have_profile && unlink(path) && errno != ENOENT) ok = 0;
     }
     const char *names[] = {"settings", "stats", "events", "report", "blackbox"};
-    int ok = 1;
     for (int i = 0; i < 5; ++i) {
         snprintf(path, sizeof path, "%s/%s.txt", stage, names[i]);
         FILE *f = fopen(path, "w");
         if (!f) { ok = 0; continue; }
-        if (fwrite(r->text[i], 1, r->size[i], f) != r->size[i]) ok = 0;
+        if (i == 4) blackbox_export_dump(f, &r->blackbox, r->blackbox_trigger);
+        else if (fwrite(r->text[i], 1, r->size[i], f) != r->size[i]) ok = 0;
         if (i == 3) {
             if (!r->attach && !have_shot)
                 fprintf(f, "\nscreenshot: omitted (this report's capture was unavailable or did not finish within 2 seconds)\n");
             fprintf(f, "\nfiles: report.txt%s, stats.txt, events.txt%s, settings.txt, blackbox.txt%s%s\n", have_shot ? ", screenshot.png" : "",
                     have_log ? ", log.txt" : "", have_attach ? ", crash.txt" : "", have_profile ? ", profile.txt" : "");
         }
+        if (ferror(f)) ok = 0;
         if (fclose(f)) ok = 0;
     }
     if (ok) ok = ReportRedactBundle([NSString stringWithUTF8String:stage]);
@@ -1046,22 +1017,35 @@ const char *report_write(const char *category, const char *note, const char *why
 }
 
 static dispatch_queue_t report_queue;
+static dispatch_group_t report_jobs;
 static int report_pending;
-static void report_drain(void) { if (report_queue) dispatch_sync(report_queue, ^{}); }
+static void report_drain(void) {
+    // No more frames can claim an outstanding request after the game has exited.
+    pthread_mutex_lock(&shot_lock);
+    if (shot_wanted) {
+        shot_wanted = 0;
+        shot_finished = 1;
+        pthread_cond_broadcast(&shot_condition);
+    }
+    pthread_mutex_unlock(&shot_lock);
+    // On timeout an unfinished bundle stays in its private stage for stale-stage cleanup.
+    dispatch_group_wait(report_jobs, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+}
 void portmenu_status(const char *fmt, ...);
 // The main thread owns pending/UI state. Repeated presses keep one pending save, with no unbounded queue.
 void report_save_async(const char *category, const char *note) {
     if (report_pending) { portmenu_status("Saving report..."); return; }
-    report_request_shot();
     ReportSnapshot *r = report_capture(category, note, NULL, NULL);
     if (!r) { portmenu_status("Couldn't write the report"); return; }
+    r->shot_generation = report_request_shot();
     if (!report_queue) {
         report_queue = dispatch_queue_create("nfsmw.reports", DISPATCH_QUEUE_SERIAL);
+        report_jobs = dispatch_group_create();
         atexit(report_drain);
     }
     report_pending = 1;
     portmenu_status("Saving report...");
-    dispatch_async(report_queue, ^{
+    dispatch_group_async(report_jobs, report_queue, ^{
         @autoreleasepool {
             char dir[1400];
             int ok = report_store(r, dir, sizeof dir);

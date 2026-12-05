@@ -9,6 +9,7 @@
 #include "headlights_compat.inc"
 #include "roadfilm.m"
 #include "headlights_culling.inc"
+#include "night_lamps.h"
 
 uint8_t *G;
 Device dev;
@@ -17,20 +18,41 @@ id<MTLCommandQueue> queue;
 id<MTLCommandBuffer> cmd;
 id<MTLRenderCommandEncoder> enc;
 uint64_t frame_serial=71;
-int pass_dirty=1,diag_on;
+int pass_dirty=1,diag_on,gpt_on;
+static int fixture_samples=1;
+static uint64_t sky_passes;
+static int ray_requested;
+static unsigned ray_maps,sky_ray_maps;
+int render_msaa_samples(void) { return fixture_samples; }
+void f_006DE210_orig(Cpu *c) {
+    sky_passes=counters.passes;
+    sky_ray_maps=ray_maps;
+    c->esp+=4;
+}
+void gpt_render(MTLRenderPassDescriptor *pass,const char *fmt,...) {(void)pass;(void)fmt;}
+void gpt_name(id<MTLCommandEncoder> encoder) {(void)encoder;}
 uint32_t q_active;
 static float lamp_level=1;
 float daynight_lamp_level(void){return lamp_level;}
 static float night_scale=1;
+int rt_shadow_requested(void) { return ray_requested; }
+int rt_shadow_beams(const HLGpuLamp lamps[2]) { (void)lamps; ray_maps+=ray_requested; return ray_requested; }
+id<MTLTexture> rt_shadow_beam_map(unsigned light) { (void)light; return nil; }
 float daynight_headlight_scale(void){return night_scale;}
+int daynight_lamps_active;
+const NightLamp *night_lamps_current(unsigned *count){*count=0;return NULL;}
 MatWaterDraw mat_water_draw;
 MatGrassDraw mat_grass_draw;
+MatTreesDraw mat_trees_draw;
+Obj *obj(uint32_t g){(void)g;return NULL;}
+RenderTex *gpu_tex(Obj *o){(void)o;return NULL;}
 static unsigned checks,failures,guest_calls,guest_allocations,texture_allocations,draws;
 static unsigned main_draws,main_guest,main_allocations,main_textures;
 static const char *mutation;
 static int blocker,queued,missing_caster,floor_receiver;
 static unsigned selected,tree_visits;
-static uint32_t scratch_address=0x200000;
+static unsigned injected_rows;
+static int overflow_second,fail_workspace;
 static SmResult world_vs,world_ps;
 static id<MTLFunction> native_vs,projected_vs,caster_vs,native_ps,projected_ps;
 static id<MTLTexture> diffuse,output;
@@ -47,9 +69,9 @@ static int near(double a,double b,double tolerance){return isfinite(a)&&fabs(a-b
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d { ++texture_allocations;return [real newTextureWithDescriptor:d]; }
 - (id)forwardingTargetForSelector:(SEL)s {return real;}
 @end
-static const char *held_variant;static int listed_on;
+static const char *held_variant;static int listed_on,listed_night;
 int postfx_look_variant(const char *s){return held_variant&&!strcmp(s,held_variant);}
-int postfx_look_listed(const char *s){return listed_on&&!strcmp(s,"headlighton");}
+int postfx_look_listed(const char *s){return (listed_on&&!strcmp(s,"headlighton"))||(listed_night&&!strcmp(s,"beamnew"));}
 /* D3D9 reference counts as d3d9.m keeps them: the device owns one reference
  * per binding. A count reaching zero frees the object (freed_bound counts a
  * free while the device or the snapshot still names it). */
@@ -60,10 +82,15 @@ void d3d9_release_guest(uint32_t g){if(--*refs(g)==0)++freed_bound;}
 static void guest_bind(uint32_t *slot,uint32_t g){if(*slot==g)return;if(g)d3d9_addref_guest(g);uint32_t old=*slot;*slot=g;if(old)d3d9_release_guest(old);}
 void diag_event(const char *s,...){(void)s;}
 int diag_shot_due(uint64_t frame){(void)frame;return 0;}
-uint32_t gmalloc_try(uint32_t n){++guest_allocations;CHECK(n<1500000);return scratch_address;}
-void end_pass(void){if(enc){[enc endEncoding];enc=nil;}pass_dirty=1;}
+uint32_t gmalloc_try(uint32_t n){
+    ++guest_allocations;CHECK(n<3000000);
+    if(n>1500000&&fail_workspace)return 0;
+    return n>1500000?0x400000:0x200000;
+}
+void gfree(uint32_t p){CHECK(!p||p==0x200000);}
+void end_encoder(void){if(enc){[enc endEncoding];enc=nil;}pass_dirty=1;}
 void ensure_cmd(void){if(!cmd)cmd=[queue commandBuffer];}
-static void finish(void){end_pass();if(cmd){[cmd commit];[cmd waitUntilCompleted];CHECK(cmd.status==MTLCommandBufferStatusCompleted);cmd=nil;}}
+static void finish(void){end_encoder();if(cmd){[cmd commit];[cmd waitUntilCompleted];CHECK(cmd.status==MTLCommandBufferStatusCompleted);cmd=nil;}}
 static id<MTLLibrary> library(const char *s){NSError *e=nil;id<MTLLibrary> l=[mtl newLibraryWithSource:[NSString stringWithUTF8String:s] options:nil error:&e];if(!l){fprintf(stderr,"MSL: %s\n",e.localizedDescription.UTF8String);exit(2);}return l;}
 static char *mutate(char *s){
     if(!mutation)return s;
@@ -71,7 +98,7 @@ static char *mutate(char *s){
     if(!strcmp(mutation,"projection")){old="return hl_linear(saturate(albedo))*e*";replacement="return hl_linear(saturate(albedo))*0.0f*e*";}
     if(!strcmp(mutation,"falloff")){old="fade/(r*r)*hl_visibility";replacement="fade/r*hl_visibility";}
     if(!strcmp(mutation,"shadows")){old="fade/(r*r)*hl_visibility(p,gn,l,map)";replacement="fade/(r*r)*1.0f";}
-    if(!strcmp(mutation,"absolute")){old="float4 q=hl_transform(float4(p-l.position.xyz,0),l.vp);q.z-=.100083402836f;return q;";replacement="return hl_transform(float4(p,1),l.vp);";}
+    if(!strcmp(mutation,"absolute")){old="float4 q=hl_transform(float4(p-l.position.xyz,0),l.vp);q.z-=.1f*hl_depth_a(l);return q;";replacement="return hl_transform(float4(p,1),l.vp);";}
     if(old){CHECK(strstr(s,old));CHECK(hl_edit(&s,old,replacement));}return s;
 }
 static SmResult translate(const char *path){FILE *f=fopen(path,"rb");if(!f){fprintf(stderr,"missing %s\n",path);exit(3);}fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);uint32_t *words=malloc(n);CHECK(fread(words,1,n,f)==(size_t)n);fclose(f);SmOptions o;sm_default_options(&o);SmResult r={0};if(sm_translate(words,n/4,&o,&r)){fprintf(stderr,"translate: %s\n",r.error);exit(2);}free(words);return r;}
@@ -160,6 +187,14 @@ uint32_t call_guest(Cpu *c,uint32_t address,int n,const uint32_t *args){
         CHECK(n==1);CHECK(c->ecx==0x140000);CHECK(M32(args[0]+0xc4)==UINT32_MAX);
         Cpu guest=*c;guest.esp=0x1a0000;guest.cw=0x37f;M32(guest.esp)=0xdead;M32(guest.esp+4)=args[0];
         unsigned before=selected;f_00729640(&guest);CHECK(guest.esp==0x1a0008);++tree_visits;
+        if(injected_rows&&prepared.lamps[cast_index].right[3]>AUTOBEAM_LOW_RANGE) {
+            uint32_t end=M32(args[0]+0x90),start=M32(args[0]+0x88);
+            unsigned capacity=(end-start)/12;
+            unsigned rows=overflow_second&&cast_index==1?capacity:injected_rows;
+            if(rows>capacity)rows=capacity;
+            M32(args[0]+0x8c)=start+12*rows;
+            CHECK(M32(0x915F84)+64*rows<M32(0x915F88));
+        }
         queued=blocker&&selected>before;return 0;
     }
     case 0x00723FA0: {
@@ -174,6 +209,63 @@ uint32_t call_guest(Cpu *c,uint32_t address,int n,const uint32_t *args){
     default:fprintf(stderr,"unexpected guest %08x\n",address);exit(2);
     }
 }
+static void sky_schedule_case(int samples, float level, int original, unsigned before_sky, unsigned total) {
+    const uint32_t cull=0x160000, view=0x919650;
+    Cpu sky={.esp=cull-0xf0}, scenery={.esp=cull-0xec,.ecx=cull};
+    M32(sky.esp)=0x006DED21u;
+    M32(scenery.esp)=0x006DED37u;
+    fixture_samples=samples;
+    lamp_level=level;
+    diag_on=original||getenv("BOOT_DIAG_BEAM_PROFILE")!=NULL;
+    held_variant=original ? "beamskyorig" : NULL;
+    ++frame_serial;
+    uint64_t start=counters.passes;
+    f_006DE210(&sky);
+    CHECK(sky_passes-start==before_sky);
+    CHECK(sky.esp==cull-0xec);
+    headlights_prepare(&scenery,view,0x20);
+    CHECK(counters.passes-start==total);
+    CHECK(valid==(total>0));
+    printf("sky schedule: %dx, level %.0f, original %d, maps before sky %llu, total %llu\n",
+           samples,level,original,(unsigned long long)(sky_passes-start),
+           (unsigned long long)(counters.passes-start));
+    fixture_samples=1;
+    lamp_level=1;
+    diag_on=0;
+    held_variant=NULL;
+}
+
+// Ray beam maps keep the raster schedule: one generation per frame, before the sky opens the
+// multisampled scene pass, and the scenery call reuses it. The held original order is the broken control.
+static void sky_ray_case(int samples, int original, unsigned before_sky) {
+    const uint32_t cull=0x160000, view=0x919650;
+    Cpu sky={.esp=cull-0xf0}, scenery={.esp=cull-0xec,.ecx=cull};
+    M32(sky.esp)=0x006DED21u;
+    M32(scenery.esp)=0x006DED37u;
+    fixture_samples=samples;
+    ray_requested=1;night_scale=8192;diag_on=1;listed_night=1;
+    held_variant=original ? "beamskyorig" : NULL;
+    if(!cookie) {
+        MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
+        cookie=[mtl newTextureWithDescriptor:td];
+    }
+    ++frame_serial;
+    uint64_t passes=counters.passes;
+    unsigned start=ray_maps;
+    f_006DE210(&sky);
+    CHECK(sky_ray_maps-start==before_sky);
+    CHECK(sky.esp==cull-0xec);
+    headlights_prepare(&scenery,view,0x20);
+    CHECK(ray_maps-start==1);
+    CHECK(valid&&ray_receiver);
+    CHECK(counters.passes==passes);
+    printf("ray sky schedule: %dx, original %d, ray maps before sky %u, total %u\n",
+           samples,original,sky_ray_maps-start,ray_maps-start);
+    fixture_samples=1;
+    ray_requested=0;night_scale=1;diag_on=0;listed_night=0;
+    held_variant=NULL;
+}
+
 static void game_fixture(void){
     G=calloc(1,16*1024*1024);CHECK(G!=NULL);
     const uint32_t view=0x919650,platform=0x150000,camera=0x151000,conn=0x120000,info=0x121000;
@@ -228,6 +320,41 @@ static void prepare_fixture(void){
     CHECK(!memcmp(&before,&dev,sizeof dev));
     finish();
 }
+static void autobeam_cull_proof(void) {
+    setenv("NFS_HEADLIGHT_PROJECTION","on",1);option=-1;diag_on=1;
+    uint32_t player=M32(M32(0x9B37CC));
+    M32(player+0x34)=0x1b0000;MF32(0x1b0000)=1;
+    M32(player+0x38)=0x1b0100;MF32(0x1b0100)=20;
+    MF32(0x9259BC)=1.f/60;
+
+    fail_workspace=1;
+    prepare_fixture();
+    CHECK(valid&&prepared.lamps[0].right[3]==120&&storage_rows==5000);
+    fail_workspace=0;autobeam_reset();
+
+    injected_rows=5001;
+    prepare_fixture();
+    float wide=prepared.lamps[0].right[3];
+    printf("A4 cull: %u requested, %u capacity, valid %d, range %.0f m\n",
+           injected_rows,storage_rows,valid,wide);
+    CHECK(valid&&wide==250&&prepared.lamps[1].right[3]==250);
+    CHECK(prepared.lamps[0].forward[3]==1);
+    CHECK(hl_planes(0x150000,&prepared.lamps[0]));
+    CHECK(visible(0,0,249)&&!visible(0,0,251));
+    memset(G+0x150140,0,0x60);
+
+    unsigned before=(unsigned)counters.passes;
+    overflow_second=1;++frame_serial;
+    prepare_fixture();
+    const int low=valid&&prepared.lamps[0].right[3]==120&&prepared.lamps[1].right[3]==120;
+    const unsigned passes=(unsigned)counters.passes-before; // high left, then both low maps
+    printf("A4 cull overflow: fresh low maps %d, passes %u (expected 3)\n",low,passes);
+    CHECK(low&&passes==3&&prepared.lamps[0].forward[3]==0);
+    overflow_second=0;injected_rows=0;++frame_serial;
+    prepare_fixture();
+    CHECK(valid&&prepared.lamps[0].right[3]==120); // forced high respects fallback hold
+}
+
 static float render_receiver(int enabled,float *alpha){
     static id<MTLRenderPipelineState> base,beam;
     if(!base){base=pipeline(native_vs,native_ps,0);beam=pipeline(projected_vs,projected_ps,0);}
@@ -261,7 +388,7 @@ static void clear_maps(void){
 }
 static void shadow_fixture(int shape){
     blocker=shape;casting=1;cast_index=0;clear_map=1;ensure_cmd();enc=headlights_encoder(cmd);
-    shadow_geometry();end_pass();casting=0;finish();
+    shadow_geometry();end_encoder();casting=0;finish();
 }
 static void sources(const char *root){
     const char *groups[]={"world","worldnormalmap","worldreflect","car"};unsigned compiled=0,covered=0,coated=0;
@@ -331,7 +458,14 @@ static void wall_self_shadow(int right_only){
     bind_native(e,v,6);headlights_bind(e,&k,0);[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];[e endEncoding];casting=0;finish();
     const char *entry="struct WallIn {float4 p [[position]];float3 world [[user(hl_world)]];};\n"
     "fragment float4 wall_ps(WallIn p [[stage_in]],constant HLConstants &k [[buffer(0)]],depth2d<float> map [[texture(0)]]) {"
-    "return float4(hl_visibility(p.world,cross(dfdx(p.world),dfdy(p.world)),k.lamps[k.frame.w],map));}\n";
+    "float3 n=cross(dfdx(p.world),dfdy(p.world));"
+    "float raster=hl_visibility(p.world,n,k.lamps[k.frame.w],map);"
+    "float ray=hl_visibility(p.world,n,k.lamps[k.frame.w],map,.0000002f,true);"
+    "float2 size=float2(map.get_width(),map.get_height()),uv=p.p.xy/256.f;"
+    "float2 base=floor(uv*size-.5f);"
+    "uint2 a=uint2(clamp(base,0.f,size-1)),b=uint2(clamp(base+1.f,0.f,size-1));"
+    "float4 taps=float4(map.read(a),map.read(uint2(b.x,a.y)),map.read(uint2(a.x,b.y)),map.read(b));"
+    "return float4(raster,ray,any(hl_ray_depths(map,base)!=taps),any(taps!=taps.x));}\n";
     char *source=NULL;asprintf(&source,"%s\n%s",headlights_msl(),entry);id<MTLFunction> ps=[library(source) newFunctionWithName:@"wall_ps"];free(source);
     MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:256 height:256 mipmapped:NO];
     td.usage=MTLTextureUsageRenderTarget;id<MTLTexture> texture=[mtl newTextureWithDescriptor:td];
@@ -339,11 +473,22 @@ static void wall_self_shadow(int right_only){
     pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
     CHECK(headlights_draw(&world_vs,0x8abb0769bddd41b4ULL,1,&k)==HL_RECEIVER);
     ensure_cmd();e=[cmd renderCommandEncoderWithDescriptor:pass];[e setRenderPipelineState:pipeline(projected_vs,ps,0)];bind_native(e,v,6);headlights_bind(e,&k,0);
-    [e setFragmentBytes:&k length:sizeof k atIndex:0];[e setFragmentTexture:maps[right_only] atIndex:0];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];[e endEncoding];finish();
+    [e setFragmentBytes:&k length:sizeof k atIndex:0];[e setFragmentTexture:active_maps->depth[right_only] atIndex:0];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];[e endEncoding];finish();
     float *pixels=malloc(256*256*16);[texture getBytes:pixels bytesPerRow:256*16 fromRegion:MTLRegionMake2D(0,0,256,256) mipmapLevel:0];
-    double sum=0,square=0;unsigned n=0;for(int y=64;y<192;++y)for(int x=64;x<192;++x){float a=pixels[(y*256+x)*4];sum+=a;square+=a*a;++n;}free(pixels);
+    double sum=0,square=0,ray_sum=0;
+    unsigned n=0,tap_errors=0,nonuniform_taps=0;
+    for(int y=64;y<192;++y)for(int x=64;x<192;++x){
+        const float *pixel=pixels+(y*256+x)*4;
+        sum+=pixel[0];square+=pixel[0]*pixel[0];ray_sum+=pixel[1];++n;
+        tap_errors+=pixel[2]>0;
+        nonuniform_taps+=pixel[3]>0;
+    }
+    free(pixels);
     double mean=sum/n,grain=255*sqrt(fmax(0,square/n-mean*mean));
     printf("wall visibility grain %.6f/255 mean %.6f (maximum 1; right only %d)\n",grain,mean,right_only);CHECK(mean>.99);CHECK(grain<=1);
+    printf("ray receiver wall visibility %.6f\n",ray_sum/n);CHECK(ray_sum/n>.99);
+    printf("ray depth gather: %u mismatches, %u nonuniform footprints\n",tap_errors,nonuniform_taps);
+    CHECK(tap_errors==0 && nonuniform_taps>0);
     translation[0]=translation[1]=translation[2]=0;install_camera(25,1.15,-.571);install_lamps(0);clear_maps();
 }
 /* One optical edge number: largest adjacent grayscale step in a .002-degree
@@ -369,10 +514,212 @@ static void beam_edges(void){
     float step=0;for(int y=0;y<2;++y)for(int x=1;x<512;++x)step=fmaxf(step,255*fabsf(pixels[y][x][0]-pixels[y][x-1][0]));
     printf("beam angular edge step %.6f/255 (maximum 10)\n",step);CHECK(step<=10);
 }
+/* The night checks use the player's unmodified cookie and production lighting
+ * functions. The legacy path is the broken control, including its original
+ * grid, normal response and lack of a light shoulder. */
+static void night_artifact_result(const float out[8][512][4]) {
+    float at90=-1,at10=-1,reach=0,angular[2]={1,1},mean=0,squares=0;
+    unsigned far=0,clipped=0;
+    for(int x=0;x<512;++x){
+        float distance=.25f*(x+.5f);
+        if(at90<0&&out[0][x][1]<=.9f)at90=distance;
+        if(at10<0&&out[0][x][1]<=.1f)at10=distance;
+        if(distance>=80&&distance<100){reach+=out[0][x][0];++far;}
+        for(int axis=0;axis<2&&x>0;++axis){
+            int row=axis?6:2;
+            float a=out[row][x][0],b=out[row][x-1][0];
+            angular[axis]=fmaxf(angular[axis],fmaxf(a,b)/fminf(a,b));
+        }
+        float wall=out[4][x][0];
+        clipped+=wall>=250.f/255;
+        mean+=wall; squares+=wall*wall;
+    }
+    mean/=512;
+    float texture=sqrtf(fmaxf(0,squares/512-mean*mean));
+    printf("A1 Metal: far/side .1 degree %.3f/%.3f, fade %.2f m, road 80-100 m %.5f, wall clip %.2f%%, wall texture std %.5f\n",
+           angular[0],angular[1],at10-at90,reach/far,100.f*clipped/512,texture);
+    CHECK(angular[0]<=2.5f&&angular[1]<=2.5f);CHECK(at10-at90>=20.f);
+    CHECK(reach/far>=.015f);CHECK(clipped<=.02f*512);CHECK(texture>=.015f);
+}
+
+static void night_proof(const char *pixels,const char *surfaces,int legacy,int artifacts) {
+    FILE *file=fopen(pixels,"rb");CHECK(file!=NULL);if(!file)return;
+    unsigned char bytes[128*64*4];CHECK(fread(bytes,1,sizeof bytes,file)==sizeof bytes);fclose(file);
+    MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:128 height:64 mipmapped:NO];
+    td.usage=MTLTextureUsageShaderRead;cookie=[mtl newTextureWithDescriptor:td];
+    [cookie replaceRegion:MTLRegionMake2D(0,0,128,64) mipmapLevel:0 withBytes:bytes bytesPerRow:128*4];
+    CHECK(hl_resources());clear_maps();
+    HLConstants k={0};HLLamp lamp={.right={1,0,0},.up={0,1,0},.forward={0,0,1},.enabled=1};
+    headlights_pack_lamp(&lamp,&k.lamps[0]);k.lamps[0].position[3]=NIGHT_LIGHT_UNIT;
+    k.frame[0]=k.frame[1]=1;k.frame[2]=1;
+    k.light[0]=legacy?0.0f:1.0f/(float)cookie.height;k.light[1]=NIGHT_LIGHT_UNIT;k.light[2]=NIGHT_LIGHT_KNEE;
+    if(artifacts){
+        lamp.up=(HLVec3){0,0,1};lamp.forward=(HLVec3){0,1,0};
+        headlights_pack_lamp(&lamp,&k.lamps[0]);k.lamps[0].position[3]=NIGHT_LIGHT_UNIT;
+        k.optics[0]=1.05f;k.optics[1]=.85f;k.optics[2]=artifacts==2?.039f:HL_ROAD_CODE_GAIN;k.optics[3]=artifacts==5?2:artifacts!=2;
+    }
+    /* Road texels 10 m ahead: asphalt, paint and an orange leaf decal. */
+    const char *colour_entry=
+    "vertex float4 night_vs(uint i [[vertex_id]]) {return float4(i==1?3.0f:-1.0f,i==2?3.0f:-1.0f,0,1);}\n"
+    "fragment float4 night_ps(float4 xy [[position]],constant HLConstants &k [[buffer(9)]],"
+    "depth2d<float> a [[texture(16)]],depth2d<float> b [[texture(17)]],texture2d<float> c [[texture(18)]]) {\n"
+    " float3 albedo=xy.x<170?float3(.35f):xy.x<340?float3(.9f):float3(.75f,.5f,.25f);\n"
+    " return float4(hl_light(float3(0,10,-.65f),float3(0,0,1),albedo,float3(1),k,a,b,c,1),1);}\n";
+    const char *entry=
+    "vertex float4 night_vs(uint i [[vertex_id]]) {return float4(i==1?3.0f:-1.0f,i==2?3.0f:-1.0f,0,1);}\n"
+    "fragment float4 night_ps(float4 xy [[position]],constant HLConstants &k [[buffer(9)]],"
+    "depth2d<float> a [[texture(16)]],depth2d<float> b [[texture(17)]],texture2d<float> c [[texture(18)]]) {\n"
+    " float3 p=float3(0,-.65f,2+xy.x*58/512),n=float3(0,1,0);\n"
+    " if(xy.y>=1){float v=-2+xy.x*4/512;p=float3(25*tan(.05f),25*tan(v*.01745329252f),25);n=float3(0,0,-1);}\n"
+    " float e=hl_light(p,n,float3(.1f),float3(1),k,a,b,c,xy.y<1?1:0).x;\n"
+    " float e2=hl_light(p,n,float3(.2f),float3(1),k,a,b,c,xy.y<1?1:0).x;\n"
+    " return float4(e,e2,(k.light.x>0?hl_retail_cookie(2.8648f,-2+xy.x*4/512,c):hl_cookie(2.8648f,-2+xy.x*4/512)),1);}\n";
+    const char *artifact_entry=
+    "vertex float4 night_vs(uint i [[vertex_id]]) {return float4(i==1?3.0f:-1.0f,i==2?3.0f:-1.0f,0,1);}\n"
+    "fragment float4 night_ps(float4 xy [[position]],constant HLConstants &k [[buffer(9)]],"
+    "depth2d<float> a [[texture(16)]],depth2d<float> b [[texture(17)]],texture2d<float> c [[texture(18)]]) {\n"
+    " xy.y=floor(xy.y*.5f);"
+    " float r=.25f*xy.x,h=0,v=-2,native=0;float3 p=float3(0,r,-.65f),n=float3(0,0,1),albedo=float3(.22f);\n"
+    " if(xy.y>=1){r=28;v=xy.y<2?(-10+xy.x*.1f):-2;h=xy.y>=3?(-25+xy.x*.1f):0;"
+    "  float x=r*tan(h*.01745329252f);p=float3(x,r,length(float2(x,r))*tan(v*.01745329252f));n=float3(0,-1,0);albedo=float3(.6f);native=.006f;}\n"
+    " if(xy.y>=2&&xy.y<3)albedo=float3(.56f+.18f*sin(xy.x*.22f));\n"
+    " float e=hl_light(p,n,albedo,float3(1),k,a,b,c,xy.y<1?1:0).x;\n"
+    " return float4(saturate(e+native),hl_range_fade(r,k.optics.w>0),0,1);}\n";
+    const char *reach_entry=
+    "vertex float4 night_vs(uint i [[vertex_id]]) {return float4(i==1?3.0f:-1.0f,i==2?3.0f:-1.0f,0,1);}\n"
+    "fragment float4 night_ps(float4 xy [[position]],constant HLConstants &k [[buffer(9)]],"
+    "depth2d<float> a [[texture(16)]],depth2d<float> b [[texture(17)]],texture2d<float> c [[texture(18)]]) {\n"
+    " float3 p=float3(.05f*(xy.y-.5f),.5f*(xy.x-.5f),-.65f);\n"
+    " return float4(hl_light(p,float3(0,0,1),float3(.22f),float3(1),k,a,b,c,1),1);}\n";
+    const char *fragment=artifacts>=4?colour_entry:artifacts==3?reach_entry:artifacts?artifact_entry:entry;
+    char *source=NULL;asprintf(&source,"%s\n%s",headlights_msl(),fragment);
+    id<MTLLibrary> lib=library(source);free(source);
+    MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=[lib newFunctionWithName:@"night_vs"];pd.fragmentFunction=[lib newFunctionWithName:@"night_ps"];pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA32Float;
+    NSError *error=nil;id<MTLRenderPipelineState> pipe=[mtl newRenderPipelineStateWithDescriptor:pd error:&error];CHECK(pipe!=nil);
+    unsigned rows=artifacts?8:2;
+    td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:512 height:rows mipmapped:NO];td.usage=MTLTextureUsageRenderTarget;id<MTLTexture> target=[mtl newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.colorAttachments[0].texture=target;pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+    float out[8][512][4],low=0;
+    for(int high=0;high<1+(artifacts==3);++high) {
+        if(high){
+            hl_pack_lamp(&lamp,&k.lamps[0],1);
+            k.lamps[0].position[3]=NIGHT_LIGHT_UNIT;
+        }
+        ensure_cmd();id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass];[e setRenderPipelineState:pipe];headlights_bind(e,&k,1);[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];finish();
+        [target getBytes:out bytesPerRow:512*16 fromRegion:MTLRegionMake2D(0,0,512,rows) mipmapLevel:0];
+        if(!high)low=out[0][100][0];
+    }
+    if(artifacts==3){
+        float high=out[0][200][0];
+        printf("C1: high 100 m %.7f / low 50 m %.7f = %.4f (minimum 1)\n",high,low,high/low);
+        CHECK(low>0&&high>=low);
+        return;
+    }
+    if(artifacts>=4){
+        /* Production: paint/asphalt 2.571 (the texture code ratio), leaf red/blue 3.000.
+         * Held earlier curve (night-colour-old): 1.280 and 10.270, both fail. */
+        const float *asphalt=out[0][85],*paint=out[0][255],*leaf=out[0][425];
+        printf("night colour: paint/asphalt %.3f (minimum 2), leaf red/blue %.3f (maximum 3.05)\n",paint[1]/asphalt[1],leaf[0]/leaf[2]);
+        CHECK(asphalt[1]>0&&paint[1]/asphalt[1]>=2);CHECK(leaf[2]>0&&leaf[0]/leaf[2]<=3.05f);
+        return;
+    }
+    if(artifacts){night_artifact_result(out);return;}
+    float cap=.0100228256f*NIGHT_LIGHT_UNIT*NIGHT_LIGHT_KNEE/314.159265359f,maximum=0,spill=0,ratio_error=0,angular=1,optical_peak=0;
+    for(int x=0;x<512;++x)optical_peak=fmaxf(optical_peak,out[1][x][2]);
+    for(int y=0;y<2;++y)for(int x=0;x<512;++x){
+        maximum=fmaxf(maximum,out[y][x][0]);
+        if(out[y][x][0]>1e-6f)ratio_error=fmaxf(ratio_error,fabsf(out[y][x][1]/out[y][x][0]-3.302938f));
+        if(y==1&&x>=330&&x<=350)spill=fmaxf(spill,out[y][x][0]);
+        /* Compare .1 degree neighbours where the cookie exceeds 1% of peak;
+         * the painted zero outside its footprint is not a beam cut-off. */
+        if(y==1&&x>=13&&out[y][x][2]>optical_peak*.01f&&out[y][x-13][2]>optical_peak*.01f)angular=fmaxf(angular,fmaxf(out[y][x][2]/out[y][x-13][2],out[y][x-13][2]/out[y][x][2]));
+    }
+    printf("night %s: light shoulder radiance %.7f <= %.7f; wall above cutoff %.9f > 0; reflectance ratio error %.7f; angular .1deg ratio %.7f <= 2.5\n",legacy?"original":"production",maximum,cap,spill,ratio_error,angular);
+    CHECK(maximum<=cap*1.0001f);CHECK(spill>0);CHECK(ratio_error<.001f);CHECK(angular<=2.5f);
+    if(!legacy){
+        char pattern[2048];snprintf(pattern,sizeof pattern,"%s/*.metal",surfaces);glob_t files={0};glob(pattern,0,NULL,&files);unsigned compiled=0;
+        for(size_t i=0;i<files.gl_pathc;++i){
+            const char *name=strrchr(files.gl_pathv[i],'/')+1;
+            const char *family=!strncmp(name,"grass_",6)?"Grass":!strncmp(name,"glass_",6)?"Glass":!strncmp(name,"trees_",6)?"Trees":NULL;
+            if(!family||!strcmp(name,"glass_1_0_0_1.metal"))continue;int stage=name[strcspn(name,"_")+1]-'0';
+            FILE *f=fopen(files.gl_pathv[i],"rb");fseek(f,0,SEEK_END);long size=ftell(f);rewind(f);char *body=calloc(size+1,1);CHECK(fread(body,1,size,f)==size);fclose(f);
+            char *beam=headlights_surface_shader(body,stage,family);CHECK(beam!=NULL);
+            if(beam){library(beam);++compiled;free(beam);}free(body);
+        }globfree(&files);printf("night replacement surfaces: %u shader libraries\n",compiled);CHECK(compiled>0);
+    }
+}
+
+static void tree_beam_bounds(void) {
+    HLLamp l={.right={1,0,0},.up={0,0,1},.forward={0,1,0},.enabled=1};
+    HLConstants k={0};
+    for(int i=0;i<4;++i)k.world[i][i]=1;
+    headlights_pack_lamp(&l,&k.lamps[0]);
+    const float in[]={-1,24,-1,1,26,1},side[]={42,24,-1,44,26,1};
+    const float edge[]={24,24,-1,32,26,1},far[]={-1,140,-1,1,142,1};
+    const float invalid[]={-1,24,-1,1,23,1};
+    unsigned rejected=hl_mesh_outside(&k,in)
+        | (hl_mesh_outside(&k,side)<<1) | (hl_mesh_outside(&k,edge)<<2)
+        | (hl_mesh_outside(&k,far)<<3) | (hl_mesh_outside(&k,invalid)<<4);
+    k.world[0][3]=-42;
+    rejected|=hl_mesh_outside(&k,side)<<5;
+    k.world[0][3]=0;
+    l.position.x=43;
+    headlights_pack_lamp(&l,&k.lamps[1]);
+    rejected|=hl_mesh_outside(&k,side)<<6;
+    printf("tree beam bounds rejected mask %#x (side and far %#x)\n",rejected,0xa);
+    CHECK(rejected==0xa);
+}
+
+/* Only the outside rigid receiver drops the projection (mask 0x1).
+ * Disabling the new selection reproduces the prior mask 0x0. */
+static void world_receiver_bounds(void) {
+    setenv("NFS_HEADLIGHT_PROJECTION","on",1);option=-1;
+    install_lamps(0);
+    const uint32_t q=0x93E878,mesh=0x141000,effect=0x170000;
+    M32(0x982CDC)=1;M32(q)=mesh;M32(q+16)=effect;M32(effect+4)=1;
+    const float side[]={42,-1,24,44,1,26},edge[]={24,-1,24,32,1,26};
+    const uint64_t material=0x8abb0769bddd41b4ULL;
+    HLConstants k;
+    memcpy(G+mesh,side,sizeof side);
+    headlights_record_receiver(q);
+    unsigned rejected=!headlights_draw(&world_vs,material,1,&k);
+    memcpy(G+mesh,edge,sizeof edge);
+    headlights_record_receiver(q);
+    rejected|=(!headlights_draw(&world_vs,material,1,&k))<<1;
+    memcpy(G+mesh,side,sizeof side);
+    headlights_record_receiver(0);
+    rejected|=(!headlights_draw(&world_vs,material,1,&k))<<2;
+    M32(q+32)=0x190000;
+    headlights_record_receiver(q);
+    rejected|=(!headlights_draw(&world_vs,material,1,&k))<<3;
+    M32(q+32)=0;original_projection=1;
+    headlights_record_receiver(q);
+    rejected|=(!headlights_draw(&world_vs,material,1,&k))<<4;
+    printf("world receiver bounds rejected mask %#x (outside rigid %#x)\n",rejected,1);
+    CHECK(rejected==1);
+}
+
 int main(int argc,char **argv){@autoreleasepool {
     if(argc<2)return 2;mutation=argc>2?argv[2]:NULL;
+    if(mutation&&!strcmp(mutation,"tree-beam-bounds")){
+        tree_beam_bounds();return failures?1:0;
+    }
     id<MTLDevice> real=MTLCreateSystemDefaultDevice();if(!real){puts("SKIP: no Metal device");return 3;}
     HLDevice *counter=[HLDevice new];counter->real=real;mtl=(id<MTLDevice>)counter;queue=[mtl newCommandQueue];
+    if(argc==5&&mutation){
+        if(!strcmp(mutation,"night")||!strcmp(mutation,"night-old")){
+            night_proof(argv[3],argv[4],!strcmp(mutation,"night-old"),0);return failures?1:0;
+        }
+        if(!strcmp(mutation,"night-a1")||!strcmp(mutation,"night-a1-old")){
+            night_proof(argv[3],argv[4],0,!strcmp(mutation,"night-a1")?1:2);return failures?1:0;
+        }
+        if(!strcmp(mutation,"autobeam-reach")){
+            night_proof(argv[3],argv[4],0,3);return failures?1:0;
+        }
+        if(!strcmp(mutation,"night-colour")||!strcmp(mutation,"night-colour-old")){
+            night_proof(argv[3],argv[4],0,!strcmp(mutation,"night-colour")?4:5);return failures?1:0;
+        }
+    }
     beam_edges();
     game_fixture();
     char path[2048];snprintf(path,sizeof path,"%s/world/t0_world_p0_vs_1_1.bin",argv[1]);world_vs=translate(path);
@@ -388,6 +735,12 @@ int main(int argc,char **argv){@autoreleasepool {
     MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];sd.minFilter=sd.magFilter=MTLSamplerMinMagFilterLinear;sampler=[mtl newSamplerStateWithDescriptor:sd];
     MTLDepthStencilDescriptor *dd=[MTLDepthStencilDescriptor new];dd.depthCompareFunction=MTLCompareFunctionLessEqual;dd.depthWriteEnabled=YES;depth_state_fixture=[mtl newDepthStencilStateWithDescriptor:dd];
     install_camera(25,1.15,-.571);cull_planes();float alpha=0,alpha_base=0;
+    if(mutation&&!strcmp(mutation,"world-receiver-bounds")){
+        world_receiver_bounds();return failures?1:0;
+    }
+    if(mutation&&!strcmp(mutation,"autobeam-cull")){
+        autobeam_cull_proof();return failures?1:0;
+    }
     /* Baseline is the production untranslated variant with no preparation.
      * Count external guest calls/device allocations as well as feature counters. */
     setenv("NFS_HEADLIGHT_PROJECTION","off",1);option=-1;
@@ -402,8 +755,16 @@ int main(int argc,char **argv){@autoreleasepool {
     setenv("NFS_HEADLIGHT_PROJECTION","on",1);option=-1;
     blocker=0;prepare_fixture();CHECK(valid);
     CHECK(counters.allocations==4&&counters.passes==2);
-    CHECK(maps[0].width==HL_MAP_SIZE&&maps[1].height==HL_MAP_SIZE&&maps[0].pixelFormat==MTLPixelFormatDepth32Float&&maps[1].pixelFormat==MTLPixelFormatDepth32Float);
+    CHECK(active_maps->depth[0].width==HL_MAP_SIZE&&active_maps->depth[1].height==HL_MAP_SIZE&&active_maps->depth[0].pixelFormat==MTLPixelFormatDepth32Float&&active_maps->depth[1].pixelFormat==MTLPixelFormatDepth32Float);
     CHECK(prepared.lamps[0].position[3]==1&&prepared.lamps[1].position[3]==1);
+    if(mutation&&!strcmp(mutation,"sky-schedule-old")){
+        sky_schedule_case(4,1,1,2,2);
+        return failures?1:0;
+    }
+    if(mutation&&!strcmp(mutation,"ray-sky-schedule-old")){
+        sky_ray_case(2,1,1);
+        return failures?1:0;
+    }
     M32(0x121000+0x1624)=2;prepare_fixture();CHECK(valid);CHECK(prepared.lamps[1].position[3]==0);M32(0x121000+0x1624)=0;
     M32(0x121000+0x1620)=0;prepare_fixture();CHECK(!valid);M32(0x121000+0x1620)=3;
     /* Time-of-day lamp level: half strength packs w=.5; level 0 prepares nothing. */
@@ -502,7 +863,20 @@ int main(int argc,char **argv){@autoreleasepool {
     CHECK(night_road>=.01f);
     night_scale=1;floor_receiver=0;
     wall_self_shadow(0);wall_self_shadow(1);
-    if(!mutation)sources(argv[1]);
+    if(!mutation){
+        sky_schedule_case(4,1,0,2,2);
+        setenv("BOOT_DIAG_BEAM_PROFILE","cookie-original",1);
+        sky_schedule_case(4,1,0,2,2);
+        unsetenv("BOOT_DIAG_BEAM_PROFILE");
+        sky_schedule_case(4,1,1,0,2);
+        sky_schedule_case(1,1,0,0,2);
+        sky_schedule_case(4,0,0,0,0);
+        sky_ray_case(2,0,1);
+        sky_ray_case(4,0,1);
+        sky_ray_case(2,1,0);
+        sky_ray_case(1,0,0);
+        sources(argv[1]);
+    }
     printf("headlights %s: checks=%u failures=%u caster_draws=%llu receiver_draws=%llu\n",mutation?mutation:"production",checks,failures,(unsigned long long)counters.caster_draws,(unsigned long long)counters.receiver_draws);
     return failures?1:0;
 }}

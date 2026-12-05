@@ -15,8 +15,11 @@ same producer-boundary assertion fail (3/3 omission mutants detected).
 HUFF helper headers with identical speed_32.c: original keys miss 2/2 table
 invalidations; fixed keys detect 2/2. Interpreter relocation: original reruns
 2/6 stages; fixed reruns 0/6, while changed interpreter bytes/version rerun 2/6.
+The MW object fixture passes seven builds. Dropping the used header from
+Clang's dependency list leaves the same-mtime edit at zero recompiles instead of one.
 """
 import ast
+from contextlib import redirect_stdout
 import hashlib
 import io
 import json
@@ -25,6 +28,7 @@ from pathlib import Path
 import shutil
 import sys
 import struct
+import subprocess
 import tempfile
 import types
 import unittest
@@ -64,6 +68,66 @@ LEGACY_RUN = '''def run(self, name, outputs, action):
     os.replace(temporary, stamp)
 '''
 LEGACY_SHA256 = 'aa610b15beaaa6c88862a0f4e980537f8f7ab0d05f45f9cda2479b4dabeb54d0'
+
+
+@unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang'), 'requires the macOS runtime linker')
+class RuntimeObjectsTests(unittest.TestCase):
+    def test_source_header_optional_include_flags_and_object_integrity(self):
+        with tempfile.TemporaryDirectory(prefix='runtime objects ') as directory:
+            previous = Path.cwd()
+            os.chdir(directory)
+            try:
+                self.check_rebuilds()
+            finally:
+                os.chdir(previous)
+
+    def check_rebuilds(self):
+        target = Path.cwd() / 'boot'
+        store = Path('objects')
+        store.mkdir()
+        header = Path('include # $') / 'value.h'
+        write(header, '#define VALUE 1\n')
+        write(Path('main.c'), '''#include "value.h"
+#ifndef EXTRA
+#define EXTRA 0
+#endif
+#if __has_include("optional.h")
+#define OPTIONAL 10
+#else
+#define OPTIONAL 0
+#endif
+int helper(void);
+int main(void) { return VALUE + helper() + EXTRA + OPTIONAL; }
+''')
+        helper = Path('helper.c')
+        write(helper, 'int helper(void) { return 2; }\n')
+        sources = ['main.c', 'helper.c']
+
+        def build(expected, status, *flags):
+            with mock.patch.object(inputs, 'runtime_key', return_value='fixture'), \
+                 mock.patch.object(inputs, 'runtime_coverage'), \
+                 mock.patch.object(inputs, 'toolchain', return_value={}), \
+                 mock.patch.object(subprocess, 'run', wraps=subprocess.run) as commands, \
+                 redirect_stdout(io.StringIO()):
+                inputs.runtime_link(target, 'fixture', ['-g', '-I', str(header.parent), *flags], sources, [], store)
+            compiled = [call.args[0][-3] for call in commands.call_args_list if '-c' in call.args[0]]
+            self.assertEqual(compiled, expected)
+            self.assertEqual(subprocess.run([target]).returncode, status)
+
+        build(sources, 3)
+        build([], 3)
+        write(helper, 'int helper(void) { return 3; }\n')
+        build(['helper.c'], 4)
+        stat = header.stat()
+        write(header, '#define VALUE 2\n')
+        os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        build(['main.c'], 5)
+        write(header.with_name('optional.h'), '')
+        build(['main.c'], 15)
+        build(sources, 20, '-DEXTRA=5')
+        next(store.glob('helper.c-*.o')).write_bytes(b'invalid object')
+        target.unlink()
+        build(['helper.c'], 20, '-DEXTRA=5')
 
 
 class DependencyTests(unittest.TestCase):

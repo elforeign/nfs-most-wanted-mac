@@ -19,6 +19,7 @@
 //     POLLIN and again for POLLPRI reports nothing): 70 (14 per suite, including "listener in read and except sets is
 //     readable", server.dll's lobby). With the one-entry-per-fd fix: 5/5 suites, 4889 checks, 0 failures.
 // All suites enforce restricted DNS; the explicit numeric diagnostic peer is allowed.
+// Saved LAN On with NFS_LAN unset: env-only gate 3/1075 failures; shared gate 0/1075.
 // clang -O1 -Iruntime -Irecomp -Irecomp/out runtime/ws2_policy_test.c -o /tmp/ws2_policy_test
 // /tmp/ws2_policy_test
 // -DWS2_C='"/absolute/path/ws2_32.c"' selects a source variant with one mutation above.
@@ -35,6 +36,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "host.h"
+#include "settings.h"
 
 static unsigned binds, broadcasts, reuseports;
 static struct sockaddr_in last_bind, last_connect;
@@ -169,6 +171,10 @@ static void fake_freeaddrinfo(struct addrinfo *a) { (void)a; }
 
 uint8_t *G;
 int diag_on;
+static Setting lan_setting;
+Setting *settings_find(const char *id) {
+    return !strcmp(id, "gameplay.lan") ? &lan_setting : NULL;
+}
 uint32_t galloc(uint32_t n) { static uint32_t next = 0x8000; uint32_t a = next; next += n; return a; }
 void gil_acquire(void) {}
 void gil_release(void) {}
@@ -228,6 +234,30 @@ static void address(const char *ip, unsigned port) {
     memset(G + 0x2000, 0, 16); M16(0x2000) = AF_INET;
     M16(0x2002) = htons((uint16_t)port);
     check(inet_pton(AF_INET, ip, G + 0x2004) == 1, "test address parsed");
+}
+static void lobby_accept_log(FILE *logs) {
+    fake_peer = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(49152),
+                                    .sin_addr.s_addr = htonl(0xC0A80102)};
+    for (unsigned port = 9899; port <= 9900; ++port) {
+        uint32_t listener = invoke("#23", 3, 2u, 1u, 0u);
+        address("0.0.0.0", port);
+        check(invoke("#2", 3, listener, 0x2000u, 16u) == 0, "fake listener bind succeeds");
+        for (int enabled = 0; enabled <= 1; ++enabled) {
+            diag_on = enabled;
+            uint32_t accepted = invoke("#1", 3, listener, 0u, 0u);
+            check(accepted != UINT32_MAX && invoke("#3", 1, accepted) == 0, "fake accept succeeds");
+            check(occurrences(logs, "lan-accept:") == (port == 9900 && enabled), "only diagnosed lobby accepts log");
+        }
+        if (port == 9900) {
+            fake_peer.sin_addr.s_addr = htonl(0x08080808);
+            diag_on = 1;
+            check(invoke("#1", 3, listener, 0u, 0u) == UINT32_MAX && occurrences(logs, "lan-accept:") == 1,
+                  "rejected lobby peer is absent from accept log");
+        }
+        invoke("#3", 1, listener);
+    }
+    diag_on = 0;
+    check(occurrences(logs, "lan-accept: lobby peer=192.168.1.2:49152\n") == 1, "accept records the actual socket peer");
 }
 static void destination(const char *ip, int allow) {
     address(ip, 3658);
@@ -406,8 +436,11 @@ static void online_race(void) {
               valid ? "online race uses normalized BOOT_RACE=1" : "missing online race refuses before custom setters");
     }
 }
-static int suite(const char *label, const char *peer) {
+static int suite(const char *label, const char *peer, int saved_lan) {
     unsetenv("NFS_TEST_WS2"); unsetenv("BOOT_ONLINE"); unsetenv("BOOT_ONLINE_PEER");
+    lan_setting.boot_value = saved_lan;
+    if (saved_lan) unsetenv("NFS_LAN");
+    else setenv("NFS_LAN", "1", 1);
     if (peer) setenv("BOOT_ONLINE_PEER", peer, 1);
     int has_peer = peer && !strcmp(peer, "18.210.140.94:4567");
     G = calloc(1, 0x1000000);
@@ -458,6 +491,7 @@ static int suite(const char *label, const char *peer) {
     check(invoke("#23", 3, 23u, 1u, 0u) == UINT32_MAX && sockets == before, "IPv6 remains unsupported, no host socket");
     connected_peer("127.0.0.1", 1); connected_peer("192.168.1.2", 1);
     connected_peer("18.210.140.94", has_peer); connected_peer("18.210.140.95", 0);
+    lobby_accept_log(logs);
     connect_results(); datagrams(); online_race(); lan_translation();
     printf("%s: checks=%u failures=%u host_connect=%u host_sendto=%u resolver=%u\n", label, checks, failures, connects, sends, resolves);
     return failures ? 1 : 0;
@@ -504,14 +538,14 @@ static void lan_translation(void) {
     unsetenv("NFS_LAN_COPY"); ws2_local_ip = INADDR_LOOPBACK; ws2_port_shift = 0;
 }
 int main(void) {
-    const char *labels[] = {"default", "public-peer", "invalid-peer", "hostname-peer"};
+    const char *labels[] = {"saved-lan", "public-peer", "invalid-peer", "hostname-peer"};
     const char *peers[] = {NULL, "18.210.140.94:4567", "18.210.140.94:65536", "example.invalid"};
     unsigned failed = 0;
     for (unsigned i = 0; i < 4; ++i) {
         fflush(stdout);
         pid_t child = fork();
         if (child < 0) return 2;
-        if (!child) exit(suite(labels[i], peers[i]));
+        if (!child) exit(suite(labels[i], peers[i], i == 0));
         int status;
         if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) ++failed;
     }

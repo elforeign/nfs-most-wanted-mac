@@ -26,3 +26,18 @@ void rt_native_encode(id<MTLCommandBuffer> buffer, RTNativeEncode encode,
 // keep: leave the list's recording in place for a later replay (a diagnostic second replay of the same draws).
 typedef struct { uint32_t div, width, height; void *from, *to; uint32_t bytes_index, bytes_length, bytes_offset; float bytes_value; } RTListScale;
 void rt_render_list_replay_scaled(id list, id<MTLRenderCommandEncoder> encoder, const RTListScale *s, int keep);
+// Compact lists carry a single draw's bindings. Cloning preserves those
+// bindings and resource ownership so the two lists can append different draws.
+id rt_render_list_clone(id list);
+id rt_render_list_new_compact(void);
+// Record alternate draws in the frame encoder for a diagnostic comparison.
+// Regular playback selects the candidate.
+void rt_render_list_choice(id baseline, id candidate, id<MTLRenderCommandEncoder> encoder);
+typedef void (^RTFrameComparisonOutput)(NSArray<id<MTLBuffer>> *captures, uint32_t pitch);
+void rt_frame_comparison(id<MTLCommandBuffer> cb, id<MTLTexture> image, RTFrameComparisonOutput output);
+int rt_redirect_color_resolve(id<MTLCommandBuffer> cb, id<MTLTexture> samples,
+                              id<MTLTexture> original, id<MTLTexture> destination);
+void rt_discard_resolved_samples(id<MTLCommandBuffer> cb, id<MTLTexture> samples);
+void rt_world_compare_clear(id<MTLCommandBuffer> cb);
+void rt_world_compare_resolve(id<MTLCommandBuffer> cb, id<MTLTexture> original);
+void rt_world_compare_copy(id<MTLCommandBuffer> cb);

@@ -1,4 +1,8 @@
 #include "game_bindings.h"
+#if NFS_GAME == NFS_GAME_PRIVATE
+#include "world_choice.h"
+#endif
+#include "rt_world.h"
 // boot.c - first native boot of the recompiled speed.exe (port/recomp/out/speed.a).
 //
 // Loads the PE image into guest memory at its own addresses, builds a TEB (fs:) and a stack, points every IAT slot
@@ -35,10 +39,14 @@
 #endif
 #include "traffic_pilot.h"
 #include "settings.h"
+#include "lighting_mode.h"
 #include "server_loader.h"
 #include "x360audio.h"
 #include "car_audio.h"
 #include "x360copspeech.h"
+#if NFS_GAME == NFS_GAME_MW
+#include "daynight_lamps.h"
+#endif
 
 uint8_t *G;
 extern const uint32_t guest_func_addr[];
@@ -172,10 +180,10 @@ void host_lua_resume(Cpu *c, uint32_t target) {
 // END audit3 Lua unwind helpers.
 void bad_jump(Cpu *c, uint32_t at) { die("jump table index out of range at %08X", at); }
 void host_cpuid(Cpu *c) {
-    // A generic Pentium 4 class CPU: SSE/SSE2, no vendor-specific paths.
+    // Generic Pentium 4 identity. Leave CX8 clear until CMPXCHG8B is translated.
     switch (c->eax) {
     case 0: c->eax = 1; c->ebx = 0x756E6547; c->edx = 0x49656E69; c->ecx = 0x6C65746E; break;   // "GenuineIntel"
-    case 1: c->eax = 0x00000F29; c->ebx = 0; c->ecx = 0; c->edx = 0x0080FBFF; break;   // FPU, TSC, CX8, CMOV, MMX (VP6 needs it); no SSE: the translator does MMX only
+    case 1: c->eax = 0x00000F29; c->ebx = 0; c->ecx = 0; c->edx = 0x0080FAFF; break;   // FPU, TSC, CMOV, MMX (VP6 needs it)
     default: c->eax = c->ebx = c->ecx = c->edx = 0;
     }
 }
@@ -240,6 +248,7 @@ void f_007C45F0(Cpu *c) {
 #endif
 // Calls per import and per host (COM) function, for <diag>/calls.txt: which stubs the game really uses.
 static uint64_t import_calls_n[2048], host_fn_calls_n[4096];
+static int boot_com_timing, boot_com_dump;
 // Calls per server.dll import (its IAT is outside speed's thunk table), for BOOT_DIAG_LANSERVER's summary.
 const char *server_import_names[256];
 uint32_t server_import_calls[256];
@@ -270,13 +279,13 @@ void dispatch(Cpu *c, uint32_t t) {
         if (boot_trace) fprintf(stderr, "  [host] %s  [from %08X, esp %08X]\n", hn, M32(c->esp), c->esp);
         uint32_t ra = M32(c->esp), a[6];
         for (int k = 0; k < 6; ++k) a[k] = M32(c->esp + 4 + 4 * k);
-        GilRec *gr = diag_on ? gil_rec_self() : NULL;   // BOOT_DIAG: the host call this thread is in (gilwait.log)
+        GilRec *gr = diag_on && !boot_com_timing ? gil_rec_self() : NULL;
         if (gr) { gr->ra = ra; gr->imp_t0 = host_ticks(); gr->imp = hn; }
         if (!fn(c)) die("not implemented yet: %s (called from %08X, this %08X)", hn, ra, a[0]);
         if (gr) { gr->imp = NULL; gr->imp_t0 = host_ticks(); }
         if (c->eax & 0x80000000u) blackbox_error_hresult(hn, c->eax, ra);
         if (diag_on) {
-            // COM calls run at millions per second: ring only, unless BOOT_DIAG_EVENTS=all
+            // Timing runs keep failures and resource events without recording every successful COM call.
             static int all = -1;
             if (all < 0) all = getenv("BOOT_DIAG_EVENTS") && !strcmp(getenv("BOOT_DIAG_EVENTS"), "all");
             static int8_t logged_of[4096];                 // per method: 1 HRESULT, 2 events.log, 3 handle getter
@@ -290,11 +299,11 @@ void dispatch(Cpu *c, uint32_t t) {
                  !strcmp(hn, "ID3DXEffect::GetCurrentTechnique")) ? 3 : 1;
             if (all || *lg == 2 || (*lg != 3 && c->eax >= 0x80000000u))
                 diag_event("%s(%X, %X, %X, %X, %X, %X) -> %X @%08X", hn, a[0], a[1], a[2], a[3], a[4], a[5], c->eax, ra);
-            else
+            else if (!boot_com_timing)
                 diag_call_ring(hn, 6, a, c->eax, ra);
             void render_dump_call(const char *line);
             int render_dump_active(void);
-            if (render_dump_active()) {
+            if ((!boot_com_timing || boot_com_dump) && render_dump_active()) {
                 char line[256];
                 snprintf(line, sizeof line, "%s(%X, %X, %X, %X, %X, %X) -> %X @%08X", hn, a[0], a[1], a[2], a[3], a[4], a[5], c->eax, ra);
                 render_dump_call(line);
@@ -338,8 +347,10 @@ const char *userdata_dir(void) {
     if (!dir[0]) {
         const char *e = getenv("BOOT_USERDATA");
 #if NFS_GAME == NFS_GAME_PRIVATE
-        if (e && *e) snprintf(dir, sizeof dir, "%s/Carbon", e);
-        else snprintf(dir, sizeof dir, "%s/Library/Application Support/NFSMW-port/Carbon", getenv("HOME") ? getenv("HOME") : "/tmp");
+        const char *profile = world_choice_profile();
+        if (!profile) profile = "Carbon";
+        if (e && *e) snprintf(dir, sizeof dir, "%s/%s", e, profile);
+        else snprintf(dir, sizeof dir, "%s/Library/Application Support/NFSMW-port/%s", getenv("HOME") ? getenv("HOME") : "/tmp", profile);
 #else
         if (e && *e) snprintf(dir, sizeof dir, "%s", e);
         else snprintf(dir, sizeof dir, "%s/Library/Application Support/NFSMW-port", getenv("HOME") ? getenv("HOME") : "/tmp");
@@ -1089,6 +1100,15 @@ void private_world_after(Cpu *c, unsigned hook, uint32_t sp, uint32_t self) {
 }
 #endif
 #endif
+
+static int rt_world_resolve_asset(const char *win, char *path, unsigned long size) {
+    resolve(win,path,size);
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (private_track_overlay_path(path,size,0x80000000u,3) < 0) return 0;
+#endif
+    return 1;
+}
+
 static int win32(Cpu *c, const char *fn) {
     if (!strcmp(fn, "GetVersionExA")) {
         uint32_t p = arg(c, 0);
@@ -1362,6 +1382,9 @@ static int win32(Cpu *c, const char *fn) {
         }
 #endif
         uint32_t h = file_open((char *)G + arg(c, 0), host, acc, arg(c, 2), disp, arg(c, 5));
+        if (h != 0xFFFFFFFFu && rt_world_enabled() && file_flags(acc,disp) == O_RDONLY &&
+            rt_world_path_kind((const char *)G+arg(c,0)))
+            rt_world_mount((const char *)G+arg(c,0),host,rt_world_resolve_asset);
         if (h == 0xFFFFFFFFu) blackbox_error(BB_ERR_ASSET, BB_OP_OPEN, errno, 0, M32(c->esp), 0);
 #if NFS_GAME == NFS_GAME_PRIVATE
         if (diag_on && private_overlay > 0 && h != 0xFFFFFFFFu)
@@ -1905,11 +1928,13 @@ static void private_cars_boot(void) { /* private image: MW car inventory disable
 int main(int argc, char **argv) {
     game_dir = app_start(argc, argv);
     void settings_init(void), settings_dump(const char *), report_init(void);
+    lighting_mode_register();
 #if NFS_GAME == NFS_GAME_PRIVATE
     void private_settings_init(void);
     private_settings_init();
 #endif
     settings_init();                       // settings.c: the F10 menu's saved values, before anything reads its switch
+    lighting_mode_load();
 #if NFS_GAME == NFS_GAME_PRIVATE
     private_track_overlay_init();
     private_world_init();
@@ -1928,6 +1953,9 @@ int main(int argc, char **argv) {
     movies_check_install();                // ordinary log too: missing PC movies must not silently skip playback
     save_cleanup();                        // discard interrupted saves before any guest profile scan
     boot_trace = getenv("BOOT_TRACE") != NULL;
+    const char *diag_events = getenv("BOOT_DIAG_EVENTS");
+    boot_com_timing = diag_events && !strcmp(diag_events, "timing");
+    boot_com_dump = getenv("BOOT_DIAG_DRAWS") != NULL;
     deadline_start();
     char path[4096];
 #if NFS_GAME == NFS_GAME_MW
@@ -1937,6 +1965,9 @@ int main(int argc, char **argv) {
 #endif
     FILE *f = fopen(path, "rb");
     if (!f) die("cannot open %s: %s", path, strerror(errno));
+#if NFS_GAME == NFS_GAME_MW
+    daynight_lamps_prewarm();
+#endif
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -2010,6 +2041,8 @@ int main(int argc, char **argv) {
     threads_set_main_cpu(c);
 #if NFS_GAME == NFS_GAME_MW
     x360copspeech_warm();                  // host-only CRC/conversion, before the loading screen needs speech
+    x360music_warm();                      // validate the music pair before the guest starts presenting frames
+    daynight_lamps_wait();                 // scenery streaming can use the complete lamp catalog on its first load
 #else
     /* private image: MW startup disabled: x360copspeech_warm(); */                  // host-only CRC/conversion, before the loading screen needs speech
 #endif

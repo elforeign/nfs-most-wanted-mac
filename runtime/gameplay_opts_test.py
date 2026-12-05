@@ -333,7 +333,7 @@ def build(cc, tmp, source, name):
              '-I' + str(gen), '-I' + str(ROOT / 'runtime'), '-I' + str(ROOT / 'recomp')]
     for san in (['-fsanitize=address,undefined', '-fno-sanitize-recover=all'], []):
         objs = []
-        for lib in ('settings', 'offline_stubs'):          # the real registry, built once per sanitizer choice
+        for lib in ('settings', 'offline_stubs', 'simrate_busted'):   # the real registry and the OnTask step scale, built once per sanitizer choice
             o = tmp / ('%s%s.o' % (lib, '_san' if san else ''))
             if not o.exists():
                 subprocess.run([cc] + san + flags + ['-c', str(ROOT / 'runtime' / (lib + '.c')), '-o', str(o)],

@@ -10,10 +10,46 @@
 # Measured (cc-carshadow): before the fix strip 49.4 vs softoff 32.1 (FAIL, 17.3 apart), road 64.8; after 32.2 vs 32.1
 # (PASS). The retained default shadow fit is covered by the same pixel check.
 # --counts <scratch-dir> re-measures an existing run and never launches a game.
+# --ray-counts <diag-dir> <shot stem> <x0,y0,x1,y1> checks a held C6 shot with
+# carshadowref, carshadowon, carshadowflat and carshadownofade variants. Measure
+# road only. Race 15.1.1, noon sim 32, 4K, ROI 1630,1896,2450,2068: fade +5.324
+# and contact +5.830 Rec.709 levels, repeat noise 0.886. Substituting the no-fade
+# or flat control for On gives zero for its corresponding signal (FAIL).
 set -u
 cd "$(dirname "$0")/.."
 . runtime/env.sh
 nfs_need_py
+if [ "${1:-}" = --ray-counts ]; then
+    "$TOOLS_PY" -I - "${2:?diag-dir}" "${3:?shot stem}" "${4:?x0,y0,x1,y1}" <<'EOF'
+from pathlib import Path
+import sys
+import numpy as np
+from PIL import Image
+
+directory, stem, box = sys.argv[1:]
+box = tuple(map(int, box.split(',')))
+if len(box) != 4 or box[0] < 0 or box[1] < 0 or box[2] <= box[0] or box[3] <= box[1]:
+    sys.exit('invalid road ROI')
+
+def luma(suffix):
+    name = Path(directory) / (stem + suffix + '.png')
+    with Image.open(name) as image:
+        if box[2] > image.width or box[3] > image.height:
+            sys.exit(f'road ROI outside {name}')
+        rgb = np.asarray(image.convert('RGB').crop(box),dtype=np.float32)
+    return .2126 * rgb[...,0] + .7152 * rgb[...,1] + .0722 * rgb[...,2]
+
+off, ref, on, flat, nofade = map(luma, ('','_carshadowref','_carshadowon','_carshadowflat','_carshadownofade'))
+noise = np.abs(ref - off).mean()
+fade = (on - nofade).mean()
+contact = (flat - on).mean()
+floor = max(.5, 2 * noise)
+passed = fade > floor and contact > floor
+print(f'carshadow rays: {"PASS" if passed else "FAIL"} fade={fade:.3f} contact={contact:.3f} noise={noise:.3f} floor={floor:.3f}')
+sys.exit(not passed)
+EOF
+    exit $?
+fi
 launch=1
 if [ "${1:-}" = --counts ]; then launch=0; shift; fi
 out=${1:?scratch-dir}

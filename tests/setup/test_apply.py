@@ -55,6 +55,15 @@ from setup_kit import apply as a
 from setup_kit import install as ins
 
 
+def setUpModule():
+    # The update trust store lives under the user's Application Support folder: keep it out of the fixtures.
+    home = tempfile.TemporaryDirectory(prefix="apply-home-")
+    unittest.addModuleCleanup(home.cleanup)
+    env = mock.patch.dict(os.environ, {"HOME": home.name, "CFFIXED_USER_HOME": home.name})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+
+
 # Each product's app, written out here so the fixture does not depend on the code under test.
 PRODUCTS = {ins.APP_BUNDLE: dict(bundle_id=ins.PUBLIC_BUNDLE_ID, exec=ins.EXEC_NAME),
             "NFS Carbon Native.app": dict(bundle_id="io.github.nfs-carbon-native-mac", exec="NFSCarbon")}
@@ -798,7 +807,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     def test_retained_imports_do_not_change_pinned_hashes(self):
         source = self.root / "retained-source/tools/setup_kit"
         source.mkdir(parents=True)
-        for name in ("apply.py", "install.py", "export.py", "update_manifest.py"):
+        for name in ("apply.py", "install.py", "export.py", "update_manifest.py", "world_choice.py"):
             shutil.copy2(ROOT / "tools/setup_kit" / name, source / name)
         before = ins.digest_tree(source)
         command = [sys.executable, "-I", "-B", str(source / "apply.py"), "--help"]
@@ -1137,7 +1146,8 @@ int main(int argc, char **argv) { @autoreleasepool {
                 pin = subprocess.check_output(['/usr/bin/openssl', 'pkey', '-in', str(headers / 'key.pem'),
                                                '-pubout', '-outform', 'DER'])[-65:]
                 from setup_kit import backend
-                with mock.patch.object(a.updates, 'verify', functools.partial(a.updates.verify, pins=(pin,))), \
+                with mock.patch.object(a.updates, 'verify_for_update',
+                                       functools.partial(a.updates.verify_for_update, pins=(pin,), support=job.parent.parent)), \
                         mock.patch.object(backend, 'CARBON_VERSION' if is_carbon else 'PUBLIC_VERSION', f.version):
                     entry = a.publish_ready(stage / "ready.json", f.profile, f.dest)
                 if layout == "unbound":
@@ -1239,7 +1249,7 @@ class UpdateProof:
         return subprocess.run(["/usr/bin/openssl", *map(str, arguments)], check=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
-    def write(self, job, product, version, *, resign=True):
+    def write(self, job, product, version, *, resign=True, sequence=0):
         m = self.module
         repo, prefix = m.PRODUCTS[product]
         name = f"{prefix}-v{version}.dmg"
@@ -1251,14 +1261,15 @@ class UpdateProof:
         self.manifest = job / (name + ".manifest")
         self.signature = job / (name + ".manifest.sig")
         put(self.manifest, m.serialize(m.Manifest(repo, product, version, "v" + version,
-                                                asset(dmg), asset(checksum))))
+                                                asset(dmg), asset(checksum), sequence=sequence)))
         if resign:
             put(self.signature, self.command(["dgst", "-sha256", "-sign", self.key, self.manifest]))
         put(job / "target-version.json", json.dumps(dict(version=version)))
         return dmg, checksum
 
     def trust(self, module):
-        return mock.patch.object(module, "verify", functools.partial(module.verify, pins=(self.pin,)))
+        return mock.patch.object(module, "verify_for_update",
+                                 functools.partial(module.verify_for_update, pins=(self.pin,), support=self.key.parent))
 
 
 class F4ApplyTests(unittest.TestCase):
@@ -1365,6 +1376,20 @@ class F4ApplyTests(unittest.TestCase):
                     a.acknowledge(f.profile, token)
                 path = f.profile / (".update-healthy-" + product + ".json")
                 self.assertEqual(json.loads(path.read_bytes())["version"], next_target)
+
+    def test_signed_sequence_closes_unsigned_bootstrap(self):
+        for bundle, product, installed, target in self.cases():
+            with self.subTest(product=product):
+                f, signer, _ = self.signed(product, bundle, product, installed, target)
+                signer.write(f.job, product, target, sequence=5)
+                with signer.trust(a.updates):
+                    self.assertEqual(a.verify_update(f.job, f.profile, f.dest, target).sequence, 5)
+                signer.manifest.unlink()
+                signer.signature.unlink()
+                check = functools.partial(a.updates.require_legacy_bootstrap, support=f.base)
+                with mock.patch.object(a.updates, "require_legacy_bootstrap", check):
+                    with self.assertRaisesRegex(ins.InstallError, "Signed update proof is required"):
+                        a.verify_update(f.job, f.profile, f.dest, target)
 
     def test_f4_healthy_replay_blocks_newer_than_current(self):
         # Original rejects 0/4 replays after an older reinstall; fixed rejects 4/4. State bypass applies 4/4.

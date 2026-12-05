@@ -1148,6 +1148,42 @@ static void script_seq(const char *spec, uint64_t real_frame, uint64_t draws) {
         ++step; step_start = 0;
     }
 }
+// NFS_SIMCLOCK=1 (replays and diagnostics; Off by default): with sim-keyed recorded input (BOOT_KEYS seq: holding a sim:
+// step) in a lockstep race, the script clock counts simulation steps instead of passes and the script runs after every
+// step (pacing.c RunNormalSpeed), so an input stamped with step T takes effect at step T+1 however a catch-up batch
+// is cut. Passes that ran no step still run the script from Present, as without the switch.
+static int simclock_stepped;
+static uint64_t simclock_frame, simclock_draws;
+int user32_simclock_live(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NFS_SIMCLOCK"), *k = getenv("BOOT_KEYS");
+        on = e && atoi(e) > 0 && k && !strncmp(k, "seq:", 4) && strstr(k, "sim:");
+    }
+    int pacing_lockstep_now(void), pacing_sim_hz(void);
+    return on && pacing_lockstep_now() && pacing_sim_hz();
+}
+static void simclock_pad_state(char *out) {   // the scripted pad's state, to see whether a step changed it
+    char *o = out;
+    memcpy(o, &script_pad, 4); o += 4;
+    memcpy(o, &script_raw, 4); o += 4;
+    memcpy(o, &script_pad2, 4); o += 4;
+    memcpy(o, &script_raw2, 4); o += 4;
+    memcpy(o, &script_trigger_pair, 4); o += 4;
+    memcpy(o, &script_lt, 4); o += 4;
+    memcpy(o, &script_rt, 4); o += 4;
+    memcpy(o, &script_trigger_step, 4); o += 4;
+    memcpy(o, script_axis, sizeof script_axis); o += sizeof script_axis;
+    memcpy(o, script_axis2, sizeof script_axis2);
+}
+int user32_simclock_step(void) {              // after one step: run the script; 1 if the scripted pad changed
+    char before[96], after[96];
+    simclock_pad_state(before);
+    simclock_stepped = 1;
+    script_seq(getenv("BOOT_KEYS") + 4, simclock_frame, simclock_draws);
+    simclock_pad_state(after);
+    return memcmp(before, after, sizeof before) != 0;
+}
 #else
 #include "game_script.h"
 #endif
@@ -1219,6 +1255,10 @@ void user32_script(uint64_t frame, uint64_t draws) {
         }
     }
     const char *spec = getenv("BOOT_KEYS");
+#if NFS_GAME == NFS_GAME_MW
+    simclock_frame = frame; simclock_draws = draws;
+    if (user32_simclock_live() && simclock_stepped) { simclock_stepped = 0; return; }   // the steps already ran it
+#endif
     if (spec && !strncmp(spec, "seq:", 4)) { script_seq(spec + 4, frame, draws); return; }
     for (const char *p = spec; p && *p;) {
         unsigned long long fr = strtoull(p, (char **)&p, 10);
@@ -2119,6 +2159,12 @@ int pad_read_n(int idx, PadState *st) {
         }
         const char *axis = idx ? script_axis2 : script_axis;
         if (!idx && script_trigger_pair) { st->lt = script_lt; st->rt = script_rt; }   // physical pair, before F10/layout
+#if NFS_GAME == NFS_GAME_MW
+        if (diag_on && !idx) {
+            void mat_aux_route_pad(PadState *pad);
+            mat_aux_route_pad(st);
+        }
+#endif
         st->buttons |= idx ? script_pad2 : script_pad;          // BOOT_KEYS pad: steps
         int kind = !idx && sim_kind >= 0 ? sim_kind : word_kind >= 0 ? word_kind : PAD_KIND_OTHER;
         // As a real pad: a scripted L2 / R2 button on a PlayStation pad is a full press, and the trigger buttons read

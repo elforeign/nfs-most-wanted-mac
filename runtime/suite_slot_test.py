@@ -20,6 +20,63 @@ import time
 RT = Path(__file__).resolve().parent
 
 
+def check_solo_workloads(base, env, check):
+    """Feed process snapshots through the real solo admission and release paths."""
+    before, after = base / 'processes.before', base / 'processes.after'
+    env = dict(env, PS_BEFORE=str(before), PS_AFTER=str(after))
+    script = '''
+        . runtime/game_slot.sh
+        slot_games() { :; }
+        ps() {
+            [ "$1" = -Aww ] || return 2
+            printf '%s\n' "$$ 900000 /bin/sh runtime/soak.sh" \\
+                '900000 1 /bin/sh /own/runtime/land.sh' \\
+                '900010 1 /bin/sh -c runtime/gate.sh is mentioned in text' \\
+                '900011 1 python3 -c recomp/build_all.py is mentioned in text' \\
+                '900012 1 tail -f runtime/offline_tests.sh'
+            cat "$processes"
+        }
+        processes=$PS_BEFORE
+        sleep() { processes=$PS_AFTER; }
+        slot_acquire fixture
+        processes=$PS_AFTER
+        slot_release 0
+    '''
+    ledger = base / 'runs/ledger.tsv'
+
+    def launch(**settings):
+        return subprocess.run(['sh', '-c', script], cwd=RT.parent, env=dict(env, **settings),
+                              capture_output=True, text=True, timeout=20)
+
+    for command in ('/bin/sh /other/runtime/offline_tests.sh suite_slot_test',
+                    '/bin/sh -x runtime/gate.sh', '/bin/sh ./land.sh', '/bin/sh runtime/build.sh',
+                    'python3.13 -I /other/recomp/build_all.py',
+                    'Python -I recomp/build_private_runtime.py',
+                    'python3 -I runtime/impact_tests.py',
+                    '/usr/bin/clang -c recomp/out/block.c', '/usr/bin/clang++ -c block.cc'):
+        before.write_text(f'900001 1 {command}\n')
+        after.write_text('')
+        previous = ledger.read_text()
+        result = launch()
+        check(result.returncode == 75 and 'suite/gate/landing/build processes: 1' in result.stderr,
+              f'solo beside {command}: rc={result.returncode}, stderr={result.stderr!r}')
+        check(ledger.read_text() == previous, f'rejected slot wrote a row beside {command}')
+
+    result = launch(NFS_SLOT='shared')
+    check(result.returncode == 0 and ledger.read_text().splitlines()[-1].split('\t')[13:] == ['-', '-'],
+          f'shared slot beside a build: rc={result.returncode}, stderr={result.stderr!r}')
+    result = launch(NFS_SLOT_WAIT='15')
+    check(result.returncode == 0 and 'waiting for a solo game slot' in result.stderr and
+          ledger.read_text().splitlines()[-1].split('\t')[13:] == ['0', '0'],
+          f'solo waiter after build cleared: rc={result.returncode}, stderr={result.stderr!r}')
+
+    before.write_text('')
+    after.write_text('900001 1 /bin/sh /other/runtime/gate.sh\n900002 900001 clang -c block.c\n')
+    result = launch()
+    check(result.returncode == 0 and ledger.read_text().splitlines()[-1].split('\t')[13:] == ['0', '2'],
+          f'solo ledger after a gate and compile appeared: rc={result.returncode}, stderr={result.stderr!r}')
+
+
 def main():
     broken = '--broken' in sys.argv
     bad = []
@@ -136,14 +193,15 @@ def main():
         original = (RT/'game_slot.sh').read_text()
         mutant = base/'game_slot.sh'; mutant.write_text(original.replace('[ "$slot_suites" = 0 ] && suite_slot_guard exclusive', 'true'))
         for script, want in ((RT/'game_slot.sh', 75), (mutant, 0)):
-            p = subprocess.run(['sh', '-c', f'. {script}; slot_games() {{ :; }}; slot_note=gate.fixture; slot_acquire fixture; slot_release 0'],
+            p = subprocess.run(['sh', '-c', f'. {script}; slot_games() {{ :; }}; ps() {{ :; }}; slot_note=gate.fixture; slot_acquire fixture; slot_release 0'],
                                cwd=RT.parent, env=e, capture_output=True, text=True, timeout=20)
             check(p.returncode == want, f'solo beside suite: {script.name} rc={p.returncode}, expected {want}: {p.stderr}')
-        check((base/'runs/ledger.tsv').read_text().splitlines()[-1].split('\t')[-2:] == ['1','1'], 'suite start/end counts absent')
+        check((base/'runs/ledger.tsv').read_text().splitlines()[-1].split('\t')[11:13] == ['1','1'], 'suite start/end counts absent')
         h.communicate('release\n', timeout=10)
-        p = subprocess.run(['sh', '-c', f'. {RT}/game_slot.sh; slot_games() {{ :; }}; slot_acquire fixture; sh -c "exec 8>&-; . {RT}/suite_slot.sh; suite_slot_guard shared" && exit 3; slot_release 0'],
+        p = subprocess.run(['sh', '-c', f'. {RT}/game_slot.sh; slot_games() {{ :; }}; ps() {{ :; }}; slot_acquire fixture; sh -c "exec 8>&-; . {RT}/suite_slot.sh; suite_slot_guard shared" && exit 3; slot_release 0'],
                            cwd=RT.parent, env=e, capture_output=True, text=True, timeout=20)
-        check(p.returncode == 0 and (base/'runs/ledger.tsv').read_text().splitlines()[-1].split('\t')[-2:] == ['0','0'], 'solo admission or reverse exclusion failed')
+        check(p.returncode == 0 and (base/'runs/ledger.tsv').read_text().splitlines()[-1].split('\t')[11:13] == ['0','0'], 'solo admission or reverse exclusion failed')
+        check_solo_workloads(base, e, check)
     print(f'suite_slot_test: FAIL {n - len(bad)}/{n}: ' + '; '.join(bad) if bad else f'suite_slot_test: PASS {n}/{n}')
     return 1 if bad else 0
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent summed-lamp term; rig bytes preserved for facing/away normals.
 Default On: the 'default' run (variable unset) must light like =1; on the old Off default it fails (line 217,
-2332 failures); '0' is Off (1 startup read, 0 work). Solo A/B 11-14 (8 runs): a 6.176, a2 6.021, b 6.238, c 6.191 ms.
+2332 failures); '0' is Off (startup reads only, 0 work). Solo A/B 11-14 (8 runs): a 6.176, a2 6.021, b 6.238, c 6.191 ms.
 Two-lamp 30 m walk (4 m height, 0.1 m steps): max direction <3 deg, level <0.01.
 Summed: 2.555659 deg / 0.004060; frozen nearest: 150.041458 deg / 0.004633.
 Positive-X panel step: summed 0.018124 (<0.02), nearest 0.368148 (fails).
@@ -12,13 +12,16 @@ zero RGB, level zero and recycled context. Broken zero control must fail.
 GPU plain/normal-map/no-shadow: zero/away 983,040 FP32+BGRA8 bytes identical;
 single/last-light 49,152/49,152 pixels brighter; one-light shader control 0/1,024
 last-light pixels brighter (fails). Shader integration is exercised below.
+Street lacquer on the black-body hold adds a narrow highlight. At its peak,
+display-linear luminance is 0.00115 with the lobe disabled and 0.07332 enabled.
+The GPU fixture rejects a broad lobe on both shadowed and unshadowed car paint.
 Material uploads: Off paint/non-car 256/256 bytes, On paint/t0 832/832;
 On non-car 256. Frozen d72caac0: Off paint/non-car 832/832 (fails).
 Off entry-point regression: before rotate/select/setup/material = 3/1/4/1
 extra operations (9 total); current = 0/0/0/0 (limit 0), upload still 256 B.
 Diagnostic midnight scene, 54 post-warp sampled frames: calls/frame
 rotate 6/58/86, setup 3/17/25, select 114/286/377, material 287/473.5/610
-(min/median/max); refresh and context lookup 0. Environment: one startup read,
+(min/median/max); refresh and context lookup 0. Environment: startup reads only,
 no per-call reads. Cache-warm isolated -O2 fixture, 3,000,000 calls each:
 rotate/select/setup/material before ~1.78/6.76/2.39/3.82 ns, after
 ~1.03/1.23/1.22/3.90 ns; original stub ~0.96 ns. The fixture substitutes
@@ -31,7 +34,7 @@ Post-fix midnight Off run: 47 post-warp sampled frames, every feature-work
 counter 0 (before: 43,435 work entries across 54 sampled frames). Calls/frame
 rotate 6/57/89, setup 3/17/25, material 284/472/622; select/refresh/lookup/
 apply/clone all 0. Both runs end at the same parked position. No game timing
-claim. Actual Off harness: one startup getenv, no per-call getenv or allocations,
+claim. Actual Off harness: startup getenv only, no per-call getenv or allocations,
 and invalid output/guest-stack pointers remain unread for both unset and 0.
 The same check also requires the unused tail to remain untouched and both
 soft-smoke replay paths to accept the shortened upload.
@@ -54,12 +57,17 @@ HARNESS = r'''
 #include <stdlib.h>
 uint8_t *G;
 int diag_on=0;
+const char *game_dir;
+int x360audio_case_find(const char *root, const char *rel, char *out, size_t n) { return 0; }
+uint32_t gmalloc_try(uint32_t n) { abort(); }
+uint64_t host_ticks(void) { return 0; }
 void f_00502030_orig(Cpu *c) { c->eax=123; }
 static uint64_t frame;
 uint64_t diag_current_frame(void) { return frame; }
 void diag_event(const char *f,...) { (void)f; }
 int diag_shot_due(uint64_t f) { (void)f; return 0; }
 int postfx_look_variant(const char *v) { (void)v; return 0; }
+uint32_t daynight_lamps_fixture(uint32_t pack, uint32_t flare) { return 0; }
 static AuxLightContext fixture[4];   // plain, turned, misplaced, dense
 static void light(int context, float x, float y, float z, float r, float g, float b) {
     AuxLightContext *c = &fixture[context];
@@ -80,6 +88,9 @@ int materials_aux_section(unsigned slot, uint32_t *id, uint32_t *instances, uint
 }
 static void (*registered)(uint32_t, uint32_t, uint32_t, float);
 void daynight_register_car_light(void (*f)(uint32_t, uint32_t, uint32_t, float)) { registered = f; }
+int daynight_lamps_active = 1;
+int headlights_night_enabled(void) { return 1; }
+float daynight_headlight_scale(void) { return 8192.f; }
 static void instance(int i, float x0, float y0, float z0, float x1, float y1, float z1, int transformed) {
     uint32_t a = INSTANCES + 64 * i;
     float b[6] = {x0, y0, z0, x1, y1, z1};
@@ -100,7 +111,9 @@ static void *feature_realloc(void *p,size_t size) { ++allocations; return reallo
 #define getenv feature_getenv
 #define calloc feature_calloc
 #define realloc feature_realloc
+#include "night_lamps.c"
 #include TEST_SOURCE
+typedef NightLamp Lamp;
 #undef getenv
 #undef calloc
 #undef realloc
@@ -118,6 +131,7 @@ static void matrix(int turned) {
     MF32(MAT+40)=1; MF32(MAT+60)=1;
 }
 int main(int argc,char **argv) {
+    car_lamp_reflections_on=0;   // the constructor default is On; these checks cover the plain pool path
     G=calloc(1,0x920000);   // up to the flare-pack list head at 0091757C
     light(0, 10,0,5, 1,.5f,.25f);
     light(1, 0,-3,5, 1,.5f,.25f); light(1, 0,-93,0, 1,1,1);
@@ -131,7 +145,7 @@ int main(int argc,char **argv) {
     car_locallight_gather(origin,NULL,&g);
     if (off) {
         CHECK(g.lamps==0 && !registered && !built && !context_used);
-        CHECK(environment_reads==1 && !allocations);
+        CHECK(environment_reads==2 && !allocations);
         // Off entry points must not touch outputs, contexts, or the guest stack.
         memset(&selected,0xa5,sizeof selected);
         CarLocalLight untouched=selected;
@@ -151,7 +165,7 @@ int main(int argc,char **argv) {
         float constants[CAR_LOCAL_LIGHT_CONSTANTS][4]={{0}},zero[4]={0};
         float *lp=constants[12], *rgb=constants[13]; car_locallight_constants(constants);
         CHECK(!memcmp(lp,zero,sizeof lp) && !memcmp(rgb,zero,sizeof rgb));
-        CHECK(environment_reads==1 && !allocations);
+        CHECK(environment_reads==2 && !allocations);
         printf("off failures=%d getenv_startup=%u getenv_calls=0 allocations=%u\n",failures,environment_reads,allocations);
         return failures!=0;
     }
@@ -215,7 +229,7 @@ int main(int argc,char **argv) {
     MF32(OTHER+0x10)=700; MF32(OTHER+0x14)=0; MF32(OTHER+0x18)=1; M8(OTHER+0x2c)=5;
     float street[3]={700,0,0}, sw=.75f*(1-169/484.f);
     car_locallight_gather(street,NULL,&g);
-    CHECK(g.lamps==1 && street_count==1 && NEAR(g.nearest,13));
+    CHECK(g.lamps==1 && street_count==1 && lamp_count==11 && NEAR(g.nearest,13));
     CHECK(NEAR(g.lights[0].rgb[0],182/255.f*sw) && NEAR(g.lights[0].rgb[2],240/255.f*sw));
     CHECK(NEAR(g.lights[0].position[1],5) && NEAR(g.lights[0].position[2],12));
     M32(HEAD)=HEAD;                                              // the pack unloads; no section changed
@@ -265,6 +279,13 @@ int main(int argc,char **argv) {
     CHECK(g.lamps==CAR_LOCAL_LIGHT_MAX && NEAR(light_luma(&g),.8f));
     float edge[3]={0,0,26};car_locallight_gather(edge,NULL,&g);CHECK(g.lamps==0);
     edge[2]=25.999f;car_locallight_gather(edge,NULL,&g);CHECK(light_luma(&g)<.002f);
+    car_lamp_reflections_on=1;
+    gather(origin,NULL,8192.f/(100.f*3.14159265f),&g);
+    CHECK(g.lamps==CAR_LOCAL_LIGHT_MAX);
+    CHECK(NEAR(g.lights[0].pool.numerator,70) && NEAR(g.lights[0].pool.soft,18) &&
+          NEAR(g.lights[0].pool.radius2,484));
+    CHECK(light_luma(&g) > 18.9f && light_luma(&g) < 19.1f);
+    car_lamp_reflections_on=0;
     lamps=saved_lamps;lamp_count=saved_count;
 
 
@@ -487,17 +508,21 @@ def shader_checks(temp):
     assert 'src = car_local_shader(src, e->stage == SM_VERTEX, cover_vs || e->patch == car_t0_ps_patch);' in dispatch
     assert 'float k[52][4]' in (RUNTIME / 'materials.h').read_text()
     pre = '#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include "../host/shaders/sm_coverage.h"\n'
+    pre += '#include "night_lamps.h"\n#include "lighting_colour.h"\n#include "daynight.h"\n'
     for name in ('car_shadow_off', 'pc_shader_lits', 'x360_shader_lits'):
         pre += f'#include "gen/{name}.inc"\n'
     pre += macro(source, 'CAR_PAINT_POW_MSL') + '\n'
     pre += 'static const char car_paint_msl[]=' + native
     pre += 'static const char car_local_math[]=' + initializer(source, 'car_local_math')
-    pre += 'static int on; static int car_locallight_enabled(void){return on;}\nstatic int car_light_hdr(void){return 1;}\n'
-    for name in ('dup_replace', 'edit', 'car_vs_patch', 'car_vs_nm_patch', 'car_t0_ps_patch', 'car_local_shader'):
+    pre += 'static const char car_lamp_radiance_msl[]=' + initializer(source, 'car_lamp_radiance_msl')
+    pre += 'static int on, car_lamp_reflections_on; static int car_locallight_enabled(void){return on;}\nstatic int car_light_hdr(void){return 1;}\n'
+    for name in ('dup_replace', 'edit', 'car_vs_patch', 'car_vs_nm_patch', 'car_t0_ps_patch',
+                 'car_lamp_radiance_shader', 'car_local_shader'):
         pre += function(source, name) + '\n'
     pre += r"""
 int main(int argc,char **argv){
- if(argc!=5)return 2;FILE*f=fopen(argv[1],"rb");fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);char*s=calloc(n+1,1);fread(s,1,n,f);fclose(f);
+ if(argc!=5 && argc!=6)return 2;FILE*f=fopen(argv[1],"rb");fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);char*s=calloc(n+1,1);fread(s,1,n,f);fclose(f);
+ car_lamp_reflections_on=argc==6;
  int mode=atoi(argv[3]);char *base=NULL;
  if(mode==0)base=car_t0_ps_patch(s);
  if(mode==1)base=car_vs_patch(s);
@@ -536,6 +561,18 @@ int main(int argc,char **argv){
         mutant.write_text(patched.replace('min(uint(k[13].w), 19u)', 'min(uint(k[13].w), 1u)'))
         broken = subprocess.run([str(temp / 'gpu'), str(temp / f'off{mode}.metal'), str(mutant), str(no_shadow)], capture_output=True, text=True)
         assert broken.returncode == 1 and 'brighter=0' in broken.stderr, 'one-light shader escaped last-light check: rc=%s %s' % (broken.returncode, broken.stderr[-1500:])
+        stem = 't0_car_p0_ps_1_1' if no_shadow else 't1_car_p0_ps_2_0'
+        reflected = temp / f'reflected{mode}.metal'
+        subprocess.run([temp / 'shader', temp / (stem + '.metal'), reflected, str(mode), temp / f'off{mode}.metal', 'reflections'],
+                       check=True, capture_output=True)
+        args = [temp / 'gpu', temp / f'off{mode}.metal', reflected, str(no_shadow), 'reflections']
+        subprocess.run(args, check=True)
+        control = reflected.read_text()
+        assert control.count('256.f') == 1
+        reflected.write_text(control.replace('256.f', '1.f'))
+        broken = subprocess.run(args, capture_output=True, text=True)
+        print(broken.stderr[-600:], end='')
+        assert broken.returncode == 1 and 'lamp lacquer rejected' in broken.stderr
         print('GPU one-light control: ' + broken.stderr.strip().splitlines()[-1])
     print('PASS native paint hash; Off shader bytes exact (t0/t1 vertex, t0/plain/normal PS); zero/away GPU bytes exact')
     return 0
@@ -574,7 +611,7 @@ WALK = r'''
 typedef struct {float rgb[3], position[3], world[3];unsigned lamps;float nearest;} OldLight;
 BASELINE_FUNCTION
 static int walk(int baseline) {
-    G=calloc(1,0x920000); car_locallight_on=1; built=1; serial_seen=serial; packs_seen=pack_signature();
+    G=calloc(1,0x920000); car_locallight_on=1; built=1; aux_seen=1; serial_seen=serial; packs_seen=pack_signature();
     Lamp pair[2]={{{0,0,4},22,{1,1,1},0,0},{{30,0,4},22,{1,1,1},0,0}};
     lamps=pair; lamp_count=2;
     float previous[3]={0},previous_level=0,max_angle=0,max_level=0,max_panel=0,prev_panel=0;

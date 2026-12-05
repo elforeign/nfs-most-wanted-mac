@@ -1,8 +1,18 @@
 // Passive experimental LAN diagnostics. No packet contents/passwords are logged.
 #pragma once
-static int lan_diag_on(void) {
+#include "settings.h"
+
+// An explicit NFS_LAN overrides the saved LAN choice in effect at startup.
+static inline int lan_items(void) {
+    const char *env = getenv("NFS_LAN");
+    if (env) return !strcmp(env, "1");
+    const Setting *setting = settings_find("gameplay.lan");
+    return setting && setting->boot_value == 1;
+}
+
+static inline int lan_diag_on(void) {
     static int enabled = -1;
-    if (enabled < 0) { const char *v=getenv("NFS_LAN"); enabled=v && !strcmp(v,"1"); }
+    if (enabled < 0) enabled = lan_items();
     return diag_on && enabled;
 }
 typedef struct {
@@ -23,7 +33,7 @@ static void lan_wire_done(LanWire *w,const char *direction) {
 }
 // ProtoLobby 008521B0: command/code/total size, each a big-endian u32.
 // Keep framing over partial/coalesced TCP reads. Observe only complete frames.
-static void lan_wire_feed(LanWire *w,const char *direction,const uint8_t *p,size_t n) {
+static inline void lan_wire_feed(LanWire *w,const char *direction,const uint8_t *p,size_t n) {
     if (!lan_diag_on() || w->opaque) return;
     while(n) {
         if(w->used<12) {

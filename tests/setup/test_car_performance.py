@@ -28,11 +28,16 @@ from setup_kit.input_paths import input_path
 from setup_kit.x360 import Source
 
 
+class Spline(ct.Structure):
+    _fields_ = [('count', ct.c_uint32), ('bounds', ct.c_float * 4),
+                ('x', ct.c_float * 64), ('y', ct.c_float * 64), ('second', ct.c_float * 64)]
+
+
 class Record(ct.Structure):
     _fields_ = [('version', ct.c_uint32), ('words', ct.c_uint32 * 82), ('source', ct.c_uint),
                 ('torque_count', ct.c_uint32), ('torque_bounds', ct.c_float * 4),
                 ('torque_x', ct.c_float * 64), ('torque_y', ct.c_float * 64),
-                ('torque_second', ct.c_float * 64)]
+                ('torque_second', ct.c_float * 64), ('brakes', Spline * 2)]
 
 
 # MW guest offsets from the engine/transmission constructors, Fetch PerfStats

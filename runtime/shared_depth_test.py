@@ -7,8 +7,10 @@ Original entry point: shipping coverage 0/36, live bridge 0/8 (2 failures);
 fixed entry point: 36/36 and 8/8 (0 failures). SP binding fails 2/18 checks;
 fixed binding fails 0/18. Original fragments are SHA-256 pinned below.
 No private assets, guest emulation, game or history reads.
+8x8 min/max attachments are 0/3/0 for AO-only / explicit / expired requests.
+Forced eager produces 3/3/3 and fails four checks.
 Production graph hook: 108 AO/smoke cases (SP/P0/P1, x1/x2/x4/x8,
-RGBA/BGRA/HDR), 0 unequal stored codes / 0 failures. Omitted dispatch:
+RGBA/BGRA/HDR), 0 unequal AO or scene codes and 0 failures. Omitted dispatch:
 4,893,908 unequal codes / 176 failures; skipped AO: same codes / 133 failures.
 AO-Off registered normals/minmax: old request path 42 checks / 13 failures,
 0/6 ready; fixed 60 / 0, 6/6 ready. Empty/Off/mirror paths: 0 Metal calls.
@@ -86,6 +88,15 @@ for name, digest in [
     body = function(post, name)
     body = re.sub(r'(?m)^[ \t]*blackbox_render_host\(frame_serial, BB_HOST_SSAO\);\n', '', body)
     body = body.replace('blackbox_render_host(frame_serial, BB_HOST_SSAO);', '')
+    if name == 'x_contact_scene_impl':
+        assert body.count('rt_sun_applied() || ') == 1
+        body = body.replace('rt_sun_applied() || ', '')
+        # The independent graph reference uses the legacy compositor route.
+        start = body.index('            int fold=smoke_hz')
+        end = body.index('            if (gpt_on)', start)
+        legacy = ('            id<MTLRenderPipelineState> smoke_pso=smoke_hz?x_contact_smoke_half_multiply(target.pixelFormat)'
+                  ':smoke?x_contact_smoke_multiply(target.pixelFormat):nil;\n')
+        body = (body[:start] + legacy + body[end:]).replace('fold?"ssao multiply + soft smoke folded":', '')
     assert hashlib.sha256(body.encode()).hexdigest() == digest, name
 # The fixture compiles the current shipping fragment unchanged, with its real
 # texture slots. The original baseline is pinned independently above.
@@ -97,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix='shared-depth-') as temporary:
     # Only the public fullscreen vertex is needed from the larger VT library.
     vertex = strings(post.split('static const char *x360_src =', 1)[1].split('"struct K ', 1)[0])
     vertex = vertex[vertex.index('struct VOut'):]
-    types = internal[internal.index('typedef struct {'):internal.index('} RenderTex;') + len('} RenderTex;')]
+    types = internal[internal.index('typedef struct RenderTex {'):internal.index('} RenderTex;') + len('} RenderTex;')]
     contact = re.search(r'static struct \{ id<MTLRenderPipelineState> kernel,blur,apply,.*?contact_pso;', post)[0]
     ao_params = re.search(r'typedef struct \{ float proj\[4\].*?\} AOParams;', post)[0]
     (tmp / 'shared_depth_current.h').write_text(
@@ -109,14 +120,19 @@ with tempfile.TemporaryDirectory(prefix='shared-depth-') as temporary:
         '"' + vertex.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n') + '";\n' +
         'static const char *ssao_legacy_src=reference_ao_msl;\n' +
         types + '\n' + ao_params + '\n' + contact + '\nstatic int contact_state=2;\n')
-    production = '\n'.join([function(internal, 'is_depth_pf'), function(target, 'reads_roll'),
+    fold_shader = post.split('static const char *ssao_fold_src =', 1)[1].split(';\n', 1)[0]
+    production = ('static int rt_sun_applied(void) { return 0; }\n'
+                  'static int render_ao_fold_enabled(void) { return 0; }\n'
+                  'static const char *ssao_fold_src =' + fold_shader + ';\n')
+    production += '\n'.join([function(internal, 'is_depth_pf'), function(target, 'reads_roll'),
                              function(target, 'msaa_resolve'), function(post, 'x_contact_multiply'),
                              function(post, 'x_contact_smoke_multiply'), function(post, 'x_contact_smoke_half_multiply'),
+                             function(post, 'x_contact_smoke_fold_multiply'),
                              function(post, 'x_contact_scene_impl'), function(post, 'x_contact_scene'),
                              function(post, 'x_ao_smoke_node')])
     production += '\n' + re.search(r'^static PreTreatmentGraph x_pre_treatment=.*?}}};', post, re.M | re.S)[0]
     production += '\n' + function(post, 'render_pre_treatment_register')
-    production += '\n' + function(post, 'x_pre_treatment_dispatch')
+    production += '\n' + function(post, 'x_scene_smoke') + '\n' + function(post, 'x_pre_treatment_dispatch')
     hook = re.search(r'^    scene=x_pre_treatment_dispatch\(scene,depth_tex,.*?;', post, re.M)[0]
     production += r'''
 static id<MTLTexture> production_pre_treatment(id<MTLTexture> scene,RenderTex *depth_rt,unsigned x_edr_processing,
@@ -129,7 +145,7 @@ static id<MTLTexture> production_pre_treatment(id<MTLTexture> scene,RenderTex *d
              ('gather-camera', ''), ('gather-msaa', ''), ('gather-hdr', ''),
              ('gather-player', ''), ('hook-msaa', ''), ('hook-hdr', ''),
              ('old-player', ''), ('old-harness', ''), ('graph-skipped', ''),
-             ('graph-inputs', ''), ('graph-hook', '')]
+             ('graph-inputs', ''), ('graph-hook', ''), ('smoke-farthest', '')]
     proof = []
     proof_path = ROOT / '.metal-cache/shared-depth-proof.log'
     proof_path.parent.mkdir(exist_ok=True)
@@ -140,11 +156,12 @@ static id<MTLTexture> production_pre_treatment(id<MTLTexture> scene,RenderTex *d
         if name == 'graph-skipped':
             actual = actual.replace('scene=x_contact_scene(scene,frame->depth,frame->params,frame->view);', '(void)frame;(void)x_contact_scene;')
         if name == 'graph-inputs':
-            actual = actual.replace('shared_depth_request(slot,frame_serial);', '(void)slot;')
+            actual = re.sub(r'shared_depth_request\(slot,frame_serial,[^;]+;', '(void)slot;', actual)
         if name == 'graph-hook':
             # Original fixture bridge stopped after geometry preparation, so
             # it could not detect a missing production graph-dispatch hook.
-            actual = actual.replace(hook, hook.replace('scene=x_pre_treatment_dispatch(', 'render_shared_depth_pre_treatment('))
+            dropped = hook.replace('scene=x_pre_treatment_dispatch(', 'render_shared_depth_pre_treatment(')
+            actual = actual.replace(hook, dropped.replace('x_mode_generation);', 'x_mode_generation,nil);'))
             actual += '\nstatic void keep_dispatch(void) __attribute__((unused));\nstatic void keep_dispatch(void) { (void)x_pre_treatment_dispatch; }\n'
         if name == 'resolve':
             actual = actual.replace('a.resolveTexture = r->tex;', 'a.resolveTexture = r->tex;\n'
@@ -168,13 +185,17 @@ static id<MTLTexture> production_pre_treatment(id<MTLTexture> scene,RenderTex *d
                 module = module.replace(old, broken)
         if name == 'old-player':
             module = module.replace('in.player=view_player(slot);', '(void)view_player;' + old_player)
+        if name == 'smoke-farthest':
+            module = module.replace('min(min(raw.x,raw.y),min(raw.z,raw.w))', 'max(max(raw.x,raw.y),max(raw.z,raw.w))')
         if name == 'old-harness':
             # Compile the authenticated original entry point against the same
             # helpers; independent coverage assertions must reject its omissions.
             fixture = fixture.replace(function(fixture, 'main'), old_main.replace('int main(', 'static int original_main(') + r'''
 int main(int argc,char **argv) {
-    (void)check_bridge;(void)check_production;(void)check_graph_inputs;
+    (void)check_bridge;(void)check_production;(void)check_graph_inputs;(void)check_passes;(void)check_smoke_depth_fold;
+    diag_on=1; // The original harness expected eager preparation on all its frames.
     int rc=original_main(argc,argv);if (rc) return rc;
+    diag_on=0;
     check_production_coverage();
     printf("shared_depth original coverage: failures=%u shipping=%u/36 bridge=%u/8\n",failures,production_cases,bridge_cases);
     return failures?1:0;
@@ -196,6 +217,7 @@ int main(int argc,char **argv) {
                     '-framework', 'Metal', '-framework', 'Foundation', '-o', exe]
         run(command)
         arguments = [str(exe)] + (['--lifetime'] if name == 'resize' else
+                                 ['--smoke-fold'] if name == 'smoke-farthest' else
                                  ['--player'] if name == 'old-player' else
                                  ['--graph-inputs'] if name == 'graph-inputs' else
                                  ['--bridge'] if name.startswith(('gather-', 'hook-')) else
@@ -214,4 +236,16 @@ int main(int argc,char **argv) {
             assert 'failures=2 shipping=0/36 bridge=0/8' in p.stdout
         if name == 'old-player':
             assert 'checks=18 failures=2' in p.stdout
+        if not name:
+            assert 'normals-only=0 explicit=3 expired=0' in p.stdout
+            assert 'AO_mismatched_cases=0 expanded_code_mismatches=0' in p.stdout
+            eager = subprocess.run([str(exe), '--eager-passes'], capture_output=True, text=True,
+                                   env={**os.environ, 'MTL_DEBUG_LAYER': '1'})
+            result = 'eager: ' + (eager.stdout + eager.stderr).strip()
+            proof.append(result)
+            proof_path.write_text('\n'.join(proof) + '\n')
+            print(result, flush=True)
+            assert eager.returncode == 1, eager.returncode
+            assert 'normals-only=3 explicit=3 expired=3' in eager.stdout
+            assert 'failures=4' in eager.stdout
 print('shared_depth_test: PASS (shipping resolve/multiply/bridge and broken controls rejected)')

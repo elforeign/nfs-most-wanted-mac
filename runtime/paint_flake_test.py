@@ -237,12 +237,13 @@ def main():
         assert lib.paint_flake_fade_b() == .25      # the console's B; the shader's A 1.2 makes zero at 4.8 m
         print('paint_flake_test: bytes=%d occupied=%d/32768 sha256=%s CPU PASS' % (n.value, occupied, hashlib.sha256(data).hexdigest()), flush=True)
         emit = d / 'emit.c'
-        emit.write_text('#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include "paint_flake.h"\n#include "../host/shaders/sm_coverage.h"\n' +
+        emit.write_text('#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include "paint_flake.h"\n#include "../host/shaders/sm_coverage.h"\n'
+                        '#include "night_lamps.h"\n#include "lighting_colour.h"\n#include "daynight.h"\n' +
                         '#define CAR_SHADOW_OFF16 ""\n#define PCS_CAR_SHADOW_FLOOR "0.2"\n' +
                         lits.text(None, 'port flake fixture') + '\n' + helper + '\n' + body +
-                        '\nstatic int car_locallight_enabled(void){return 1;}\n' +
-                        material[material.index('static const char car_local_math'):material.index('static char *car_local_shader')] +
-                        '\n'.join(function(material, n) for n in ('dup_replace', 'edit', 'car_local_shader')) +
+                        '\nstatic int car_lamp_reflections_on;\nstatic int car_locallight_enabled(void){return 1;}\n' +
+                        material[material.index('static const char car_local_math'):material.index('static int car_lamp_radiance_shader')] +
+                        '\n'.join(function(material, n) for n in ('dup_replace', 'edit', 'car_lamp_radiance_shader', 'car_local_shader')) +
                         '\nint main(void){char *s=car_local_shader(strdup(car_paint_msl),0,0);if(!s)return 1;fputs(s,stdout);free(s);}\n')
         run(['clang', '-I', RT, emit, '-o', d / 'emit'])
         shader = d / 'paint.metal'

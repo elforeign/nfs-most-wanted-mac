@@ -103,7 +103,7 @@ def main():
     assert 'if(rigid && temporal_render_moved(' in render
     assert 'temporal_render_attach' not in render
     assert 'temporal_render.m' in (RT / 'build.sh').read_text()
-    guard = re.search(r'    if \(temporal_state_requested\) temporal_render_scene\([^;]+;', render)[0]
+    guard = re.search(r'    if \(temporal_state_requested && !render_gbuffer_on\) temporal_render_scene\([^;]+;', render)[0]
     ff = render[render.index('enum { RT_TEMP ='):render.index('static FFShader ff_cache')]
     ff = ff.replace('Obj vs, ps;', 'struct { uint32_t *tokens, ntokens; } vs, ps;')
     ff += function(render, 'ff_build')

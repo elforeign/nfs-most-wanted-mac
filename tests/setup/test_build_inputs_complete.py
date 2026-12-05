@@ -17,7 +17,7 @@ Runtime sky producer: 485/501 real edges keyed before, 501/501 after; omitting
 the producer closure rejects 16 edges. The original oracle also invented the
 test proof file (when present) and two children beneath it: nightly 19 missing
 versus worktree 18. Entry fixture: original 3 phantom inputs, repaired 0.
-Lamp producer (build.sh runs daynight_lamps_test.py --generate): 506/508 keyed on main, 507/507 after
+Lamp producer (the MW runtime build runs daynight_lamps_test.py --generate): 506/508 keyed on main, 507/507 after
 keying the producer and ignoring its harness-only C string (phantom runtime/retail_loaders.inc).
 """
 import ast
@@ -149,6 +149,21 @@ class SourceClosure:
     def python(self, path, functions):
         # Never derive expected dependencies from the code being audited.
         if path == self.root / 'recomp/build_inputs.py':
+            if self.stage == 'runtime':
+                # The runtime driver also executes generators under its build
+                # lock. Read its command list, leaving the key policy opaque.
+                cwd = self.drivers['runtime'].parent
+                for node in ast.parse(path.read_text()).body:
+                    if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'RUNTIME_GENERATORS'
+                                                            for t in node.targets):
+                        for name, *args in ast.literal_eval(node.value):
+                            candidate = normalized(cwd / name)
+                            if candidate not in self.drivers.values():
+                                self.add(candidate, functions=['generate'] if '--generate' in args else None)
+                    if isinstance(node, ast.FunctionDef) and node.name == 'runtime_coverage':
+                        for arg in ast.walk(node):
+                            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.endswith('.py'):
+                                self.add(normalized(cwd / arg.value))
             return
         tree = ast.parse(path.read_text())
         if functions:

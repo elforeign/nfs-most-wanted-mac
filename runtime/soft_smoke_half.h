@@ -13,7 +13,8 @@ id<MTLTexture> soft_half_depth_texture(id<MTLDevice> dev, id<MTLTexture> have, N
 int soft_smoke_half_on(void);               // default 1; NFS_SOFT_SMOKE_HALF=0: full-resolution layer
 void soft_smoke_half_warm(void);            // load-time pipelines (render_lazy_warm)
 // The frame's late smoke lists into the half layer (scaled replay against the half depth).
-void soft_smoke_half_replay(NSArray *draws, id<MTLTexture> layer);
+id<MTLTexture> soft_smoke_half_depth_target(id<MTLTexture> layer);
+void soft_smoke_half_replay(NSArray *draws, id<MTLTexture> layer, int depth_prepared);
 // Blend the half layer over the full scene with nearest-depth upsampling.
 void soft_smoke_half_composite(id<MTLTexture> scene, id<MTLTexture> layer);
 id<MTLTexture> soft_smoke_half_depth(void);  // this frame's half depth (the layer's occlusion and upsample reference)

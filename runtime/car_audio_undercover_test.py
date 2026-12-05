@@ -83,9 +83,8 @@ def reference_package(attributes, car, paths, resources):
 
 def harness(ps):
     main = ps.ALL_MAIN.replace('/62', '/28').replace('==62', '==28').replace('cars==31', 'cars==14')
-    main = main.replace('p->version==5', 'p->version==6').replace('e->package->version==5', 'e->package->version==6')
-    main = main.replace('assert(car_audio_load(77,1,car,path)==1);',
-                        'if(car_audio_load(77,1,car,path)!=1) continue;')
+    main = main.replace('assert(car_audio_load_stream(77,1,car,version,bin)==1); fclose(bin);',
+                        'int loaded=car_audio_load_stream(77,1,car,version,bin); fclose(bin); if(loaded!=1) continue;')
     main = main.replace('unsigned bounds=rd(r->source+0x4c);', 'unsigned bounds=uc_be(r->source+0x4c);')
     main = main.replace('rf(r->source+bounds)', 'uc_float(r->source+bounds)')
     main = main.replace('rf(r->source+bounds+4)', 'uc_float(r->source+bounds+4)')
@@ -175,7 +174,8 @@ def importer_proof(folder, resources):
     doc = json.loads(catalog.packaged_policy().data)
     variants = doc['slots'][after['slot']]['variants']
     variant = dict(contract=catalog.contract_hash(after),compatibility=catalog.slot_compatibility(after))
-    if variant not in variants: variants.append(variant)
+    if not any(v['contract']==variant['contract'] for v in variants):
+        variants.append(variant)
     wire=catalog.encoded(doc);policy=catalog.Policy(wire,hashlib.sha256(wire).hexdigest())
     with mock.patch.object(catalog,'packaged_policy',return_value=policy), mock.patch.object(car_selection,'load',return_value=rows):
         engine.import_cars(source,mw_pc=mw,cars=[car_selection.spec(after)])
@@ -256,7 +256,7 @@ def private(original=False):
             package = reference_package(attributes, car, paths, resources)
             path = folder / (car + '.bin'); path.write_bytes(package)
             pins[car.lower()] = hashlib.sha256(package).hexdigest()
-            manifest.append(f'{car.lower()} {path} ' + ' '.join(hashlib.sha256(resources[p]).hexdigest() for p in paths) + '\n')
+            manifest.append(f'{car.lower()} {path} 6 ' + ' '.join(hashlib.sha256(resources[p]).hexdigest() for p in paths) + ' - -\n')
         manifest_path = folder / 'stock.txt'; manifest_path.write_text(''.join(manifest))
         print('package pins:', json.dumps(pins, sort_keys=True))
         implementation = (ROOT / 'runtime/car_audio.c').read_text()
@@ -269,12 +269,12 @@ def private(original=False):
                 assert result.returncode == 0 and '28/28, 28/28; cars=14' in result.stdout, result.stderr[-3000:] + result.stdout[-1000:]
         if original:
             implementation = implementation.replace(guard, guard.replace('version==6', '0'))
-        ps.live(folder, manifest_path, harness_main=harness(ps), implementation=implementation, check=check)
+        ps.live(folder, manifest_path, stock=True, harness_main=harness(ps), implementation=implementation, check=check)
         if not original:
             parser_proof(folder, resources)
             def no_admission(result):
                 assert result.returncode == 1 and '0/28, 0/28; cars=14' in result.stdout, result.stderr[-3000:]
-            ps.live(folder, manifest_path, harness_main=harness(ps),
+            ps.live(folder, manifest_path, stock=True, harness_main=harness(ps),
                     implementation=implementation.replace(guard, guard.replace('version==6', '0')), check=no_admission)
             wrong = []
             changed = implementation
@@ -289,15 +289,15 @@ def private(original=False):
                 table=changed[start:end]
                 assert table.count(old)==1
                 changed=changed[:start]+table.replace(old,'{"'+car.lower()+'","'+digest+'"}')+changed[end:]
-                wrong.append(f'{car.lower()} {path} ' + ' '.join(hashlib.sha256(resources[p]).hexdigest() for p in paths) + '\n')
+                wrong.append(f'{car.lower()} {path} 6 ' + ' '.join(hashlib.sha256(resources[p]).hexdigest() for p in paths) + ' - -\n')
             wrong_path = folder / 'wrong.txt'; wrong_path.write_text(''.join(wrong))
-            ps.live(folder, wrong_path, harness_main=harness(ps), implementation=changed, check=no_admission)
+            ps.live(folder, wrong_path, stock=True, harness_main=harness(ps), implementation=changed, check=no_admission)
             print('wrong-car pairing control: 0/28 on both constructors (exit 1)')
-            normalization = 'if(track && e->package->version>=6) M32(gin+24)=track->frames;'
+            normalization = 'if(track && (e->package->version==6 || e->package->version==7)) M32(gin+24)=track->frames;'
             assert implementation.count(normalization) == 1
             def uncorrected(result):
                 assert result.returncode != 0 and ('rd(actual+24)' in result.stderr or 'e && e->replaced' in result.stderr), result.stderr[-3000:]
-            ps.live(folder, manifest_path, harness_main=harness(ps),
+            ps.live(folder, manifest_path, stock=True, harness_main=harness(ps),
                     implementation=implementation.replace(normalization, ''), check=uncorrected)
             print('uncorrected guest Charger GIN frame count rejected (exit nonzero)')
             importer_proof(folder, resources)

@@ -12,12 +12,14 @@
 // Each posts 2 segments + 2 playlists, key/session matches=0; both independent file-stop cases retain 7200 AAC samples.
 // Attached file: 5 decoded frames, 0.150000 s; AAC tail original/fixed: 2240/7200 samples.
 // Result-after-cancel fault: 0 files vs 1.
-// Fifteen compiled controls exit 1 on their intended assertion; good exit 0.
+// Sixteen compiled controls exit 1 on their intended assertion; good exit 0.
 // Restart/diagnostic: 0 sessions/sockets; setup: 0 sessions. Stop: 0 retained upload bytes.
 // Focus loss (12.6 s with no presented frame, audio running): fixed posts 10 segments, 365 held frames, no error;
 // without the live hold (original) it stops after 2 posts with "live: error kind=encoder reason=no-idr-5s".
-// Encoder status: fixed row "Error: encoder -12902", note code=-12902 reason=status; the 5012 path ("Error: encoder",
+// Encoder status: fixed row "Error: encoder -12902", note code=-12902 reason=invalid-packet; the 5012 path ("Error: encoder",
 // code=0) fails both assertions.
+// Refused video packet after 2 acknowledged playlists: old code reports
+// -12915/status (FAIL), fixed -12915/sink-refused (PASS). Both abort with zero EOS.
 #define LIVESTREAM_TESTING 1
 #include "livestream.h"
 static live::StreamTestOptions proofOptions;
@@ -192,7 +194,7 @@ int main(int argc,char **argv) { @autoreleasepool {
         require(!strcmp(text,"Error: encoder -12902"),"encoder failure reason reaches status row");
         {
             std::lock_guard<std::mutex> guard(sessionNotesLock);
-            require(std::find(sessionNotes.begin(),sessionNotes.end(),"live: error kind=encoder code=-12902 reason=status")!=sessionNotes.end(),"encoder failure session reason");
+            require(std::find(sessionNotes.begin(),sessionNotes.end(),"live: error kind=encoder code=-12902 reason=invalid-packet")!=sessionNotes.end(),"encoder failure session reason");
         }
         cliprec_shutdown(); printf("encoder-failure: terminal=1 recording_survives=1 replay_survives=1 sessions=0\n"); return 0;
     }
@@ -304,6 +306,27 @@ int main(int argc,char **argv) { @autoreleasepool {
         return 0;
     }
     feed(s,0,140,aac);
+    if(mode=="encoder-sink-refusal") {
+        require(awaitLive([&]{return original->stats().playlists>=2;}),"sink refusal follows acknowledged playlists");
+        dispatch_sync(s->work, ^{ s->liveSegments->video->close(); });
+        feed(s,140,141,aac);
+        require(awaitLive([&]{return liveState==4;}),"live packet sink refusal is terminal");
+        auto stopped=original->stats();
+        require(stopped.accepted==2 && stopped.posted==2 && stopped.playlists==2 &&
+            !stopped.finalPlaylists && !stopped.finalized && !stopped.bytes,"terminal encoder error aborts final playlist");
+        {
+            std::lock_guard<std::mutex> guard(sessionNotesLock);
+            require(std::find(sessionNotes.begin(),sessionNotes.end(),
+                "live: error kind=encoder code=-12915 reason=sink-refused")!=sessionNotes.end(),"encoder identifies sink refusal");
+            require(std::any_of(sessionNotes.begin(),sessionNotes.end(),[](const std::string &note) {
+                return note.find("live: encoder origin=sink-refused code=-12915 pending_at_error=1 pending=0 peak_pending=1 submits=141 frames=140 held=0 ")==0 &&
+                    note.find("video_failed=0 audio_failed=0 segment_reason=none segments=2")!=std::string::npos;
+            }),"sink refusal logs encoder backlog and segment health");
+        }
+        cliprec_shutdown();
+        printf("encoder-sink-refusal: posted=2 playlists=2 finals=0 finalized=0\n");
+        return 0;
+    }
     if(mode.rfind("failure",0)==0) {
         require(awaitLive([&]{return liveState==4;}),"transport failure is terminal");
         char text[80]; stream_key_status(text,sizeof text);

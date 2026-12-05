@@ -355,7 +355,8 @@ class ArtifactChecks(unittest.TestCase):
             for fault in ('good', 'missing', 'pins', 'signature-bypass'):
                 source = root / fault
                 for rel in ('runtime/pub_update_manifest_test.py', 'runtime/pub_update_manifest.h',
-                            'runtime/pub_update_keys.h', 'tools/setup_kit/update_manifest.py'):
+                            'runtime/pub_update_keys.h', 'runtime/pub_update_trust.h',
+                            'runtime/pub_update_write.h', 'tools/setup_kit/update_manifest.py'):
                     path = source / rel; path.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(a.ROOT / rel, path)
                 verifier = source / 'tools/setup_kit/update_manifest.py'

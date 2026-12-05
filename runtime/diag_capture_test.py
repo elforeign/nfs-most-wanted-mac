@@ -114,7 +114,7 @@ def main():
         monitor = function(source, 'static void *hang_monitor(')
         # Keep the production stall/hang conditions and reporting calls intact.
         monitor = monitor.replace('usleep(100000);', 'profile_wait_100ms();')
-        png = function(source, 'void diag_png(')
+        png = function(source, 'int diag_png(')
         assert 'diag_capture_begin();' in png and 'diag_capture_end();' in png
         assert monitor.count('diag_capture_late(&last)') == 2
         with tempfile.TemporaryDirectory(prefix='diag-capture-') as tmp:

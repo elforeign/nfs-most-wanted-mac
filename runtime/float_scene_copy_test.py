@@ -166,7 +166,7 @@ int main(void){@autoreleasepool{
 
 def make_harness(source):
     internal = (ROOT / 'render_internal.h').read_text()
-    render_tex = section(internal, 'typedef struct {', '} RenderTex;') + '} RenderTex;'
+    render_tex = section(internal, 'typedef struct RenderTex {', '} RenderTex;') + '} RenderTex;'
     return (PRE.replace('RENDER_TEX', render_tex) +
             section(source, 'typedef struct { uint64_t key; void *obj; } MapSlot;', '// ---------------- GPU-side objects') +
             '\nstatic Map blit_pipelines;\n' +

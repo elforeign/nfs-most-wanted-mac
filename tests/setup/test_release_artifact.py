@@ -119,7 +119,8 @@ atexit.register(save_timings)
 link_tools = source / '.link-tools'
 link_tools.mkdir()
 wrapper = link_tools / 'clang'
-wrapper.write_text('#!/bin/sh\\ncase " $* " in *" -o boot "*) exec /usr/bin/clang "$@" ' +
+# The runtime links to a temporary <dir>/boot as its last argument, then renames it.
+wrapper.write_text('#!/bin/sh\\ncase " $* " in *" -o boot "*|*" -o "*"/boot ") exec /usr/bin/clang "$@" ' +
                    shlex.quote('-Wl,-map,' + str(source / 'libraries-link.map')) +
                    ' ;; *) exec /usr/bin/clang "$@" ;; esac\\n')
 wrapper.chmod(0o755)
@@ -334,7 +335,8 @@ def audit_carbon_capabilities(source, python, scratch, env, exe=None):
 def audit_update_verifier(source, python, scratch, env):
     """Exercise the shipped verifier and native/Python pins with shipped Python."""
     paths = ('runtime/pub_update_manifest_test.py', 'runtime/pub_update_manifest.h',
-             'runtime/pub_update_keys.h', 'tools/setup_kit/update_manifest.py')
+             'runtime/pub_update_keys.h', 'runtime/pub_update_trust.h',
+             'runtime/pub_update_write.h', 'tools/setup_kit/update_manifest.py')
     for rel in paths:
         require(nonempty(source / rel), 'missing shipped update verifier: ' + rel)
     result = subprocess.run([str(python), '-I', str(source / paths[0])], cwd=scratch,

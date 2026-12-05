@@ -279,9 +279,9 @@ void f_00505380(Cpu *c) {               // eRenderLightFlare (view, flare, matri
         int t = (int8_t)M8(flare + 0x2c), id = (int)M32(view + 4);
         if ((t == 5 || t == 6) && (id == 1 || id == 3)) st = id == 3;
     }
-    if (st < 0) { if (diag_on) daynight_lamps_render(c, f_00505380_orig); else f_00505380_orig(c); lampglow_end(); fl_view_mirror = 0; return; }
+    if (st < 0) { if (diag_on || daynight_lamps_active) daynight_lamps_render(c, f_00505380_orig); else f_00505380_orig(c); lampglow_end(); fl_view_mirror = 0; return; }
     fl_in = st; fl_plane = -1;
-    if (diag_on) daynight_lamps_render(c, f_00505380_orig); else f_00505380_orig(c);
+    if (diag_on || daynight_lamps_active) daynight_lamps_render(c, f_00505380_orig); else f_00505380_orig(c);
     lampglow_end();
     fl_in = -1; fl_view_mirror = 0;
     FlareStat *s = &fl_stat[st];

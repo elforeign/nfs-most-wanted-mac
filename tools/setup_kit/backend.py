@@ -70,17 +70,17 @@ from . import car_sources, car_catalog
 from . import stage as staging
 from . import apply as updating
 from .x360_cache import PreparedCache, preparation_key
-from . import x360_extras
+from . import combined_world, world_choice, x360_extras
 
 ROOT = Path(__file__).resolve().parents[2]
 FFMPEG_SHA = "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
 PUBLIC_NAME = "NFS Most Wanted Native"
 PUBLIC_ID = PUBLIC_BUNDLE_ID  # also the 3.x id: the Dock icon carries over. Never local.nfsmw-port.
 PUBLIC_EXEC = "NFSMostWanted"  # never NFSMW: a distinct name, so this app is never mistaken for another build
-PUBLIC_VERSION = "4.12.0"
+PUBLIC_VERSION = "4.13.0"
 # Carbon's app: its names (install.CARBON), its data, Setup state and update folder name, and its own version.
 CARBON_PRODUCT = dict(CARBON, data="Carbon")
-CARBON_VERSION = "1.5.0"
+CARBON_VERSION = "1.6.0"
 CARBON_EXE_SHA256 = "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3"  # NFSC.exe (car_sources.json pin)
 CARBON_RUNNING = re.compile(re.escape(CARBON_PRODUCT["name"]) + r"\.app/Contents/MacOS/")
 CARBON_X360_BYTES = 40_000_000  # the two Xbox archives (38.4 MB), kept whole
@@ -180,7 +180,7 @@ SETUP_WORK_NAMES = {"run-log.txt", "tmp", "tool-home", "toolchain", "logs", "sta
                     # resolve_build_sources() asks about before the work folder is claimed.
                     "source-replies",
                     OWNER_MARK}
-SETUP_CACHE_NAMES = {"builds", "stages", "build.lock", "x360", "cars", OWNER_MARK}
+SETUP_CACHE_NAMES = {"builds", "stages", "build.lock", "x360", "cars", "combined", OWNER_MARK}
 # Files Finder and macOS put in any folder a person opens or copies (folder view settings, a custom icon, a
 # localized name, AppleDouble files on non-APFS volumes). They are never a reason to refuse a folder.
 FINDER_NAMES = {".DS_Store", ".localized", "Icon\r"}
@@ -1347,8 +1347,10 @@ def copy_source(root, target, inventory):
     marker.write_text(json.dumps(inventory, sort_keys=True))
 
 
-def write_roots(path, roots):
+def write_roots(path, roots, *, combined=False):
     allowed = {"pc_root", "x360_root", "assets_root", "movies", "caches", "tmp"}
+    if combined:
+        allowed.add("combined_root")
     if "pc_root" not in roots or set(roots) - allowed:
         raise SetupError("Prepared assets have an invalid roots manifest.")
     for key, value in roots.items():
@@ -1671,7 +1673,8 @@ def free_bytes(path):
     return max(free, important) if important else free
 
 
-def check_space(paths, pc=None, dest=None, stage_only=False, car_plan=None, x360_bytes=0, x360_shared_bytes=0):
+def check_space(paths, pc=None, dest=None, stage_only=False, car_plan=None, x360_bytes=0, x360_shared_bytes=0,
+                world_bytes=0):
     if car_plan is not None:
         # F-T groups extraction, temporary output, publication and margin by
         # volume. Unknown conversion sizes stay unknown until measured.
@@ -1684,7 +1687,7 @@ def check_space(paths, pc=None, dest=None, stage_only=False, car_plan=None, x360
                 raise SetupError("There is not enough free disk space for the selected extras.",
                                  "Free space on the listed extras volumes and retry.")
         return
-    requirements = space_requirements(paths, pc, dest, stage_only, x360_bytes, x360_shared_bytes)
+    requirements = space_requirements(paths, pc, dest, stage_only, x360_bytes, x360_shared_bytes, world_bytes)
     paths.space_requirements = requirements
     for path, required in requirements.values():
         free = free_bytes(path)
@@ -1707,13 +1710,13 @@ def volume_root(path):
     return path
 
 
-def space_requirements(paths, pc, dest, stage_only=False, x360_bytes=0, x360_shared_bytes=0):
+def space_requirements(paths, pc, dest, stage_only=False, x360_bytes=0, x360_shared_bytes=0, world_bytes=0):
     size = sum(p.stat().st_size for p in pc.rglob("*") if p.is_file())
     # Staging, publication and compiler/cache output coexist until commit.
     volumes = {}
-    for path, required in ((paths.work, size + 4 * 1024**3 + x360_bytes + x360_shared_bytes),
-                           (paths.cache, 4 * 1024**3 + x360_bytes),
-                           (dest if stage_only else paths.data, size + 512 * 1024**2 + x360_bytes),
+    for path, required in ((paths.work, size + 4 * 1024**3 + x360_bytes + x360_shared_bytes + world_bytes),
+                           (paths.cache, 4 * 1024**3 + x360_bytes + world_bytes),
+                           (dest if stage_only else paths.data, size + 512 * 1024**2 + x360_bytes + world_bytes),
                            (dest, 256 * 1024**2)):
         root = volume_root(path)
         device = root.stat().st_dev
@@ -1943,32 +1946,61 @@ def resolve_build_sources(args, paths, source_root=None):
         args.pc_disc = [str(staging.resolve_source(state, clean_path(p), locate=locate)) for p in args.pc_disc]
 
 
+def copy_game_folder(source, target, expected_digest, game):
+    try:
+        # Keep links as links so the staged digest can reject them without reading their targets.
+        shutil.copytree(source, target, symlinks=True)
+        if digest_tree(target, source_files=True) != expected_digest:
+            raise SetupError(f"The {game} game changed while it was being copied.",
+                             "Close other installers or file-copy operations and try again.")
+    except BaseException:
+        with ignored_cancellation():
+            remove(target)
+        raise
+
+
 def build(args, paths, events, runner, source_root=ROOT):
-    if getattr(args, "stage_only", False):
+    combined = getattr(args, "_combined", None)
+    if combined:
+        choice, sources = combined
+        profile = paths.data / choice.app.profile
+        destination = clean_path(args.dest) if args.stage_only else clean_path(args.dest) / choice.app.bundle
+        destination_identity = None
+        if args.stage_only:
+            with updating.ins.dest_lock(destination.parent):
+                updating.verify_update(clean_path(args.stage).parent, profile, destination, choice.app.version,
+                                       setup_product=choice.product)
+                instance = world_choice.install_instance(profile, destination)
+                destination_identity = updating.ins.ident(destination)
+        else:
+            instance = world_choice.install_instance(profile, destination)
+    elif getattr(args, "stage_only", False):
         carbon_update = getattr(args, "game", "mw") == "carbon"
         destination = clean_path(args.dest)
         profile = paths.data / CARBON_PRODUCT["data"] if carbon_update else paths.data
         with updating.ins.dest_lock(destination.parent):
             updating.verify_update(clean_path(args.stage).parent, profile, destination,
                                    CARBON_VERSION if carbon_update else PUBLIC_VERSION)
-    resolve_build_sources(args, paths, source_root)
+    if not combined:
+        resolve_build_sources(args, paths, source_root)
     stage_only = getattr(args, "stage_only", False)
     # Carbon (--game carbon) reads only the Carbon folder: the shared stages without Most Wanted (no PC copy, no
     # speed.exe translation, the tables made without a game folder, the libraries), then it translates NFSC.exe and
     # installs its own app and profile (<data>/Carbon, where the Carbon program looks).
-    carbon = clean_path(args.carbon) if getattr(args, "game", "mw") == "carbon" else None
+    carbon = sources.carbon if combined else clean_path(args.carbon) if getattr(args, "game", "mw") == "carbon" else None
     if carbon and carbon.is_file() and carbon.name.casefold() == "nfsc.exe":
         carbon = carbon.parent
     pc = selected_pc = None if carbon else clean_path(args.pc)
     dest = clean_path(args.dest)
-    data_home = paths.data / CARBON_PRODUCT["data"] if carbon else paths.data
+    data_home = profile if combined else paths.data / CARBON_PRODUCT["data"] if carbon else paths.data
     # Normal Setup receives a destination directory; headless staging receives the app path.
-    destination = dest if stage_only else dest / f"{CARBON_PRODUCT['name'] if carbon else PUBLIC_NAME}.app"
+    if not combined:
+        destination = dest if stage_only else dest / f"{CARBON_PRODUCT['name'] if carbon else PUBLIC_NAME}.app"
     if stage_only:
         dest = destination.parent
     x360 = clean_path(args.x360) if args.x360 else None
     chosen = getattr(args, "x360_extras", None)
-    if chosen is None:
+    if chosen is None and not combined:
         try:
             remembered = staging.load_choices(paths.state)
         except InstallError:
@@ -1984,8 +2016,12 @@ def build(args, paths, events, runner, source_root=ROOT):
     pc_exe = clean_path(args.pc_exe) if getattr(args, "pc_exe", None) else None
     pc_discs = [clean_path(p) for p in getattr(args, "pc_disc", None) or []]
     extras = [p for p in (carbon, pc_update, pc_exe, *pc_discs) if p] if carbon else pc_extras(pc, pc_update, pc_exe, pc_discs)
-    check_locations(paths, pc, x360, dest, source_root, extras, data_home=data_home)
-    if stage_only:
+    if combined:
+        world_choice.check_locations(choice, sources, args, paths, source_root)
+        combined_world.preflight(sources.mw, sources.carbon, source_root)
+    else:
+        check_locations(paths, pc, x360, dest, source_root, extras, data_home=data_home)
+    if stage_only and not combined:
         check_stage_locations(args.stage, paths, pc, x360, destination, source_root, extras, carbon=bool(carbon))
         if x360 and not x360.exists():
             raise SetupError(f"X360_SOURCE_MISSING: The remembered Xbox 360 source is unavailable: {x360}",
@@ -1993,7 +2029,7 @@ def build(args, paths, events, runner, source_root=ROOT):
     def setup_log(msg):
         events.log.write(("install: " + msg + "\n").encode())
         events.log.flush()
-    if args.build:
+    if args.build and not combined:
         # A previous install that lost power or was killed mid-way: restore the previous app/roots/preferences (or
         # finish a committed one) before anything else (even before the work folder is judged: recovery needs only
         # the profile and destination), so a failure later in this run still leaves a whole install.
@@ -2010,7 +2046,8 @@ def build(args, paths, events, runner, source_root=ROOT):
     events.progress()
     events.stage("pc")
     if carbon:
-        carbon = carbon_source.prepare(carbon, paths.work, events, pc_update, pc_exe, pc_discs)
+        if not combined:
+            carbon = carbon_source.prepare(carbon, paths.work, events, pc_update, pc_exe, pc_discs)
         pc_hash, carbon_hash = None, digest_tree(carbon, source_files=True)
     elif is_pc_archive(pc):  # an archive of the game folder: only read
         extract = extract_pc_zip if pc.suffix.lower() == ".zip" else extract_pc_sevenzip
@@ -2019,11 +2056,11 @@ def build(args, paths, events, runner, source_root=ROOT):
         pc = extract_pc_disc(pc, pc_update, pc_exe, paths.work, events, source_root, pc_discs)
     if not carbon:
         exe, fingerprint = validate_pc(pc, source_root)
+        pc_hash = digest_tree(pc, source_files=True)
         note = movie_note(pc)
         if note:  # the game runs without them, but must not lose its movies without a word
             setup_log(note)
             events.emit("warn", id="pc", msg=note)
-        pc_hash = digest_tree(pc, source_files=True)
     events.progress()
     events.stage("x360")
     x360_source = (extract_x360_archive(x360, paths.work, events)
@@ -2068,6 +2105,9 @@ def build(args, paths, events, runner, source_root=ROOT):
         PreparedCache.clean_pending(paths.cache / "x360")
         space = dict(x360_bytes=(CARBON_X360_BYTES if carbon else x360_extras.required_bytes(chosen)) if x360 else 0,
                      x360_shared_bytes=146_000_000 if x360 and not carbon and "textures" in chosen and "arrest" not in chosen else 0)
+        if combined:
+            # Converter scratch, staged world and its publication can coexist on one volume.
+            space = dict(world_bytes=combined_world.required_bytes(sources.mw, sources.carbon))
         if stage_only:
             check_space(paths, carbon or pc, clean_path(args.stage), stage_only=True, **space)
         else:
@@ -2087,9 +2127,7 @@ def build(args, paths, events, runner, source_root=ROOT):
         pc_copy = None if carbon else staged_data / "pc"
         staged_data.mkdir(parents=True)
         if pc_copy:
-            shutil.copytree(pc, pc_copy)
-            if digest_tree(pc_copy) != pc_hash:
-                raise SetupError("The PC game changed while it was being copied.", "Close other installers or file-copy operations and try again.")
+            copy_game_folder(pc, pc_copy, pc_hash, "PC")
             # Windows names are case insensitive; gen_tables.py uses these spellings.
             for canonical in ("speed.exe", "GLOBAL", "TRACKS", "CARS", "FRONTEND", "SOUND"):
                 actual = case_child(pc_copy, canonical)
@@ -2099,9 +2137,7 @@ def build(args, paths, events, runner, source_root=ROOT):
                     temporary.rename(pc_copy / canonical)
         else:
             carbon_data = stage / "carbon-data"
-            shutil.copytree(carbon, carbon_data / "pc")
-            if digest_tree(carbon_data / "pc") != carbon_hash:
-                raise SetupError("The Carbon game changed while it was being copied.", "Close other installers or file-copy operations and try again.")
+            copy_game_folder(carbon, carbon_data / "pc", carbon_hash, "Carbon")
         roots = {"pc_root": pc_copy} if pc_copy else {}
         record = {}
         # Carbon's Xbox artwork goes inside its own data folder, so it is installed and removed with it.
@@ -2205,6 +2241,11 @@ def build(args, paths, events, runner, source_root=ROOT):
         events.stage("runtime")
         if carbon:
             events.progress()
+            if combined:
+                return build_carbon(carbon_data, stage, source, inventory, data_home, dest, paths, events, runner, key,
+                                    setup_log, combined=(choice, sources, instance, source_root),
+                                    choices=dict(stage=clean_path(args.stage) if stage_only else None,
+                                                 destination=destination, destination_identity=destination_identity))
             return build_carbon(carbon_data, stage, source, inventory, data_home, dest, paths, events, runner, key, setup_log,
                                 x360_root=prepared.get("x360_root"),
                                 choices=dict(carbon=clean_path(args.carbon), x360=x360, stage=clean_path(args.stage) if stage_only else None,
@@ -2255,7 +2296,7 @@ def build(args, paths, events, runner, source_root=ROOT):
 
 
 def build_carbon(carbon_data, stage, source, inventory, data_home, dest, paths, events, runner, key, setup_log, x360_root=None,
-                 choices=None):
+                 choices=None, combined=None):
     """Carbon's stages, after the tables and libraries: translate NFSC.exe, the hook archive, the runtime link, then its own app, signed, verified and installed.
 
     choices: the Carbon folder, the Xbox 360 source, the update stage (--stage-only) and the app path. An update is
@@ -2278,20 +2319,33 @@ def build_carbon(carbon_data, stage, source, inventory, data_home, dest, paths, 
     roots = {"pc_root": carbon_data / "pc"}
     if x360_root is not None:
         roots["x360_root"] = Path(x360_root)
-    write_roots(stage / "carbon-roots.txt", roots)
+    if combined:
+        choice, sources, instance, source_root = combined
+        retained = world_choice.installed_world(data_home, choices["destination"], instance)
+        result = combined_world.prepare(sources.mw, sources.carbon, carbon_data / "combined",
+                                        paths.cache / "combined", source_root, run=runner.run, retained=retained)
+        roots["combined_root"] = result["root"]
+        setup_log(f"Combined world {'reused' if result['reused'] else 'prepared'}: {result['key']}")
+    write_roots(stage / "carbon-roots.txt", roots, combined=bool(combined))
     digest_tree(carbon_data)  # Refuse escaping symlinks or partial/unreadable outputs.
     events.progress()
     events.stage("bundle")
-    product = CARBON_PRODUCT
+    product, version, identity_args = CARBON_PRODUCT, CARBON_VERSION, []
+    if combined:
+        product = dict(name=choice.app.name, exec=choice.app.executable, bundle_id=choice.app.bundle_id)
+        version = choice.app.version
+        identity_args = ["--instance-id", instance, "--carbon-setup-version", CARBON_VERSION]
     runner.run(["sh", "runtime/bundle.sh", stage, "--boot", source / "recomp/out/carbon/boot_carbon", "--game", "carbon",
                 "--name", product["name"], "--exec-name", product["exec"], "--bundle-id", product["bundle_id"],
-                "--version", CARBON_VERSION, "--build-version", CARBON_VERSION, "--source-id", identity(inventory)], cwd=source)
+                "--version", version, "--build-version", version, "--source-id", identity(inventory), *identity_args], cwd=source)
     app = stage / f"{product['name']}.app"
     def verify(path):
-        verify_app(path, runner, version=CARBON_VERSION, bundle_id=product["bundle_id"], executable_name=product["exec"])
+        verify_app(path, runner, version=version, bundle_id=product["bundle_id"], executable_name=product["exec"])
     verify(app)
     events.progress()
     choices = choices or {}
+    if combined:
+        saved = world_choice.choices_record(sources, choices["destination"], instance)
     if choices.get("stage"):
         events.stage("stage")
         # The descriptor's data folder is named "data" and holds every root (apply.read_ready).
@@ -2299,12 +2353,26 @@ def build_carbon(carbon_data, stage, source, inventory, data_home, dest, paths, 
         remove(data)
         carbon_data.rename(data)
         roots = {name: data / Path(path).relative_to(carbon_data) for name, path in roots.items()}
+        if combined:
+            return staging.publish(choices["stage"], app, data, roots, choices["destination"], data_home, version,
+                                   dict(setup_product=choice.product, source_id=identity(inventory)),
+                                   on_commit=lambda path: setattr(events, "ready", path), combined_choices=saved,
+                                   destination_identity=choices["destination_identity"])
         return staging.publish(choices["stage"], app, data, roots, choices["destination"], data_home, CARBON_VERSION,
                                dict(game="carbon", carbon=str(choices["carbon"]), x360=str(choices["x360"]) if choices.get("x360") else None,
                                     pc_update=str(choices["pc_update"]) if choices.get("pc_update") else None,
                                     pc_exe=str(choices["pc_exe"]) if choices.get("pc_exe") else None, source_id=identity(inventory)),
                                on_commit=lambda path: setattr(events, "ready", path))
     events.stage("install")
+    if combined:
+        installed = transactional_install(app, carbon_data, roots, data_home, dest, verify, log=setup_log,
+                                          running=lambda: assert_not_running(pattern=updating.ins.COMBINED_RUNNING),
+                                          on_commit=lambda path: setattr(events, "installed", path), move_data=True,
+                                          product=dict(bundle=app.name, bundle_id=product["bundle_id"]),
+                                          combined_choices=saved)
+        clean_work(paths, events, key)
+        events.progress()
+        return installed
     def committed(path):
         events.installed = path
         # Only a committed install changes Carbon's remembered sources (Most Wanted's stay as they are).
@@ -2331,11 +2399,12 @@ def carbon_state(paths):
     return paths.state / CARBON_PRODUCT["data"]
 
 
-def check_stage_locations(target, paths, pc, x360, destination, source, extras=(), carbon=False):
+def check_stage_locations(target, paths, pc, x360, destination, source, extras=(), carbon=False, bundle=None):
     target = clean_path(target)
     name = CARBON_PRODUCT["name"] if carbon else PUBLIC_NAME
-    if destination.name != f"{name}.app":
-        raise SetupError(f"The staging destination must name {name}.app.", "Pass --dest with the installed app path.")
+    bundle = bundle or f"{name}.app"
+    if destination.name != bundle:
+        raise SetupError(f"The staging destination must name {bundle}.", "Pass --dest with the installed app path.")
     protected = ([pc] if pc else []) + [source, destination, destination.parent / "NFSMW.app", paths.data, paths.legacy,
                  paths.work, paths.cache, paths.logs, paths.state / "source-choices.json",
                  carbon_state(paths) / "source-choices.json"] + ([x360] if x360 else []) + list(extras)
@@ -2713,6 +2782,8 @@ def main(argv=None):
                     'For --game carbon, a Carbon folder or PC disc image with the required update and executable.')
     ap.add_argument('--game', choices=('mw', 'carbon'), default='mw',
                     help='carbon: --check or --build Carbon from --carbon alone, with an optional --x360 (no --pc, no Most Wanted copy)')
+    ap.add_argument('--world', choices=('original', 'combined'), default='original',
+                    help='world choice from either Setup product. Combined requires installed PC folders for --pc and --carbon.')
     ap.add_argument('--cars-spec', help='JSON array of local car metadata for the F-T API')
     ap.add_argument('--cars-mw-pc', help='MW donor folder or .zip/.7z before first installation; otherwise use installed roots')
     ap.add_argument('--cars-uc-x360', help='Optional installed Undercover PC folder or Xbox 360 disc ISO for engine sounds')
@@ -2740,8 +2811,15 @@ def main(argv=None):
     log_path = None
     car_mode = any((args.cars_check, args.cars_import, args.cars_list, args.cars_remove, args.cars_restore))
     try:
+        choice = None
+        if args.world == "combined":
+            choice, sources = world_choice.command(args, ROOT)
+            if args.check:
+                return world_choice.execute(choice, sources, args)
+            if not args.export_all_in_one:
+                args._combined = choice, sources
         args._locate = None
-        if args.source_replies:
+        if args.source_replies and choice is None:
             replies = clean_path(args.source_replies)
             locations = Paths(args.work or tempfile.gettempdir())
             protected = [ROOT, locations.data, locations.legacy] + [clean_path(p) for p in
@@ -2752,11 +2830,12 @@ def main(argv=None):
             args._locate = staging.source_locator(replies, lambda request: print(json.dumps(request), flush=True))
         if car_mode:
             return cars_command(args)
-        if args.game == "carbon" and not ((args.build or args.check) and args.carbon or args.stage_only or args.export_all_in_one) or args.game == "carbon" and (
-                args.pc):
+        if choice is None and args.game == "carbon" and (
+                not ((args.build or args.check) and args.carbon or args.stage_only or args.export_all_in_one)
+                or args.pc):
             raise SetupError("--game carbon requires --build and --carbon (or --check and --carbon, or --stage-only), and reads only the Carbon folder "
                              "and, optionally, --x360 (your Carbon Xbox 360 copy), without --pc.")
-        if any((args.carbon if args.game == "mw" else None, args.cars_spec, args.cars_mw_pc, args.cars_measure, args.cars_repair)):
+        if choice is None and any((args.carbon if args.game == "mw" else None, args.cars_spec, args.cars_mw_pc, args.cars_measure, args.cars_repair)):
             raise SetupError("Extras options require a --cars-* operation.")
         if args.export_all_in_one:
             if not args.app or not args.dest or args.pc or args.x360 or args.stage:
@@ -2770,8 +2849,9 @@ def main(argv=None):
                 events.stage("bundle")
                 try:
                     metrics = export_app(clean_path(args.app),
+                                         paths.data / choice.app.profile if choice else
                                          paths.data / CARBON_PRODUCT["data"] if args.game == "carbon" else paths.data,
-                                         clean_path(args.dest), game=args.game,
+                                         clean_path(args.dest), game="combined" if choice else args.game,
                                          on_publish=lambda path: setattr(events, "installed", str(path)))
                     log.write(("Export measurements: " + json.dumps(metrics, sort_keys=True) + "\n").encode())
                     events.emit("warn", id="bundle", msg=f"Exported in {metrics['seconds']:.1f} seconds. " +
@@ -2798,10 +2878,12 @@ def main(argv=None):
                 raise SetupError("--stage-only requires --stage.")
             stage_path = clean_path(args.stage)
             args.work = args.work or str(stage_path.parent / ("." + stage_path.name + "-work"))
-        elif not ((args.pc or args.game == "carbon") and args.dest and args.work) or args.stage:
+        elif (not ((args.pc or args.game == "carbon") and args.dest and args.work) or args.stage) and choice is None:
             raise SetupError("--check and --build require --pc (Carbon: --carbon), --dest and --work; --stage requires --stage-only.")
         paths = Paths(args.work)
-        if args.stage_only and args.game == "carbon":  # Carbon's remembered folder (its "pc") is the Carbon folder
+        if choice:
+            world_choice.check_locations(choice, sources, args, paths, ROOT)
+        elif args.stage_only and args.game == "carbon":  # Carbon's remembered folder (its "pc") is the Carbon folder
             choices = None if args.carbon and args.x360 and args.dest else staging.load_choices(carbon_state(paths), required=not args.carbon)
             remembered_destination = not args.dest
             if not args.carbon and choices:
@@ -2828,22 +2910,24 @@ def main(argv=None):
                 raise SetupError("--stage-only requires --dest or a remembered destination.")
             if remembered_destination:
                 staging.validate_destination(clean_path(args.dest), required=True)
-        resolve_build_sources(args, paths)
-        extras = [clean_path(p) for p in [args.pc_update, args.pc_exe] + (args.pc_disc or []) if p]
-        if args.stage_only:
-            check_stage_locations(args.stage, paths, clean_path(args.pc) if args.pc else None, clean_path(args.x360) if args.x360 else None,
-                                  clean_path(args.dest), ROOT, extras + ([clean_path(args.carbon)] if args.game == "carbon" else []),
-                                  carbon=args.game == "carbon")
-        # Validate before creating anything at a user-selected path.
-        check_locations(paths, clean_path(args.pc) if args.pc else None, clean_path(args.x360) if args.x360 else None,
-                        clean_path(args.dest).parent if args.stage_only else clean_path(args.dest), ROOT, extras,
-                        carbon=clean_path(args.carbon) if args.carbon else None,
-                        data_home=paths.data / CARBON_PRODUCT["data"] if args.game == "carbon" else None)
+        if choice is None:
+            resolve_build_sources(args, paths)
+            extras = [clean_path(p) for p in [args.pc_update, args.pc_exe] + (args.pc_disc or []) if p]
+            if args.stage_only:
+                check_stage_locations(args.stage, paths, clean_path(args.pc) if args.pc else None, clean_path(args.x360) if args.x360 else None,
+                                      clean_path(args.dest), ROOT, extras + ([clean_path(args.carbon)] if args.game == "carbon" else []),
+                                      carbon=args.game == "carbon")
+            # Validate before creating anything at a user-selected path.
+            check_locations(paths, clean_path(args.pc) if args.pc else None, clean_path(args.x360) if args.x360 else None,
+                            clean_path(args.dest).parent if args.stage_only else clean_path(args.dest), ROOT, extras,
+                            carbon=clean_path(args.carbon) if args.carbon else None,
+                            data_home=paths.data / CARBON_PRODUCT["data"] if args.game == "carbon" else None)
         # Setup's own work folder (new, empty or marked), before anything is written into it.
         recovered = []
         if args.build:  # an interrupted install is resolved before the work folder is judged (build() finds nothing left)
-            outcome = recover_interrupted(paths.data / CARBON_PRODUCT["data"] if args.game == "carbon" else paths.data,
-                                          log=recovered.append)
+            profile = (paths.data / choice.app.profile if choice else
+                       paths.data / CARBON_PRODUCT["data"] if args.game == "carbon" else paths.data)
+            outcome = recover_interrupted(profile, log=recovered.append)
             if outcome:
                 recovered.append("outcome " + outcome)
         claim(paths.work, paths.work == paths.default_work, SETUP_WORK_NAMES, "work", paths.state)

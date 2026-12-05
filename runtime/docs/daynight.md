@@ -9,6 +9,76 @@ Video > Time Of Day slider remains the daylight control while paused.
 12 is noon, 18 is dusk, 0 (or 24) is midnight. This test override takes priority
 over the clock mode and slider.
 
+`NFS_CARBON_MOON_ORBIT` moves Carbon's moon disc along the clock's opposing
+solar orbit in ordinary lighting. It is **On by default** (`off` or `0` keeps the
+native fixed disc),
+requires day-night lighting and a restart, and preserves the native
+`c11=(.99,1,.92)` disc tint. Neutral D65 already uses the orbit and retains
+its neutral disc luminance. The switch changes position only; world lighting
+and reflection geometry retain their existing contracts.
+The private day-night test measures midnight bearing error .000001909 degrees
+(limit .1); the fixed-c5 and restored D65-only upload controls both give
+93.748743585 degrees. The sky test compares the moving disc against literal
+relocation with native tint: 2,399 checks, 432 Metal comparisons, zero failures.
+Forcing D65 tint outside D65 fails four outputs, maximum RGB error .0263468027.
+The matched midnight visual comparison remains pending. Four guarded On
+surveys reached native play and Photo Mode, but did not frame the moon; the
+configured four-run limit prevented an Off control. No comparison JPEG was
+produced. Photo Mode was reached with `ESCAPE`, then two `RIGHT` steps and
+`RETURN` from `FePauseMain.fng`. Scripted right-stick rotation left the photo
+view unchanged while zoom responded; a verified camera input is still needed.
+
+
+`NFS_DAYNIGHT_SHADOWS` moves Most Wanted's X360 shadow-map fit into the
+clock's unclamped sun/moon direction. It is **On by default** (`off` or `0`
+restores the retail elevation clamp), read
+at startup, and applies with `NFS_SHADOW_FIT=x360`. The existing horizon fade
+and opposing moon lighting remain in place. Nearly parallel view/light
+directions use a finite orthographic fit with the same caster depth allowance.
+Casters and receivers share the resulting projection. Other shadow fits and
+ground shadows retain their existing behavior.
+
+`runtime/daynight_shadows_test.py` measures the caster-to-receiver ray from
+the production camera hook. At 17:00 and orbit tilt .5, console-tuning bearing
+error is 0.0000021 degrees (limit .1), versus 22.5796183 with the original
+0.7 clamp. The sweep covers dawn through dusk, horizon handovers, moon-lit
+night and both parallel view directions. Restoring the clamp or omitting
+the parallel fallback fails the check; Off preserves the existing fit.
+Console and public tunings each pass 23,191 finite fits, including exact
+parallel and antiparallel views. It also checks that the sun object and player
+camera remain byte-identical across each caster fit.
+
+The flare disappearing with the switch was a query-read race, not a write to
+the shared sun direction. `006D0350` reads `(next + 3) & 3` of its four queries:
+the previous frame, which can still be on the GPU. Its `006D0405` GetData caller
+ignores S_FALSE and consumes the zero-initialized pixel count. GPU workload
+therefore changed glare visibility. That caller now returns the sun's last
+completed depth-tested pixel count when the previous frame is pending, without
+a GPU wait. The deferred query is harvested on the next read: Present already
+completed that older frame. A completed zero under a roof replaces a visible
+count; fallback results never overwrite a query's actual result. Other query
+callers and Carbon keep their existing asynchronous reads. BOOT_DIAG counts
+fallback frames in `render: sun query fallback frames=...` events; the counter
+and event cost nothing when diagnostics are off.
+`sun_glare_query_test.py` runs the production reader and GetData with an
+unfinished real Metal query: sun-box mean absolute RGB difference is 0/255
+against the completed result, versus 33.042968750/255 for the original no-wait
+control. Both paths perform zero waits. Open sky gives 1024 pixels; a completed
+roof count remains zero while the next query is pending.
+
+The refreshed [17:00 off/on still](../../run_shots/daynight-shadows-17.jpg)
+shows the Mustang GT on race 15.1.1 at sim 25 seconds, with road/car shadow
+details and sim-8 sun insets. Both launches use the same full-detail settings.
+The live sim-8 sun box (1300,600)-(1750,980), on 3440x2160 source PNGs, has
+mean absolute RGB difference 0.828378168/255 with the nonblocking fallback;
+glare is present in both. Separate launches retain scene drift, so this is
+not an exact-byte live equality claim. The deterministic offline test above
+isolates the pending-query rule and retains the original failing control.
+One BOOT_DIAG Off run logged 3,067 fallback frames through frame 8,447,
+including 1,347 returning a completed zero. Counter events include the source
+completion serial (8,445 for that last fallback), so a reused answer can be
+traced to its actual query. The switch remains Off for visual review.
+
 `NFS_WORLD_LIGHTING=neutral-d65` selects the startup Neutral D65 lighting
 profile and enables the clock in both games. It preserves linear luminance
 when setting direct, specular and ambient light to D65. In Carbon, the night
@@ -35,10 +105,10 @@ not required to be D65. The explicit Neutral D65 profile is a separate mode.
 `runtime/hdr_output_test.m` tests presenter transport without either game's
 post chain: sRGB code .5 becomes linear .21398926 in FP16 (reference .214041,
 error .00005188 <= .001); missing decode yields .5 (error .285959), rejected.
-These checks do not establish Carbon float composition parity with MW HDR.
-Carbon's begin seam bypasses shared HDR composition; its scene radiance and
-highlight treatment require their own implementation and proof. Display
-PQ/HLG transport and measured panel white remain unverified.
+Carbon routes the native treatment output through a float backbuffer at EDR
+headroom above 1 and applies the shared shoulder before the HUD. Its native
+grade and optional float world storage are independent of the output transfer.
+Display PQ/HLG transport and measured panel white remain unverified.
 
 In Carbon, the clock's daylight reads Most Wanted's own time-of-day records:
 Carbon ships all eight Most Wanted PC lighting layouts byte for byte, and the
@@ -245,16 +315,16 @@ native call alone. Diagnostics add `carbon_daynight: cars day= key= colour=`
 once. Proof: `recomp/private_daynight_cars_test.py`.
 
 `NFS_CAR_LOCALLIGHT` (On by default, `=0` restores Off; `car_locallight.c`, registered with the same hook and run after the hour
-scale, only while the clock drives): the nearest in-range scenery light of `auxlights.c` adds an independent
-`RGB * falloff * max(N.L, 0)` diffuse term. One lamp is uploaded per car, preserving a distinct direction
+scale, only while the clock drives): in-range lights from `night_lamps.c` add independent
+`RGB * falloff * max(N.L, 0)` diffuse terms. Up to 19 lamps are uploaded per car with distinct directions
 without altering the three-light rig. Both plain and normal-map car shaders evaluate the direction from the
-lamp position to the shaded point in car-local space. The lights are placed by the instance records of the scenery sections loaded now
-(`materials.m` lists them); the list is rebuilt on every section load and unload. Per light: the scenery light
+lamp position to the shaded point in car-local space. The shared list joins the X360 scenery contexts for loaded instances
+with loaded native street flares. It refreshes when sections or packs change. Per light: the scenery light
 shader's colour weights and falloff `3 I0 / (2 d2 + I)`, faded out at the radius by `1 - d2/R2`, then 0.75 of
 that, at most 0.8 lamp luminance, times the lamp level `L` below (0 by day, so noon and
-Off upload zero lamp constants). With `NFS_DAYNIGHT_LAMPS=1` the loaded lamp
-packs' flares (type 13) are street lights too: the other game's street-lamp light values (RGB 182,215,240,
-radius 22 m), weight `1 - d2/R2`; they come and go with their pack. The entire rig and its specular stay. No lamp in range uploads zero constants; Off keeps the original shader source. Diagnostics: `car_locallight: sections= lamps= street= misplaced=`
+Off upload zero lamp constants). With `NFS_DAYNIGHT_LAMPS=1` the derived
+street flares (type 13) are point lights too: the other game's street-lamp light values (RGB 182,215,240,
+radius 22 m), weight `1 - d2/R2`; they come and go with their pack. The entire rig and its specular stay. No lamp in range uploads zero constants; Off keeps the original shader source. Diagnostics: `night_lamps: sections= lamps= street= misplaced=`
 when the list changes, `car_locallight: frame= cars= lit= lamps= nearest= added= level= car= closest= at= loaded=`
 on captured frames and once a second; `BOOT_DIAG_LOOK_AB=carlightoff,carlightzero` holds a shot Off and with the
 gathered colour zeroed. The lamp follows cloned body/wheel light contexts through `elRotateLightContext`;
@@ -263,6 +333,16 @@ its world position is transformed into each part's local space. Check: `runtime/
 The frozen native paint source and disabled builders are byte-pinned; GPU checks compare 983,040 FP32/BGRA8
 bytes against the native shaders with zero RGB or facing-away normals (zero changed bytes), while facing
 normals brighten. The frozen fill re-aim control fails preservation (0.1000 becomes 0.0000).
+
+`NFS_LAMP_REFLECTIONS` (MW, default On, `=off` or `=0` turns it off, restart required) uses the
+scene's surface buffer to keep cars out of the street-lamp pool pass. Car
+materials use the same lamp colour, inverse-square falloff, reach, night
+level and illuminance shoulder as the world pass. Paint receives diffuse
+light according to its albedo and a small Fresnel lacquer highlight from each
+lamp. Street fixtures fade out over the 4.2 m above the bulb, in addition to
+their distance falloff. `BOOT_DIAG_LOOK_AB=lampreflold,lampreflnolobe` captures
+the previous lighting and the new diffuse contribution with the lacquer lobe
+disabled on the same held frame.
 Held-frame `bmwm3gtre46`, midnight, 4 m beside one isolated lamp (11.09 m to its head): Off A/B/C/D
 29.157/36.895/30.551/17.131; On 47.779/36.895/42.839/17.131; zero RGB equals Off over the whole frame.
 A is 29.5% brighter than B; the zero control fails the A/C gains. See the labelled
@@ -293,6 +373,15 @@ including noon-wrap and dusk-phase-reset variants.
 Proof: `runtime/daynight_test.py` exercises the production mix/orbit/hooks under
 address/undefined sanitizers and rejects separately compiled missing-ambient
 and retail-swing controls. Game proof and Off comparison are recorded below.
+
+## Night balance (Most Wanted)
+The night record is the PC retail values scaled by `DN_NIGHT_LIGHT_SCALE` 6.0 (diffuse, specular, ambient rgb) and
+`DN_NIGHT_SKY_SCALE` 1.5 (sky, haze), applied after the private or exported palette, so both builds get it. The scale
+is set on the presented frame: headlight pool over unlit road and verge 11-21x in shown light (2.2 display exponent),
+real world 6-50x; scale 3.0 with the earlier pool curve gave 57-150x. Rain streaks follow the same light level. Carbon is
+unchanged. `daynight_test.py` asserts the values and fails with the scale removed (`scale_broken`) or at 3.0
+(`scale_old_broken`). Held `BOOT_DIAG_LOOK_AB=nightdim` redraws a shot at scale 3.0
+([numbers](render-4.md#night-pool-colour)).
 
 ## Verification
 
@@ -363,7 +452,8 @@ lamps J7–J10 and clock policy/continuity J12 remain unproven.
 
 ## Night sky (J6)
 
-With `NFS_DAYNIGHT=on`, the Most Wanted sky base pass blends by the night
+With `NFS_DAYNIGHT=on` (the default; the sky reads the switch by the clock's
+rule, on unless `0`/`off`), the Most Wanted sky base pass blends by the night
 factor `n` toward the night sky recipe decoded from the later game's sky
 effect; the two cloud-overlay passes fade their alpha by `1-n`. Noon keeps the
 original base output and overlay alpha. Off uses the original shader sources
@@ -702,7 +792,29 @@ Palmont noon and Rockport daylight. The exact Rockport noon still is pending:
 the sweep reached that city at about 16:00. No street flares were submitted
 in either daylight city capture. Appearance remains under review, default Off.
 
-`NFS_DAYNIGHT_LAMPS=1` (Off by default, restart required) adds private generated Rockport section flare packs through LoaderLights; missing packs/public builds keep the original world, and these flares currently remain lit during the day.
+`NFS_DAYNIGHT_LAMPS` (On by default; `off` or `0` disables; restart required) derives
+Rockport street lamps from the player's track. It finds the bulb centre in
+each lamp solid's luminous material, or the upper arm tip if the solid has
+no luminous material. Each loaded lamp-post instance places that point using
+its mesh LOD hash and scenery transform. The same point feeds the native
+section flare, motion streak, and the car's local-light list. Flares unload
+with their scenery section and fade with the day-night lamp level. Existing
+authored section flares take precedence. Private packs remain a fallback for
+sections with no derived pack. Public builds require only the player's track.
+`BOOT_DIAG` reports `night_lamps: meshes= scan_ms=`, section placement costs,
+and `daynight_lamps: lamp_drawn= level=` on sampled frames.
+
+The Rockport source census matched all 2,558 bulb placements across 284
+scenery sections and 69 referenced mesh LODs against the geometry recipe.
+An isolated warm-cache extractor run took 21.26 ms to read the mesh anchors
+and 8.21 ms total to place those sections (0.12 ms peak per section). These
+times cover extraction and pack encoding with a fixture allocator.
+
+In public race 21.1.1 at midnight, the original build drew zero street
+lamps. The streamed list drew 16 at frame 2100 and supplied one car light
+17.81 m away. At noon a frame with 58 queued street lamps drew zero and
+the car light level was zero. The full-detail [Off/On still](../../run_shots/mw_streamed_night_lamps_off_on.jpg)
+uses the same race at 30 seconds of simulation in the public build.
 
 `NFS_DAYNIGHT_BAKE=/path/to/bake-folder`, with `NFS_DAYNIGHT=on`, enables
 linear RGBA8 lamp colours on original static world buffers. Restart after a
@@ -748,6 +860,30 @@ is zero. It defaults On (`NFS_DAYNIGHT_DAYLAMPS=0` or `off` draws it), requires
 `007BE170` draws `2PLAYERHEADLIGHT1` through `IDI_WORLDPRELIT_FX/world`;
 at any positive lamp level it draws at native intensity.
 
+Most Wanted, other cars' road light (On by default, `NFS_TRAFFIC_HEADLIGHTS=0` turns it off, restart required, only with
+`NFS_DAYNIGHT=on`; `traffic_headlights.c`, called after RenderVehicleFlares 00750B00): retail owns the same quad
+(RenderTextureHeadlights 00738180: `2PLAYERHEADLIGHT1`, additive, 3..23 m ahead, 9.8 m wide, colour `0x40CCCCCC`
+at 00903524) but RenderFlaresOnCar 00742950 draws it only in the wet-road reflection view; the X360 function
+824DF658 has no such call. It draws in the main view on the road plane (`CarRenderInfo+0x1178` + 3 cm) for every
+car except the player's, alpha scaled by L, moved forward by a nose longer than 2.5 m (a truck cab). The quad is flat: on a crest or dip its far end leaves the road.
+BOOT_DIAG: `traffic_headlights: frame= cars= drawn= level= alpha=`; `BOOT_DIAG_LOOK_AB=trafficoff` holds a
+shot without the quads. Check: `runtime/traffic_headlights_test.py`.
+
+## Race barrier at night
+
+The race route barrier (`XO_TrackBarrier*` scenery: neon chevrons, additive, over a translucent stripe layer;
+textures `SFX_TRACKBARRIER*`) draws through `IDI_WORLD_FX`, lit by DiffuseColour (c4) and AmbientColour (c5)
+like a wall. With the clock at night those carry the night blend, so the neon fell to the night level (0.225 of
+the authored light at midnight on 15.1.1) and only faint chevron shapes were left over the road. `night_barrier.m`
+tags the textures at TextureInfo Init by the game's own 16-character name test (006D6820); `night_barrier.h`
+(one call in `render.m` before the constant upload) gives a tagged draw the two constants divided by
+`daynight_rain_level()`, the night change of sun + sky. By day the level is 1 and the call returns before any
+lookup; the reflection views' `IDI_WORLDNOFOG_FX` reads neither constant and is unchanged. BOOT_DIAG:
+`night_barrier: tagged` per texture; `BOOT_DIAG_LOOK_AB=barrierold` holds a shot with the night blend on the
+barrier. Midnight 15.1.1, sim 111.8 s, barrier region: orange neon pixels 0 before, 33,804 after, the road
+beside it unchanged ([still](../../run_shots/night_barrier_before_after.jpg)). Check:
+`runtime/night_barrier_test.py` (light restore removed: 2 failures).
+
 ## Lamp streaks
 
 `NFS_FLARE_STREAKS` (On by default, `=0`/`off` disables, restart required, only with `NFS_DAYNIGHT=on`; `flare_streaks.c`, from
@@ -761,4 +897,25 @@ present. BOOT_DIAG: `flare_streaks: frames A..B world_lamp_polys= other_flare_po
 600 frames; `BOOT_DIAG_STREAK_SHOTS=<px>` shoots up to 8 frames with a streak of at least that length wholly on
 screen, clear of the lap timer and top bar, and logs `flare_streaks: shot frame= sim=` for a matched Off launch. Check: `runtime/flare_streaks_test.py`.
 
+`NFS_FLARE_SOFT_HEAD=on` (default off, restart required) tapers the added streak from transparent at the lamp
+into its existing gradient over 1.25 glow radii or half the streak, whichever is shorter. It uses the same world-lamp
+and night gates as the streaks.
+
 Carbon world pools remain Off; authored linear RGB8/255 receives Y-preserving 15% D65 XYZ adaptation; `BOOT_DIAG_LOOK_AB=lamplightoff,lamplightshift` redraws held pools Off / shifted 40 m on world X.
+
+## Rain streaks
+
+Rain::Render 0074ACC0 gives every streak the constant colour Rain+0x3550 (0x80808080, set once in Rain::Rain
+00749DC0); neither the PC particle PS nor the X360 ePoly PS for rain has a lighting term, so with the clock at night
+the streaks kept their daytime brightness: thin dotted white radial lines over the car and the road while moving.
+`materials.m` hooks the streak add 006D1E30 inside Rain::Render and scales each streak's RGB by
+`daynight_rain_level()` (the Rec. 709 luminance change of sun + sky from the game's record to the night blend, at
+most 1; 1 with the clock off or by day at the authored record) plus the front lamps' cone light at the streak's world
+position (the Particles Physical lamp capture: same cone and fall-off as the smoke). Alpha is kept. Midnight on
+15.1.1: level 0.079-0.089, two lamps, mean streak scale 0.30 (headlit streaks keep their light). BOOT_DIAG:
+`rain light: level lamps streaks mean scale` every 240 frames.
+The streak level uses the night record at scale 3 (`DN_RAIN_LIGHT_SCALE`), not the x6 night light, so rain stays as dim
+as the owner's 11-29 pick (cc-nightlook: 198,227 streaks mean 0.455 PASS; with x6 0.703 FAIL).
+Check: `runtime/nightrain_check.sh <dir>` (one guarded race; the old colour fails it, 1.00). Frame-matched midnight crops, sim 15.5-17.5:
+thin pixels at least 8 levels brighter before than after 1,848, the reverse 187 (lens drops);
+`run_shots/nightspeckle/speckle_rain_before_after_x3.jpg`.

@@ -22,6 +22,11 @@ static int display = 60;
 static uint64_t now;
 int diag_on, sign_diag_on;
 uint8_t *G;
+extern int simrate_tire_hz;
+void f_0069DA90_orig(Cpu *c) { (void)c; abort(); }
+void f_0068E2E0_orig(Cpu *c) { (void)c; abort(); }
+void f_0069CEF0_orig(Cpu *c) { (void)c; abort(); }
+void f_006B1DD0_orig(Cpu *c) { (void)c; abort(); }
 int user32_display_hz(void) { return display; }
 uint64_t host_ticks(void) { return now; }
 static void f_006484E0_orig(Cpu *c) { MF32(0x200 + 0x20) = MF32(c->esp + 4); }
@@ -53,6 +58,7 @@ int main(int argc, char **argv) {
     int start = override ? 90 : 60;
     float step = 1.0f / start;
     assert(pacing_sim_hz() == start && MF32(S + 0x20) == step);
+    assert(simrate_tire_hz == (start == 60 ? 0 : start));
     M32(SCHEDULER) = S;
     MF32(S + 0x1C) = .375f;                  // 3/8 of an old tick still owed
     MF32(S + 0x18) = 15.f; M32(S + 0x28) = 900;
@@ -69,6 +75,7 @@ int main(int argc, char **argv) {
     printf("%s: %d -> %d Hz, scheduler step %.6f, remainder %.3f\n",
            argv[1], start, target, MF32(S + 0x20), MF32(S + 0x1C));
     if (target != (fixed || override || original ? start : 120)) { free(G); return 1; }
+    assert(simrate_tire_hz == (target == 60 ? 0 : target));
     assert(MF32(S + 0x20) == 1.0f / target && MF32(SIM + 0x18) == 1.0f / target);
     assert(MF32(SIM + 0x1C) == .5f / target);
     assert(MF32(S + 0x1C) == (changed ? .75f : .375f));
@@ -99,14 +106,14 @@ def main():
     refresh = function(pace, 'refresh_sim_rate') if dynamic else ''
     source = CLOCK + definitions + '\n' + state + hooks + setup + '\n' + refresh + '\n' + advance + MAIN
     env = dict(os.environ)
-    for name in ('NFS_FRAMEPACE', 'NFS_SIMHZ', 'NFS_LOCKSTEP'):
+    for name in ('NFS_FRAMEPACE', 'NFS_SIMHZ', 'NFS_LOCKSTEP', 'NFS_SIMRATE_TIRE'):
         env.pop(name, None)
     with tempfile.TemporaryDirectory() as tmp:
         c = Path(tmp) / 'test.c'
         binary = Path(tmp) / 'test'
         for broken in ((False, True) if dynamic else (False,)):
             c.write_text(source.replace(boundary, '') if broken else source)
-            subprocess.run(['clang', '-Werror', '-I', RT, '-I', RT.parent / 'recomp', c, '-o', binary], check=True)
+            subprocess.run(['clang', '-Werror', '-I', RT, '-I', RT.parent / 'recomp', c, RT / 'simrate_tire.c', RT / 'simrate_brake.c', '-o', binary], check=True)
             scenarios = ['moved'] if broken else ['moved', 'fixed', 'override', 'original']
             for mode in scenarios:
                 settings = dict(env)

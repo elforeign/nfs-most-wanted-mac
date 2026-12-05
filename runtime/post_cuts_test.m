@@ -6,11 +6,16 @@
 // Serial-cache control On and Off: 1 preparation / 5 failures / exit 1;
 // the prior direct-preparation harness passed that mutation (exit 0).
 // Split/partial: all channels identical; nonempty reuse/proof retain stores.
+// Folded AO: 13,824 exact mask bytes with 3 standalone depth passes vs 6.
+// Half-smoke composite: 75,264 SDR and 75,264 EDR pixels, byte-exact.
+// Wrong AO gather order changes 12,804/16,030 pixels (exit 1 vs 0).
 // New cuts: ten 3440x2160 2x held SDR/EDR frames, 74,304,000 pixels,
 // changed=0/max=0. Wrong >0.25 blur threshold: eight equality failures,
 // SDR frame 1 changed=1,250,528/max=53; EDR changed=1,423,804/max=14,006
 // stored half-bit codes (exit 1). Fourteen kernels + twelve quad copies exact;
 // four mip/array-slice/partial/view cases retain every other subresource.
+// At 4K 2x BGRA8, the 21-tap shader with resolve on store scores max 0/1/1/1/1
+// across five cases (exit 0). The 20-tap control scores 0/13/45/43/46 (exit 1).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -76,13 +81,16 @@ static id<MTLTexture> curve(id<MTLLibrary> l,id<MTLTexture> src) {
 typedef struct {float coeffs[4][4],b[4],blur[4],dof[4],misc[4],zr[4],tp[4],rx[4];} VT;
 static unsigned held_width=3840,held_height=2160;
 static int held_case=-1;
+static int held_resolve_separately;
 static id<MTLTexture> treatment(id<MTLLibrary> l,id<MTLTexture> scene,id<MTLTexture> tone,id<MTLTexture> vig,id<MTLTexture> zero,id<MTLTexture> depth,unsigned samples,int on) {
     MTLPixelFormat f=scene.pixelFormat;id<MTLTexture> dst=texture(f,held_width,held_height,1),ms=samples>1?texture(f,held_width,held_height,samples):nil;
     fill(dst,3);
     id<MTLCommandBuffer> cb=[queue commandBuffer];
     // Seed all MS samples too: the Off load has a valid, unrelated prior target.
     if(ms){MTLRenderPassDescriptor *seed=[MTLRenderPassDescriptor renderPassDescriptor];seed.colorAttachments[0].texture=ms;seed.colorAttachments[0].loadAction=MTLLoadActionClear;seed.colorAttachments[0].clearColor=MTLClearColorMake(.19,.37,.61,.83);seed.colorAttachments[0].storeAction=MTLStoreActionStore;[[cb renderCommandEncoderWithDescriptor:seed] endEncoding];}
-    MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];rp.colorAttachments[0].texture=ms?:dst;rp.colorAttachments[0].loadAction=on?final_load(0,0,0,held_width,held_height,ms?:dst):MTLLoadActionLoad;rp.colorAttachments[0].storeAction=ms?MTLStoreActionMultisampleResolve:MTLStoreActionStore;if(ms)rp.colorAttachments[0].resolveTexture=dst;
+    MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];rp.colorAttachments[0].texture=ms?:dst;rp.colorAttachments[0].loadAction=on?final_load(0,0,0,held_width,held_height,ms?:dst):MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction=ms && !held_resolve_separately?MTLStoreActionStoreAndMultisampleResolve:MTLStoreActionStore;
+    if(ms && !held_resolve_separately)rp.colorAttachments[0].resolveTexture=dst;
     id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:rp];[e setRenderPipelineState:pipeline(l,@"vs_full",@"fs_vt",f,samples)];
     VT k={0};k.coeffs[0][0]=.72f;k.coeffs[1][0]=.25f;k.coeffs[2][0]=.10f;k.coeffs[3][0]=.03f;k.misc[0]=.87f;k.misc[1]=.1f;k.misc[2]=1.13f;k.misc[3]=1;k.dof[3]=21;k.zr[0]=.5;k.zr[1]=1000;k.tp[3]=4;
     if(held_case>=0){
@@ -95,7 +103,14 @@ static id<MTLTexture> treatment(id<MTLLibrary> l,id<MTLTexture> scene,id<MTLText
     }
     [e setFragmentBytes:&k length:sizeof k atIndex:0];
     [e setFragmentTexture:scene atIndex:0];[e setFragmentTexture:tone atIndex:1];[e setFragmentTexture:vig atIndex:2];[e setFragmentTexture:zero atIndex:3];[e setFragmentTexture:zero atIndex:4];[e setFragmentTexture:depth atIndex:5];[e setFragmentTexture:zero atIndex:6];
-    [e setFragmentSamplerState:sampler atIndex:0];[e setFragmentSamplerState:sampler atIndex:1];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];finish(cb);return dst;
+    [e setFragmentSamplerState:sampler atIndex:0];[e setFragmentSamplerState:sampler atIndex:1];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
+    if(ms && held_resolve_separately) {
+        rp.colorAttachments[0].loadAction=MTLLoadActionLoad;
+        rp.colorAttachments[0].storeAction=MTLStoreActionStoreAndMultisampleResolve;
+        rp.colorAttachments[0].resolveTexture=dst;
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+    }
+    finish(cb);return dst;
 }
 static unsigned compare(id<MTLTexture> a,id<MTLTexture> b,const char *label,int alpha_exact) {
     unsigned w=(unsigned)a.width,h=(unsigned)a.height,bp=bytes(a.pixelFormat),max=0,alpha=0;void *av=malloc(w*h*bp),*bv=malloc(w*h*bp);
@@ -135,10 +150,12 @@ static uint64_t ssao_half_serial,ssao_cleared,ssao_serial=1,frame_serial=1;
 static unsigned pending_ops,enc_samples,observed_depth_cuts,observed_ms_cuts;
 static id ssao_rec,ssao_reference_rec,ssao_cpu_reference_rec;
 static int ssao_cpu_diag;
+static int coverage_fold;
 static uint64_t ssao_diag_replay_ns;
 static struct {int unused;} ssao_eb,ssao_reference_eb,ssao_cpu_reference_eb;
 static uint64_t host_ticks(void){CHECK(0);return 0;}
 static int x360_post_ssao_enabled(void){return 1;}
+static int render_ao_fold_enabled(void){return coverage_fold;}
 static unsigned depth_prepares,replay_phase,replayed;
 static id<MTLRenderPipelineState> coverage_pipeline;
 static id<MTLDepthStencilState> coverage_depth_state;
@@ -169,9 +186,10 @@ static void ensure_cmd(void){}
 #define gpt_name(...) ((void)0)
 static id<MTLRenderPipelineState> pipeline_build(MTLRenderPipelineDescriptor *d,const char *name,NSError **error){(void)name;return [mtl newRenderPipelineStateWithDescriptor:d error:error];}
 static id<MTLLibrary> pipeline_library_source(NSString *source,const char *name,NSError **error){(void)name;return [mtl newLibraryWithSource:source options:nil error:error];}
-static void observe_coverage(MTLRenderPassDescriptor *rp,int allow_cuts){
+static void observe_coverage(MTLRenderPassDescriptor *rp,int allow_cuts,int fused){
     unsigned cuts=allow_cuts?post_cuts_ao(proof_mode,ssao_target()==&ssao_mask,ssao_cleared==frame_serial,pending_ops==0):0;
-    CHECK(rp.depthAttachment.storeAction==((cuts&POST_CUTS_AO_DEPTH)?MTLStoreActionDontCare:MTLStoreActionStore));
+    CHECK(rp.depthAttachment.storeAction==((fused||(cuts&POST_CUTS_AO_DEPTH))?MTLStoreActionDontCare:MTLStoreActionStore));
+    if(fused){CHECK(rp.depthAttachment.loadAction==MTLLoadActionDontCare);CHECK(!!rp.depthAttachment.texture==!!pending_ops);}
     CHECK(rp.colorAttachments[0].storeAction==((cuts&POST_CUTS_AO_MS)?MTLStoreActionMultisampleResolve:MTLStoreActionStoreAndMultisampleResolve));
     observed_depth_cuts+=rp.depthAttachment.storeAction==MTLStoreActionDontCare;
     observed_ms_cuts+=rp.colorAttachments[0].storeAction==MTLStoreActionMultisampleResolve;
@@ -205,13 +223,13 @@ static int coverage_proof(const char *path){
         if(phase==5)ssao_cleared=0; // split/partial calls cannot enable cuts, even on first use
         cmd=[queue commandBuffer];replay_phase=phase;
         CHECK(render_ssao_coverage(z,phase<5)==ssao_mask.tex);
-        CHECK(depth_prepares==phase+1); // Includes the second same-frame request.
+        CHECK(depth_prepares==(coverage_fold?(phase<3?0:phase-2):phase+1));
         CHECK(pending_ops==0);CHECK(frame_serial==1);finish(cmd);
         uint8_t values[64*36];[ssao_target()->tex getBytes:values bytesPerRow:64 fromRegion:MTLRegionMake2D(0,0,64,36) mipmapLevel:0];
         if(phase==0)for(unsigned i=0;i<sizeof values;++i)CHECK(values[i]==255);
         fwrite(values,1,sizeof values,out);
     }
-    fclose(out);CHECK(replayed==5);CHECK(observed_depth_cuts==(post_cuts_enabled()?2:0));CHECK(observed_ms_cuts==(post_cuts_enabled()?1:0));
+    fclose(out);CHECK(replayed==5);CHECK(observed_depth_cuts==(coverage_fold?3:post_cuts_enabled()?2:0));CHECK(observed_ms_cuts==(post_cuts_enabled()?1:0));
     printf("AO coverage: %u bytes, depth_cuts=%u ms_cuts=%u depth_prepares=%u calls=6 failures=%d\n",6*64*36,observed_depth_cuts,observed_ms_cuts,depth_prepares,failures);return failures?1:0;
 }
 
@@ -237,6 +255,67 @@ static unsigned exact_compare(id<MTLTexture> a,id<MTLTexture> b,const char *labe
     printf("%s byte_equal=%s changed_pixels=%u max_code=%u pixels=%u\n",label,changed?"no":"yes",changed,max,w*h);
     if(expect_difference)CHECK(changed>0);CHECK(changed==0);
     free(av);free(bv);return changed;
+}
+#include "ao_composite.inc"
+static int ao_composite_proof(int broken) {
+    enum { w=384, h=196, hw=w/2, hh=h/2 };
+    id<MTLTexture> z=texture(MTLPixelFormatDepth32Float,w,h,1);
+    id<MTLTexture> hz=texture(MTLPixelFormatDepth32Float,hw,hh,1);
+    id<MTLTexture> ao=texture(MTLPixelFormatRG16Float,hw,hh,1);
+    id<MTLTexture> mask=texture(MTLPixelFormatR8Unorm,hw,hh,1);
+    id<MTLTexture> smoke=texture(MTLPixelFormatBGRA8Unorm,hw,hh,1);
+    float full[w*h],half[hw*hh];
+    __fp16 amb[hw*hh][2];
+    uint8_t cov[hw*hh],layer[hw*hh][4];
+    MTLRegion small=MTLRegionMake2D(0,0,hw,hh);
+    for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)
+        full[y*w+x]=y<12?1.0f:x<171?.9500f+(x%5)*.0001f:.9900f+(y%7)*.00015f;
+    for(unsigned y=0;y<hh;++y)for(unsigned x=0;x<hw;++x) {
+        unsigned i=y*hw+x;
+        float d=full[2*y*w+2*x];
+        half[i]=d;amb[i][0]=x<38||y>82?0.0f:((7*x+3*y)%11)*.012f;
+        amb[i][1]=100.0f/(1000.0f-d*999.9f)+(int)(x%3)*.005f;
+        cov[i]=(x+3*y)%19<2?120:255;
+        // Include a transparent footprint and a colour-only texel. The smoke
+        // fast path must keep RGB even when alpha quantizes to zero.
+        unsigned a=x>61&&x<152&&y<70?(x+y)%128:0;
+        layer[i][0]=a/2;layer[i][1]=a/3;layer[i][2]=x==76&&y==71?1:a/4;layer[i][3]=a;
+    }
+    [z replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:full bytesPerRow:w*sizeof(float)];
+    [hz replaceRegion:small mipmapLevel:0 withBytes:half bytesPerRow:hw*sizeof(float)];
+    [ao replaceRegion:small mipmapLevel:0 withBytes:amb bytesPerRow:hw*sizeof(*amb)];
+    [mask replaceRegion:small mipmapLevel:0 withBytes:cov bytesPerRow:hw];
+    [smoke replaceRegion:small mipmapLevel:0 withBytes:layer bytesPerRow:hw*sizeof(*layer)];
+    id<MTLLibrary> lib=library([NSString stringWithFormat:@"%s%s%s%s%s%s",
+        x360_src,ssao_src,soft_half_up_msl,ssao_smoke_src,ssao_fold_src,ssao_fold_broken_src]);
+    float k[20]={1,1,.1f,1000,1.f/w,1.f/h,.25f,.25f,0,0,1,1,.5f/w,.5f/h,1-.5f/w,1-.5f/h,.75f,.08f};
+    for(int hdr=0;hdr<2;++hdr){
+        MTLPixelFormat format=hdr?MTLPixelFormatRGBA16Float:MTLPixelFormatBGRA8Unorm;
+        id<MTLTexture> out[2];
+        for(int fold=0;fold<2;++fold) {
+            out[fold]=texture(format,w,h,1);fill(out[fold],1);
+            MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
+            pd.vertexFunction=[lib newFunctionWithName:@"vs_full"];
+            pd.fragmentFunction=[lib newFunctionWithName:fold?(broken?@"fs_ao_smoke_broken":@"fs_ao_smoke_fold"):@"fs_ao_smoke_half"];
+            MTLRenderPipelineColorAttachmentDescriptor *a=pd.colorAttachments[0];
+            a.pixelFormat=format;a.blendingEnabled=YES;
+            a.sourceRGBBlendFactor=MTLBlendFactorOne;a.destinationRGBBlendFactor=MTLBlendFactorSourceAlpha;
+            a.writeMask=MTLColorWriteMaskRed|MTLColorWriteMaskGreen|MTLColorWriteMaskBlue;
+            NSError *err=nil;id<MTLRenderPipelineState> p=[device newRenderPipelineStateWithDescriptor:pd error:&err];
+            if(!p){fprintf(stderr,"%s\n",err.localizedDescription.UTF8String);return 2;}
+            id<MTLCommandBuffer> cb=[queue commandBuffer];
+            MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture=out[fold];
+            rp.colorAttachments[0].loadAction=MTLLoadActionLoad;rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:rp];
+            [e setRenderPipelineState:p];[e setFragmentTexture:z atIndex:1];[e setFragmentTexture:ao atIndex:2];
+            [e setFragmentTexture:mask atIndex:3];[e setFragmentTexture:smoke atIndex:4];[e setFragmentTexture:hz atIndex:5];
+            [e setFragmentBytes:k length:sizeof k atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];finish(cb);
+        }
+        exact_compare(out[0],out[1],hdr?"AO and smoke EDR":"AO and smoke SDR",broken);
+    }
+    return failures?1:0;
 }
 static void quad_proof(void){
     mtl=device;blit_lib=library([NSString stringWithUTF8String:blit_src]);blit_linear=blit_point=sampler;
@@ -298,6 +377,29 @@ static id<MTLTexture> kernel_pass(id<MTLLibrary> lib,NSString *fs,id<MTLTexture>
     id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:rp];[e setRenderPipelineState:[device newRenderPipelineStateWithDescriptor:pd error:NULL]];
     [e setFragmentTexture:src atIndex:0];[e setFragmentSamplerState:sampler atIndex:0];[e setFragmentBytes:k length:sizeof *k atIndex:0];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];finish(cb);return second==2?other:dst;
 }
+static int vt21_proof(int broken) {
+    NSString *source=x_cuts_source([NSString stringWithUTF8String:x360_src]);
+    NSString *specialized=x_vt21_source(source);
+    if(broken)specialized=[specialized stringByReplacingOccurrencesOfString:@"constexpr int taps = 21;" withString:@"constexpr int taps = 20;"];
+    id<MTLLibrary> reference=library(source),fixed=library(specialized);
+    MTLPixelFormat f=MTLPixelFormatBGRA8Unorm;
+    id<MTLTexture> scene=texture(f,3840,2160,1),tone=texture(f,320,180,1);
+    id<MTLTexture> vig=texture(MTLPixelFormatRGBA8Unorm,64,64,1),zero=texture(f,8,8,1);
+    id<MTLTexture> depth=texture(MTLPixelFormatDepth32Float,8,8,1);
+    fill(scene,1);fill(tone,0);fill(vig,2);fill(zero,3);
+    float zs[64];for(int i=0;i<64;++i)zs[i]=(i%8)/8.f;
+    [depth replaceRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0 withBytes:zs bytesPerRow:32];
+    for(held_case=0;held_case<5;++held_case){@autoreleasepool{
+        held_resolve_separately=1;
+        id<MTLTexture> a=treatment(reference,scene,tone,vig,zero,depth,2,1);
+        held_resolve_separately=0;
+        id<MTLTexture> b=treatment(fixed,scene,tone,vig,zero,depth,2,1);
+        char label[64];snprintf(label,sizeof label,"4K treatment case %d",held_case);
+        compare(a,b,label,1);
+    }}
+    return failures?1:0;
+}
+
 static int exact_proof(int broken){
     held_width=3440;held_height=2160;
     CHECK(post_cuts_full_target(0,0,0,3440,2160,3440,2160));CHECK(!post_cuts_curve(3440,2160,0));
@@ -350,8 +452,13 @@ int main(int argc,char **argv){@autoreleasepool{
     }
     device=MTLCreateSystemDefaultDevice();if(!device){puts("SKIP: native Metal device unavailable");return 3;}queue=[device newCommandQueue];
     MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];sd.minFilter=sd.magFilter=MTLSamplerMinMagFilterLinear;sd.sAddressMode=sd.tAddressMode=MTLSamplerAddressModeClampToEdge;sampler=[device newSamplerStateWithDescriptor:sd];
-    if(argc>2&&!strcmp(argv[1],"--coverage"))return coverage_proof(argv[2]);
+    if(argc>2&&!strcmp(argv[1],"--coverage")){
+        coverage_fold=argc>3&&!strcmp(argv[3],"fold");
+        return coverage_proof(argv[2]);
+    }
+    if(argc>1&&!strncmp(argv[1],"--ao-composite",14))return ao_composite_proof(strstr(argv[1],"broken")!=NULL);
     if(argc>1&&!strncmp(argv[1],"--exact",7))return exact_proof(strstr(argv[1],"broken")!=NULL);
+    if(argc>1&&!strncmp(argv[1],"--vt21",6))return vt21_proof(strstr(argv[1],"broken")!=NULL);
     NSString *cut=[NSString stringWithUTF8String:post_cuts_curve_source()];if(broken)cut=[cut stringByReplacingOccurrencesOfString:@"w[5]={2,2,2,2,1}" withString:@"w[5]={1,1,1,1,1}"];
     id<MTLLibrary> cuts=library(cut);
     for(unsigned hdr=0;hdr<2;hdr++){@autoreleasepool{

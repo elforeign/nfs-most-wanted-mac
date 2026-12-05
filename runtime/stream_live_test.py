@@ -14,9 +14,10 @@ Stop 314/0; each posts
 Setup/encoder-failure/transfer create 0 sessions; restart/diagnostic: 0 sessions/sockets;
 in-flight Stop cancels >=1 task and releases all retained bytes. HTTP, disconnect,
 deadline and response-cap failures preserve recording/replay, with no reconnect.
-Fifteen compiled controls exit 1 on their named assertion (good exit 0): result-after-
+Sixteen compiled controls exit 1 on their named assertion (good exit 0): result-after-
 cancel, premature AAC close (2240/7200 decoded samples), missing file IDR, old file timeline, lost replay request, removed live start,
-coupled Stop, missing detach, missing live hold, unnamed encoder reason (code=0, as 5012), late generation and omitted poster Stop.
+coupled Stop, missing detach, missing live hold, unnamed encoder reason (code=0, as 5012),
+generic reason for a refused packet (-12915 after two acknowledged playlists), late generation and omitted poster Stop.
 Result-after-cancel writes 0 files versus fixed 1; both outcomes reproduced.
 Focus loss (focus-gap: 12.6 s without presented frames while audio runs, as after a Space swipe):
 fixed posts 10 segments with 365 held frames and no error; the no-hold control (original
@@ -123,7 +124,7 @@ def main():
             (CACHE/(binary.name+'-'+mode+'.log')).write_text(safe)
             valid=not result.returncode and not matches and not fixture.invalid and not fixture.escaped
             if mode in ('restart','setup-stop','diagnostic-off','encoder-failure','capture-transfer','capture-failure'): valid=valid and not fixture.accepted
-            elif mode in ('only','attached','stop-both'):
+            elif mode in ('only','attached','stop-both','encoder-sink-refusal'):
                 valid=valid and len(fixture.received)>=2 and len(fixture.playlists)>=2
                 valid=valid and 'live: Go live' in session_text and 'live: first segment accepted code=200' in session_text
                 valid=valid and 'live: first playlist accepted code=200' in session_text and 'live: Stop accepted=' in session_text
@@ -139,6 +140,7 @@ def main():
             assert valid!=broken,'lifecycle oracle result: '+mode
         for mode in ('only','stop-both','attached','setup-stop','restart','diagnostic-off','encoder-failure','capture-transfer','capture-failure'):
             run(exe,mode)
+        run(exe,'encoder-sink-refusal')
         run(exe,'inflight-stop','stall')
         for mode in ('finish-stop','finish-forget','finish-quit','finish-immediate','finish-willterminate','finish-fallback','finish-script-stop','finish-script-quit'):
             run(exe,mode,'finish-segment')
@@ -177,9 +179,10 @@ def main():
         before='livestream_fail_reason(LIVESTREAM_FAILURE_ENCODER,liveEncoder?(int)liveEncoder->status():0,"setup"); [self detachLive]; liveState=4;'
         assert reason_original.count(before)==1
         reason_original=reason_original.replace(before,ORIGINAL_ENCODER_FAILURE)
-        before=('int status=liveEncoder?(int)liveEncoder->status():0;\n        // A failed segmenter also refuses the encoder\'s packets (status -12915): name the upstream cause first.\n'
-            '        const char *seg=liveSegments && liveSegments->stats().failed?liveSegments->stats().reason:nullptr;\n'
-            '        const char *reason=seg?seg:status?"status":!liveEncoder?"detached":!liveSegments?"no-segmenter":nullptr;\n'
+        before=('const auto failure=liveEncoder?liveEncoder->failure():live::EncoderFailure{};\n'
+            '        int status=(int)failure.code;\n        // A failed segmenter also refuses the encoder\'s packets (status -12915): name the upstream cause first.\n'
+            '        const auto segments=liveSegments?liveSegments->stats():live::SegmentStats{};\n'
+            '        const char *reason=segments.reason?segments.reason:status?failure.reason():!liveEncoder?"detached":!liveSegments?"no-segmenter":nullptr;\n'
             '        if(livestream_status()==1) livestream_fail_reason(LIVESTREAM_FAILURE_ENCODER,status,reason?reason:"segmenter");\n        else livestream_stop();\n        [self detachLive]; liveState=4;')
         assert reason_original.count(before)==1
         reason_original=reason_original.replace(before,ORIGINAL_ENCODER_FAILURE)
@@ -200,6 +203,7 @@ def main():
             ('no-detach','[s detachLive]; if(!s->stopping) liveState=0;','liveState=0;','attached'),
             ('no-hold','if(broadcast && ready && liveState==2) [self holdLive];','','focus-gap'),
             ('unnamed-reason','livestream_fail_reason(LIVESTREAM_FAILURE_ENCODER,status,reason?reason:"segmenter");','livestream_fail(((void)reason,LIVESTREAM_FAILURE_ENCODER));','encoder-failure'),
+            ('generic-sink-reason','status?failure.reason():','status?"status":','encoder-sink-refusal'),
         ]
         expected_failures={
             'early-aac-close':'independent file Stop retains AAC tail',
@@ -212,6 +216,7 @@ def main():
             'no-detach':'Stop releases live encoders and segment queues',
             'no-hold':'live survives focus loss',
             'unnamed-reason':'encoder failure reason reaches status row',
+            'generic-sink-reason':'encoder identifies sink refusal',
         }
         for name,before,after,mode in mutations:
             assert capture.count(before)==1,(name,capture.count(before))
@@ -250,7 +255,7 @@ def main():
         built=subprocess.run(command+['-o',str(binary)],capture_output=True,text=True,timeout=90)
         assert not built.returncode,built.stderr[-4000:]
         run(binary,'inflight-stop','stall',broken=True,expected='Stop cancels the in-flight generation')
-    print('stream_live_test PASS: 15 compiled controls rejected; focus loss posts>=9; restart broadcasts=0')
+    print('stream_live_test PASS: 16 compiled controls rejected; focus loss posts>=9; restart broadcasts=0')
     return 0
 
 if __name__=='__main__': raise SystemExit(main())

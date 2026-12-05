@@ -3,6 +3,7 @@
 
 Repeated identical draws: original/current declaration parses 1000/1,
 layout preparations 1000/1, sampler linear probes 32000/0, static VB binds 1000/1.
+Static stream handle lookups for 1000 draws: current main 2000, this path 1000.
 Correctness mismatches: current 0. Broken controls: declaration reuse 7,
 FVF 2, final VS 1, UP mode 1, UP stride 1, stream stride 2, integer key 2,
 POSITIONT 1, missing input 2, sampler key 20, renamed VB 3, offset 1, ring 1.
@@ -106,7 +107,7 @@ ORIGINAL_SAMPLER = r'''static id<MTLSamplerState> sampler_state(int stage, int c
 ORIGINAL_BIND = '[enc setVertexBuffer:gpu_buf(obj(dev.stream[s])) offset:dev.stream_off[s] atIndex:(NSUInteger)s];'
 ORIGINAL_DECL = 'int nel = decl_elems(el);'
 ORIGINAL_SHA = '1289f0f57324ada2e52a84413c17ad3af30907e7e9356a30b75597486a628e15'
-RESET_COUNT = 19
+RESET_COUNT = 27  # Includes Carbon post replay entering and leaving its capture encoder, and the waiting car shadow strips (record, restore, replay).
 
 
 def function(text, name):
@@ -132,7 +133,8 @@ Device dev;
 id<MTLDevice> mtl;
 static id<MTLRenderCommandEncoder> enc;
 static Obj objects[4];
-Obj *obj(uint32_t g) { return g && g < 4 ? &objects[g] : NULL; }
+static int lookups;
+Obj *obj(uint32_t g) { ++lookups; return g && g < 4 ? &objects[g] : NULL; }
 static uint32_t vcache_serial;
 typedef struct { SmResult refl; } ShaderEntry;
 int diag_on;
@@ -190,9 +192,11 @@ static int performance(void) {
     for(unsigned i=0;i<32;i++) { dev.ss[0][9]=i; sample(0,0); }
     probes=0; for(int i=0;i<1000;i++) sample(0,0);
     dev.stream[0]=3; buffers[3]=[NSObject new];
-    for(int i=0;i<1000;i++) bind_static_vertex_buffer(0);
-    printf("parses=%d layouts=%d sampler_probes=%d vb_binds=%d resolutions=%d\n",p,l,probes,binds,resolutions);
+    lookups=0;
+    for(int i=0;i<1000;i++) bind_static_vertex_streams(1);
+    printf("parses=%d layouts=%d sampler_probes=%d vb_binds=%d resolutions=%d lookups=%d\n",p,l,probes,binds,resolutions,lookups);
     CHECK(p==1); CHECK(l==1); CHECK(probes==0); CHECK(binds==1); CHECK(resolutions==1000);
+    CHECK(lookups==1000);
     return failures!=0;
 }
 static void correctness(void) {
@@ -263,11 +267,17 @@ static void correctness(void) {
     dev.ss[1][9]=901; d=sample(1,0); CHECK(d.lodMinClamp==901);
     // Always resolve dirty buffers before comparison; compare actual Metal identities and offsets.
     memset(&eb,0,sizeof eb); dev.stream[0]=3; buffers[3]=[NSObject new];
-    bind_static_vertex_buffer(0); int b=binds; bind_static_vertex_buffer(0); CHECK(binds==b);
-    buffers[3]=[NSObject new]; bind_static_vertex_buffer(0); CHECK(binds==b+1 && spy->bound[0]==buffers[3]);
-    dev.stream_off[0]=8; bind_static_vertex_buffer(0); CHECK(binds==b+2 && spy->offsets[0]==8);
+    bind_static_vertex_streams(1); int b=binds; bind_static_vertex_streams(1); CHECK(binds==b);
+    buffers[3]=[NSObject new]; bind_static_vertex_streams(1); CHECK(binds==b+1 && spy->bound[0]==buffers[3]);
+    dev.stream_off[0]=8; bind_static_vertex_streams(1); CHECK(binds==b+2 && spy->offsets[0]==8);
     id<MTLBuffer> ring=(id)[NSObject new];
-    ring_binding(ring,16,0); bind_static_vertex_buffer(0); CHECK(spy->bound[0]==buffers[3] && spy->offsets[0]==8);
+    ring_binding(ring,16,0); bind_static_vertex_streams(1); CHECK(spy->bound[0]==buffers[3] && spy->offsets[0]==8);
+    dev.stream[15]=2; buffers[2]=[NSObject new]; objects[2].usage=0x200;
+    b=binds; int r=resolutions; dev.stream_off[0]=12;
+    CHECK(!bind_static_vertex_streams(0x8001) && binds==b && resolutions==r);
+    objects[2].usage=0;
+    CHECK(bind_static_vertex_streams(0x8001) && binds==b+2 && resolutions==r+2);
+    CHECK(spy->bound[0]==buffers[3] && spy->offsets[0]==12 && spy->bound[15]==buffers[2]);
     reset_bindings(); independent_bindings();
 }
 int main(int argc,char **argv) { @autoreleasepool {
@@ -281,7 +291,7 @@ int main(int argc,char **argv) { @autoreleasepool {
 def fragments(source):
     elem = re.search(r'typedef struct \{ uint8_t stream, type, usage, index; uint16_t offset; \} Elem;', source).group()
     begin = source.index('typedef struct { uint8_t reg, fmt_type, buf, zero;')
-    end = source.index('\n}', source.index('static void bind_static_vertex_buffer(', begin)) + 2
+    end = source.index('\n}', source.index('static int bind_static_vertex_streams(', begin)) + 2
     setup = source[begin:end]
     setup = setup.replace('last.nel = decl_elems(last.el);', '++parses; last.nel = decl_elems(last.el);')
     setup = setup.replace('last = (DrawInputLayout){', '++layouts; last = (DrawInputLayout){')
@@ -290,15 +300,15 @@ def fragments(source):
     ring = re.search(r'\[enc setVertexBuffer:b offset:off atIndex:\(NSUInteger\)s\];\s*eb\.vbuf\[s\] = NULL;', source)
     assert ring, 'ring must invalidate the cached static binding'
     resets = re.findall(r'memset\(&eb,\s*0,\s*sizeof eb\)', source)
-    assert len(resets) == RESET_COUNT, 'an existing encoder/material reset was removed'
-    reset_body = '\n'.join('b=binds; '+r+'; bind_static_vertex_buffer(0); CHECK(binds==b+1);' for r in resets)
+    assert len(resets) == RESET_COUNT, 'encoder/material binding reset count changed'
+    reset_body = '\n'.join('b=binds; '+r+'; bind_static_vertex_streams(1); CHECK(binds==b+1);' for r in resets)
     recorder_resets = []
     for name in ('lamp_eb', 'ssao_eb', 'ssao_reference_eb', 'ssao_cpu_reference_eb'):
         found = re.findall(r'memset\(&'+name+r',\s*0,\s*sizeof '+name+r'\)', source)
         assert len(found) == (1 if name == 'lamp_eb' else 2), f'{name} recorder reset lost'
         for reset in found:
             recorder_resets.append('{ typeof(eb) saved=eb; '+name+'=eb; '+reset+'; eb='+name+
-                                   '; b=binds; bind_static_vertex_buffer(0); CHECK(binds==b+1); eb=saved; }')
+                                   '; b=binds; bind_static_vertex_streams(1); CHECK(binds==b+1); eb=saved; }')
     # Execute the production save/swap/restore assignments, with distinct encoder binding state for every recorder.
     assignments = ('lamp_saved_eb = eb;', 'eb = lamp_eb;', 'lamp_eb = eb;', 'eb = lamp_saved_eb;',
                    'ssao_saved_eb=eb;', 'eb=reference==2?ssao_cpu_reference_eb:reference?ssao_reference_eb:ssao_eb;',
@@ -309,11 +319,11 @@ def fragments(source):
     independent = '''static void independent_bindings(void) {
         static typeof(eb) lamp_eb,lamp_saved_eb,ssao_eb,ssao_reference_eb,ssao_cpu_reference_eb,ssao_saved_eb;
         int b=binds;
-        LAMP_SAVE LAMP_SWAP bind_static_vertex_buffer(0); CHECK(binds==b+1);
-        LAMP_COMMIT LAMP_RESTORE b=binds; bind_static_vertex_buffer(0); CHECK(binds==b);
+        LAMP_SAVE LAMP_SWAP bind_static_vertex_streams(1); CHECK(binds==b+1);
+        LAMP_COMMIT LAMP_RESTORE b=binds; bind_static_vertex_streams(1); CHECK(binds==b);
         for(int reference=0;reference<3;reference++) {
-            b=binds; SSAO_SAVE SSAO_SWAP bind_static_vertex_buffer(0); CHECK(binds==b+1);
-            SSAO_COMMIT SSAO_RESTORE b=binds; bind_static_vertex_buffer(0); CHECK(binds==b);
+            b=binds; SSAO_SAVE SSAO_SWAP bind_static_vertex_streams(1); CHECK(binds==b+1);
+            SSAO_COMMIT SSAO_RESTORE b=binds; bind_static_vertex_streams(1); CHECK(binds==b);
         }
         RECORDER_RESETS
     }'''
@@ -323,7 +333,7 @@ def fragments(source):
     # Cache lookup must happen after all final VS substitutions, including optional headlight variants.
     draw = source[source.rindex('static void draw_impl('):]
     assert draw.index('draw_input_layout(declaration, vse,') > draw.index('vse=hv;pse=hp;')
-    assert 'bind_static_vertex_buffer((unsigned)s)' in draw
+    assert 'bind_static_vertex_streams(used_streams)' in draw
     assert 'draw_integer_inputs(declaration, vse, &vo)' in draw
     return '\n'.join((PRELUDE, eb, elem, function(source,'decl_elems'), function(source,'fnv'), setup, sampler,
                       'static void ring_binding(id<MTLBuffer> b,uint32_t off,int s) { '+ring.group()+' }',
@@ -364,10 +374,15 @@ def main():
                               ' out.nel=nel; memcpy(out.el,el,nel*sizeof *el); return &out; }')
         before=before.replace(function(before,'sampler_state'),ORIGINAL_SAMPLER.replace('memcmp(sampler_keys[i], key, sizeof key)','sampler_compare(sampler_keys[i], key, sizeof key)'))
         before=before.replace(function(before,'bind_static_vertex_buffer'),
-                              'static void bind_static_vertex_buffer(unsigned s) { '+ORIGINAL_BIND+' }')
+                              'static void bind_static_vertex_buffer(unsigned s, Obj *vb) { '+ORIGINAL_BIND+' }')
         rc,out,err=run_case(tmp,'original',before,True)
-        assert rc==1 and 'parses=1000 layouts=1000 sampler_probes=32000 vb_binds=1000 resolutions=1000'==out,(out,err)
+        assert rc==1 and 'parses=1000 layouts=1000 sampler_probes=32000 vb_binds=1000 resolutions=1000 lookups=2000'==out,(out,err)
         print('original:',out,'(rejected)',flush=True)
+        old_lookup = 'gpu_buf(obj(dev.stream[s]))'
+        assert 'gpu_buf(vb)' in text
+        rc,out,err=run_case(tmp,'duplicate_stream_lookup',text.replace('gpu_buf(vb)',old_lookup,1),True)
+        assert rc==1 and out.endswith('lookups=2000'),(out,err)
+        print('duplicate_stream_lookup:',out,'(rejected)',flush=True)
         mutants={
             'declaration_reuse': ('if (d && !d->vc_serial) d->vc_serial = ++vcache_serial;', 'if (d) d->vc_serial = 1;'),
             'fvf': ('last.fvf != dev.fvf', '0'),

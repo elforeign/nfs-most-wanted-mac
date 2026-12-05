@@ -117,6 +117,10 @@ static float car_sun_y(uint32_t tod, double hour, uint32_t rig, int views) {
 int main(void) {
     DaynightRecord day=day_record(), night, got;
     daynight_night_record(&night);
+    // MW night record: PC retail x6 (diffuse, specular, ambient), sky and haze x1.5; ambient power unchanged.
+    close_value(night.diffuse[2],.055f*6,"night diffuse"); close_value(night.specular[2],.055f*6,"night specular");
+    close_value(night.ambient[2],.035f*6,"night ambient"); close_value(night.ambient[3],4,"night ambient power");
+    close_value(night.sky[2],DN_SKY_B*1.5f,"night sky"); close_value(night.haze[2],.045f*1.5f,"night haze");
     for(int i=0;i<=100;i++) {
         float n=i/100.0f;
         got=day;
@@ -266,6 +270,40 @@ int main(void) {
 '''
 
 
+NIGHT_PROBE = r'''
+#include <stdio.h>
+#include "daynight.h"
+int main(void) {
+    DaynightRecord r; daynight_night_record(&r);
+    printf("%.9g %.9g %.9g %.9g %.9g %.9g\n", r.diffuse[2], r.specular[2], r.ambient[2],
+           r.ambient[3], r.sky[2], r.haze[2]);
+    return 0;
+}
+'''
+# PC retail blue channel and ambient power; Most Wanted ships light x6, sky and haze x1.5.
+RETAIL_NIGHT = [0.055, 0.055, 0.035, 4, 0.075, 0.045]
+NIGHT_FACTORS = {2: [1] * 6}  # Carbon; Most Wanted is asserted inside the harness
+
+
+def check_night_scale(source, scratch, label):
+    probe = scratch / 'night_probe.c'
+    probe.write_text(NIGHT_PROBE + '#include "%s"\n' % source)
+    results = {}
+    for game, factors in NIGHT_FACTORS.items():
+        binary = scratch / 'night_probe'
+        subprocess.run(['clang', '-std=c11', '-D_DARWIN_C_SOURCE', f'-DNFS_GAME={game}', '-I', str(ROOT / 'recomp'),
+                        '-I', str(RUNTIME), str(probe), '-o', str(binary)], check=True)
+        got = [float(v) for v in subprocess.run([str(binary)], check=True, capture_output=True,
+                                                text=True).stdout.split()]
+        for name, g, r, f in zip(('diffuse', 'specular', 'ambient', 'ambient_pow', 'sky', 'haze'),
+                                 got, RETAIL_NIGHT, factors):
+            if name == 'sky' and (RUNTIME / 'daynight_private.inc').exists():
+                continue  # the private palette sets its own sky
+            assert abs(g - r * f) < 1e-6, f'{label} game {game} {name}: {g} != {r} x {f}'
+        results[game] = got
+    return results
+
+
 def check_private_source(candidate):
     result = subprocess.run(
         ['clang', '-E', '-P', '-DNFS_GAME=2', '-I', str(ROOT / 'recomp'),
@@ -295,6 +333,8 @@ def main():
         private = scratch / 'private.c'
         private.write_text(source)
         check_private_source(private)
+        check_night_scale(RUNTIME / 'daynight.c', scratch, 'production')
+        print('PASS night record: Carbon unchanged (MW scale asserted in the harness)')
         print('PASS private expansion: 4 public math definitions, 0 guest tokens, 0 constructors')
         fence = '#if NFS_GAME == NFS_GAME_MW\n'
         assert source.count(fence) == 1 and source.endswith('#endif\n')
@@ -311,6 +351,8 @@ def main():
                 'day->ambient[i] = mix(day->ambient[i], night->ambient[i], n);', '(void)i;'),
             'retail_swing_broken': source.replace(
                 'double a = (hour - 12) * PI / 12;', 'double a = (out->phase - 0.5) * PI;'),
+            'scale_broken': source.replace('#define DN_NIGHT_LIGHT_SCALE 6.0f', '#define DN_NIGHT_LIGHT_SCALE 1.0f'),
+            'scale_old_broken': source.replace('#define DN_NIGHT_LIGHT_SCALE 6.0f', '#define DN_NIGHT_LIGHT_SCALE 3.0f'),
             'rate_broken': source.replace('#define SECONDS_PER_GAME_HOUR 150.0', '#define SECONDS_PER_GAME_HOUR 90.0'),
             'weight_broken': source.replace('after.diffuse[i] *= clock_weight;', '(void)clock_weight;'),
             'cars_broken': source.replace('write_float(a + 4 * i, rgb[i] * f);', '(void)f;'),

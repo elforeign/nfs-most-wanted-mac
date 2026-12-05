@@ -2,24 +2,55 @@
 """Execute the production descriptor cache on Metal; automatically in offline_tests.
 
 Unset/1: listed frame builds 0; explicit 0 or skipped prewarm: 2 (exit 1).
+G-buffer preserve/invalidate/surface frame builds: 0 prewarmed, 3 skipped or Off.
+Catalogue states at device return and simulation start: 0/5 normally, 5/5 with
+the startup wait restored (exit 1), 0/0 with the simulation wait removed (exit 1).
+Simulation starts with builds still pending: 0 normally, 1 with the wait after
+simulation startup or with the wait removed (exit 1).
 Old unset-Off parser: 2 listed builds and a failed enabled check (exit 1).
 Race/free-roam baseline diagnostic control: listed builds 80/86 (exit 1).
 Two held GPU renders compare 1024/1024 bytes for replay versus direct creation.
-Every scene recipe round-trips at 1x/2x/4x/8x AA: 812 cases, zero differences;
-omitting stencil rejects 652/812 cases (exit 1).
+Every scene recipe round-trips at 1x/2x/4x/8x AA: 980 cases, zero differences.
 Embedded identity: library/function/MRT/write-mask 4/4; omitted secondary
 attachments fail 2 checks (exit 1). Source counter: frame=1, background/off=0.
 Presentation scope: one counted build; ignoring it counts zero (exit 1).
-Catalogue: 203/203; removing one new recipe: 202/203 (exit 1).
+Catalogue: 245/245; removing one new recipe: 244/245 (exit 1).
+4x rain race with the camera cycle: 24 late side-buffer builds before (4 after 30 s),
+0 with its 24 recipes listed; the old table 0/24, removing one 23/24 (exit 1).
+Noon dry race + 15h free-roam pursuit: 2 + 18 builds on the frame path before,
+0 with its 19 recipes listed; the old table 0/19, removing one 18/19 (exit 1).
 Frame join: normal 0, deliberately joined 1. In-flight demand never waits;
 128 concurrent lookups / 256 shader publications share one cache mutex;
 overwriting the first publication fails one overlap assertion (exit 1).
 AUX resource preload: 3/3 effect groups; omitting worldreflect: 2/3 (exit 1).
---diag DIR fails on any listed descriptor built on the frame path.
+Material startup: 9/9 compositions ready; omitted headlight composition: 0/9
+(9 failures); omitted shelter: 3/9 (6 failures); old cache admission: 9 failures.
+Two new free-roam routes (12h dry heat 3, 0h rain heat 1) on the old tables: 12 and 13 builds,
+11 identical ones in the busted sequence: arrest table old 0/11, branch 11/11, one removed 10/11 (exit 1).
+The other 3 are side-buffer shells of listed base rows: old prewarm 0/3, derived 3/3, without the
+recipes[] derivation 2/3 (exit 1).
+2x race car contact with and without G-buffer preserve: 0 frame builds after
+prewarm, 2 with the ray-contact job omitted (exit 1).
+A 0h route on the branch then built 4 night grass shells (lamp-receiver layers 7-10 of a listed
+pair): old prewarm 0/4, derived 4/4, without the night grass derivation 0/4 (exit 1).
+--race-diag DIR rejects any gameplay build, including unlisted descriptors.
+Original fixed-night races: 31 builds / 7 after 30 seconds each, exit 1.
+Final matched repeats: 0 gameplay / 0 race-late builds each, exit 0;
+>50 ms frames with a build before 11/10, after 0/0.
+Carbon street circuit: 166 catalogue rows, including 9 race and 21 opening descriptors.
+Removing a race or opening row gives 165 total and fails the catalogue check.
+At 4K/120 the saved noon traces had 7 and 9 race builds and midnight had 6 and 7
+(exit 1). Fresh runs with the recipes have 0 at both hours (exit 0).
+Omitting the nine recipes on the same binary restores 6 noon builds (exit 1).
+--opening-diag DIR isolates the Carbon load-to-race interval.
+Original midnight opening: 21 synchronous builds, 233.855 ms total (exit 1).
+--diag DIR checks Carbon race builds and Most Wanted listed frame-path builds.
 """
 from pathlib import Path
+from decimal import Decimal
 import hashlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,29 +60,191 @@ _source_sys.path.insert(0, str(Path(__file__).resolve().parent))
 from save_file_fixture import mw_source
 
 ROOT = Path(__file__).resolve().parent
+CARBON_CATALOGUE = ROOT.parent / 'recomp/private_runtime/game_pipeline_recipes.h'
+
+
+def recipe_rows(source, name):
+    table = source.split(f'static const PipelineRecipe {name}[] = {{', 1)[1].split('\n};', 1)[0]
+    return [re.sub(r'\s+', '', line.split('//')[0]) for line in table.splitlines() if '.vertex=' in line]
 
 
 # Descriptor-only reference: the original catalogue plus the recorded AA-off
 # race/pursuit and fresh-profile free-roam descriptors. Pin only this fragment.
 def catalogue_check(source):
-    table = source.split('static const PipelineRecipe recipes[] = {', 1)[1].split('\n};', 1)[0]
+    rows = recipe_rows(source, 'recipes')
+    digest = hashlib.sha256('\n'.join(sorted(rows)).encode()).hexdigest()
+    failures = int(len(rows) != 246 or digest != '91203108758fe683a7dae1588410ceff3aefca25ff23222b7b8c5910db75017f')
+    print(f'pipeline catalogue: recipes={len(rows)}/246 failures={failures}')
+    return failures
+
+
+# Fresh-profile race with the tree cut on. Each capture has a standard or
+# headlight-receiver vertex shader and uses the scene sample count.
+TREE_CATALOGUES = {
+    'tree_gbuffer_recipes': '260e1a7a22b707954c9a086b08162d9a642b69d85f27f2b26ab20b1313e26c8d',
+    'tree_beam_gbuffer_recipes': '6ad22b51a4f10bd062fd5028a29ba7c349e69f6b462d66fac38d30881012c974',
+}
+
+
+def tree_catalogue_check(source):
+    failures = 0
+    for name, expected in TREE_CATALOGUES.items():
+        rows = recipe_rows(source, name) if f'static const PipelineRecipe {name}[] = {{' in source else []
+        digest = hashlib.sha256('\n'.join(sorted(rows)).encode()).hexdigest()
+        failed = int(len(rows) != 3 or digest != expected)
+        print(f'pipeline {name}: recipes={len(rows)}/3 failures={failed}')
+        failures += failed
+    return failures
+
+
+def carbon_catalogue_check(source, remove_one=None):
+    tables = dict(re.findall(r'static const PipelineRecipe (\w+)\[\] = \{\n(.*?)\n\};', source, re.S))
+    rows = {name: [row.strip() for row in table.splitlines() if '.vertex=' in row]
+            for name, table in tables.items()}
+    if remove_one:
+        rows[remove_one].pop(0)
+    total = sum(map(len, rows.values()))
+    expected = {
+        'street_circuit_recipes': (9, '7e92f960b73f951d8ddec2c9e1e6bbc515d7470ccda27276fbded05f694c4f6d'),
+        'race_opening_recipes': (21, 'cdde6ac0d2403bfd6084ae00bbdef3648c98eb18e1b444c4d2bf652417b54d86'),
+    }
+    failures = int(total != 166)
+    for name, (count, digest) in expected.items():
+        captured = rows.get(name, [])
+        failures += int(len(captured) != count or hashlib.sha256('\n'.join(sorted(captured)).encode()).hexdigest() != digest)
+    circuit = len(rows.get('street_circuit_recipes', []))
+    opening = len(rows.get('race_opening_recipes', []))
+    print(f'Carbon pipeline catalogue: recipes={total}/166 circuit={circuit}/9 opening={opening}/21 failures={failures}')
+    return failures
+
+
+GATE_RACE_MARK = '    // Rain race with the chase/hood/bumper camera cycle'
+SWEEP_MARK = '    // Dusk race with AI traffic and a pursuit'
+PURSUIT_MARK = '    // Pursuit particle draw met 49 s'
+ROAM_MARK = '    // Noon race and a free-roam pursuit'
+
+
+# The 24 side-buffer descriptors a 4x rain race with the camera cycle built on the
+# frame path (diag pipeline_recipe rows, samples set to 0). Pin only this fragment.
+def gate_race_check(source):
+    table = source.split('static const PipelineRecipe gbuffer_recipes[] = {', 1)[1].split('\n};', 1)[0]
+    section = table.split(GATE_RACE_MARK, 1)[1].split(SWEEP_MARK, 1)[0] if GATE_RACE_MARK in table else ''
+    rows = [re.sub(r'\s+', '', line.split('//')[0]) for line in section.splitlines() if '.vertex=' in line]
+    digest = hashlib.sha256('\n'.join(sorted(rows)).encode()).hexdigest()
+    failures = int(len(rows) != 24 or digest != 'c59be7da596ae1aa7cfdf1d5b6f648185d93b816847fce95bafaecb2ed2209d7')
+    print(f'pipeline gate race: recipes={len(rows)}/24 failures={failures}')
+    return failures
+
+
+# The 10 descriptors a dusk race with AI traffic and cops (9 side-buffer shells) and a
+# night pursuit (1 particle draw) built on the frame path, from diag pipeline_recipe rows
+# (side-buffer samples set to 0). Pin only these rows.
+def sweep_check(source):
+    table = source.split('static const PipelineRecipe gbuffer_recipes[] = {', 1)[1].split('\n};', 1)[0]
+    catalogue = source.split('static const PipelineRecipe recipes[] = {', 1)[1].split('\n};', 1)[0]
+    section = (table.split(SWEEP_MARK, 1)[1].split(ROAM_MARK, 1)[0] if SWEEP_MARK in table else '') + (catalogue.split(PURSUIT_MARK, 1)[1] if PURSUIT_MARK in catalogue else '')
+    rows = [re.sub(r'\s+', '', line.split('//')[0]) for line in section.splitlines() if '.vertex=' in line]
+    digest = hashlib.sha256('\n'.join(sorted(rows)).encode()).hexdigest()
+    failures = int(len(rows) != 10 or digest != '23348f94499ea403fca4ffe468520c11be2e46bb416be7972ed6f3a310acf88a')
+    print(f'pipeline sweep: recipes={len(rows)}/10 failures={failures}')
+    return failures
+
+
+# The 19 side-buffer descriptors a noon dry race with traffic and cops (2) and a 15h
+# free-roam pursuit (19, the noon pair included) built on the frame path, from diag
+# pipeline_recipe rows with samples set to 0. Pin only these rows.
+def roam_check(source):
+    table = source.split('static const PipelineRecipe gbuffer_recipes[] = {', 1)[1].split('\n};', 1)[0]
+    section = table.split(ROAM_MARK, 1)[1] if ROAM_MARK in table else ''
+    rows = [re.sub(r'\s+', '', line.split('//')[0]) for line in section.splitlines() if '.vertex=' in line]
+    digest = hashlib.sha256('\n'.join(sorted(rows)).encode()).hexdigest()
+    failures = int(len(rows) != 19 or digest != '00361085fc99227cca2042edc61b3100d22aa7d9a6cd543257289ba2a9ff88b6')
+    print(f'pipeline roam: recipes={len(rows)}/19 failures={failures}')
+    return failures
+
+
+# The busted sequence (arrest scene and the screens after it) built the same 11
+# descriptors on two routes, two arrest scenes, at noon and midnight. Pin the table.
+def arrest_check(source):
+    table = source.split('static const PipelineRecipe arrest_recipes[] = {', 1)[1].split('\n};', 1)[0] \
+        if 'static const PipelineRecipe arrest_recipes[] = {' in source else ''
     rows = [re.sub(r'\s+', '', line.split('//')[0]) for line in table.splitlines() if '.vertex=' in line]
     digest = hashlib.sha256('\n'.join(sorted(rows)).encode()).hexdigest()
-    failures = int(len(rows) != 203 or digest != '9ce5c6022db5a8718230bfceb8801cb4d1a591c9e2bea61d857f12b274490641')
-    print(f'pipeline catalogue: recipes={len(rows)}/203 failures={failures}')
+    failures = int(len(rows) != 11 or digest != 'b50916825a56e883abea850ef22276914bec16c01956ec9b5c2b57d85b00212e')
+    print(f'pipeline arrest: recipes={len(rows)}/11 failures={failures}')
+    return failures
+
+
+# Side-buffer shells the same routes built whose base rows (gbuffer 0) are listed:
+# pipeline_recipe rows, samples set to 0. Each must be listed or derived at prewarm
+# (prewarm_scene_shells over the table that lists its base: mode 1 always).
+SCENE_SHELLS = [
+    '{.vertex=0xBC2295905401BE88ull,.fragment=0x3033D0B045376945ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=1,.dstRGB=1,.opRGB=0,.srcAlpha=1,.dstAlpha=1,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[4]={31,44,0},},.layouts={[0]={60,1,1},},.gbuffer=1},',
+    '{.vertex=0xAA953CF3B71B069Dull,.fragment=0x4525B2DC2D99A229ull,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},},.layouts={[0]={36,1,1},},.gbuffer=1},',
+    '{.vertex=0x41E66DFC0868C483ull,.fragment=0xDC76E3E47EE7600Full,.samples=0,.a2c=0,.color=80,.depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,.attributes={[0]={30,0,0},[1]={30,12,0},[2]={42,24,0},[3]={29,28,0},[29]={28,0,29},},.layouts={[0]={36,1,1},[29]={4,1,1},},.gbuffer=1},',
+]
+
+
+def scene_shell_check(source):
+    prewarm = source.split('void pipeline_prewarm(', 1)[1].split('\n}', 1)[0]
+    def rows(name):
+        if f'static const PipelineRecipe {name}[] = {{' not in source:
+            return set()
+        table = source.split(f'static const PipelineRecipe {name}[] = {{', 1)[1].split('\n};', 1)[0]
+        return {re.sub(r'\s+', '', line.split('//')[0]) for line in table.splitlines() if '.vertex=' in line}
+    listed = rows('gbuffer_recipes')
+    covered = 0
+    for shell in SCENE_SHELLS:
+        base = re.sub(r'\},\.gbuffer=\d+\},$', '}},', shell)
+        derived = any(base in rows(name) and f'prewarm_scene_shells(queues, scheduled, {name},' in
+                      prewarm.replace('queues,scheduled,', 'queues, scheduled, ') for name in ('recipes', 'beam_recipes'))
+        covered += shell in listed or derived
+    failures = len(SCENE_SHELLS) - covered
+    print(f'pipeline scene shells: prewarmed={covered}/{len(SCENE_SHELLS)} failures={failures}')
+    return failures
+
+
+# Night grass side-buffer shells a 0h free-roam route built with the grass
+# pair table listed (vertex/fragment keys). Decoded: lamp-receiver variants 7-10 of
+# a listed 60-byte pair (history_hash of the variant word over the pair's keys).
+GRASS_NIGHT_SHELLS = [
+    ('A8675322356567FD', '460D8E8FCB32D0DB'),
+    ('83B3B5C90D7C9A2', '25CC26EB7F7C24C4'),
+    ('68475B543AA7D363', '85D846E3294C2E85'),
+    ('C845E34BE46C5080', '65C17EFC2BE79DE6'),
+]
+
+
+def grass_shell_check(source):
+    def fnv(word, key):
+        for byte in struct.pack('<I', word):
+            key = ((key ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        return key
+    table = source.split('} grass_beam_pairs[] = {', 1)[1].split('\n};', 1)[0]
+    pairs = [(int(v, 16), int(f, 16), int(first)) for v, f, first in
+             re.findall(r'\{0x([0-9A-F]+)ull, 0x([0-9A-F]+)ull, (\d+),', table)]
+    prewarm = source.split('void pipeline_prewarm(', 1)[1].split('\n}', 1)[0]
+    called = 'prewarm_grass_shells(queues, scheduled, HL_RECEIVER);' in prewarm
+    layers = {(fnv(0x10000 | (first + j), v), fnv(0x10000 | (first + j), f))
+              for v, f, first in pairs for j in range(5)} if called else set()
+    covered = sum((int(v, 16), int(f, 16)) in layers for v, f in GRASS_NIGHT_SHELLS)
+    failures = len(GRASS_NIGHT_SHELLS) - covered
+    print(f'pipeline grass shells: prewarmed={covered}/{len(GRASS_NIGHT_SHELLS)} failures={failures}')
     return failures
 
 
 def diagnostic(path):
-    if catalogue_check(mw_source(ROOT / 'pipeline_cache.m')):
-        return 1
     text = (path / 'events.log').read_text()
+    if ' carbon camera: view=' in text or ' carbon first quality: shader=' in text:
+        return race_diagnostic(path, text)
+    source = mw_source(ROOT / 'pipeline_cache.m')
+    if catalogue_check(source) or tree_catalogue_check(source):
+        return 1
     counts = [int(n) for n in re.findall(r'pipeline_frame:.*?known_total=(\d+)', text)]
     misses = len(re.findall(r'pipeline_known_miss:', text))
     failures = len(re.findall(r'pipeline_prewarm: (?:missing_shader|failed)=', text))
-    catalogue = mw_source(ROOT / 'pipeline_cache.m').split('static const PipelineRecipe recipes[] = {', 1)[1].split('\n};', 1)[0]
-    listed = [re.sub(r'\s+', '', line.split('//')[0]) for line in catalogue.splitlines() if '.vertex=' in line]
-    recorded = re.findall(r'pipeline_recipe: \w+ (.*)', text)
+    listed = [row for name in ('recipes', *TREE_CATALOGUES) for row in recipe_rows(source, name)]
+    recorded = re.findall(r'pipeline_recipe: [^{\n]+ (\{\.vertex=.*)', text)
     observed = 0
     for row in recorded:
         samples = re.search(r'\.samples=(\d+)', row)[1]
@@ -64,6 +257,51 @@ def diagnostic(path):
     source_compiles = max(len(re.findall(r'pipeline_library_sync:', text)), *sync)
     print(f'pipeline check: listed builds={total} load failures={failures} source compiles={source_compiles}')
     return int(total != 0 or failures != 0 or source_compiles != 0)
+
+
+def beam_capture_counts(diag):
+    def fnv(data, key=1469598103934665603):
+        for byte in data:
+            key = ((key ^ byte) * 1099511628211) & ((1 << 64) - 1)
+        return key
+
+    cache_path = diag.parent / (diag.name + '.user') / 'shadercache.bin'
+    cache = cache_path.read_bytes()
+    magic, record = struct.unpack_from('<II', cache)
+    assert magic == 0x4353464E and record >= 8
+    variants = {}
+    offset = 8
+    while offset < len(cache):
+        variant, count = struct.unpack_from('<II', cache, offset + record - 4)
+        opt = cache[offset:offset + record - 4]
+        offset += record + 4
+        tokens = cache[offset:offset + 4 * count]
+        assert count and len(tokens) == 4 * count
+        offset += len(tokens)
+        key = fnv(opt, fnv(tokens))
+        if variant:
+            key = fnv(struct.pack('<I', variant), key)
+        variants[key] = variant
+
+    builds = dict(beam_surface=0, beam_other=0, lamp_pool=0, other_recipes=0)
+    with (diag / 'events.log').open() as events:
+        for line in events:
+            if 'pipeline_build: pass=lamplight' in line:
+                builds['lamp_pool'] += 1
+            match = re.search(r'pipeline_recipe: (\w+) \{\.vertex=0x([0-9A-F]+)ull,\.fragment=0x([0-9A-F]+)', line)
+            if not match:
+                continue
+            pass_name, v, p = match.groups()
+            flags = [variants.get(int(key, 16), 0) for key in (v, p)]
+            surfaces = [flag & ~0x30000 for flag in flags if flag & 0x10000]
+            if pass_name in ('beam_grass', 'beam_material') or any(1 <= base <= 10 or base in (0x101, 0x102) for base in surfaces):
+                builds['beam_surface'] += 1
+            elif any(flag & 0x30000 for flag in flags):
+                builds['beam_other'] += 1
+            else:
+                builds['other_recipes'] += 1
+    print(diag.parent.name, builds)
+    return builds
 
 
 FIXTURES = r'''
@@ -84,13 +322,37 @@ PRELUDE = r'''
 #include "pipeline_cache.h"
 static id<MTLDevice> mtl;
 static int diag_on=1;
+int render_tree_variants_enabled(void) { return 0; }
+int headlights_enabled(void) { return 0; }
+int headlights_night_enabled(void) { return 0; }
+int render_gbuffer_compact = 1;
 static uint64_t host_ticks(void) { struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000000000ull+t.tv_nsec; }
 static void diag_event(const char *s,...) { (void)s; }
 static dispatch_semaphore_t build_entered, build_release;
+typedef struct { uint32_t esp; NSUInteger ready; unsigned calls; } Cpu;
+static uint32_t gameflow_callback[3];
+#define M32(addr) gameflow_callback[((addr)-0x00925E70u)/4]
+static dispatch_queue_t held_workers[4];
+static void resume_catalogue_workers(void) {
+    for(int i=0;i<4;++i) if(held_workers[i]) {
+        dispatch_resume(held_workers[i]);
+        held_workers[i]=nil;
+    }
+}
+static void wait_for_test_catalogue(dispatch_group_t jobs) {
+    resume_catalogue_workers();
+    dispatch_group_wait(jobs, DISPATCH_TIME_FOREVER);
+}
 '''
 MAIN = r'''
 static int failures;
 #define CHECK(x) do {if(!(x)){__atomic_add_fetch(&failures,1,__ATOMIC_RELAXED);fprintf(stderr,"failed: %s\n",#x);}}while(0)
+void f_00662950_orig(Cpu *c) {
+    pthread_mutex_lock(&pipeline_cache_mu);
+    c->ready=states.count;
+    pthread_mutex_unlock(&pipeline_cache_mu);
+    ++c->calls;
+}
 static NSData *held(id<MTLRenderPipelineState> p) {
     id<MTLCommandQueue> q=[mtl newCommandQueue];
     MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:8 mipmapped:NO];
@@ -140,9 +402,44 @@ int main(int argc,const char **argv) { @autoreleasepool {
         id<MTLRenderPipelineState> p=[mtl newRenderPipelineStateWithDescriptor:d error:&error];CHECK(p);
         [reference addObject:held(p)];
     }
+    id<MTLLibrary> side_lib=[mtl newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;struct O{float4 c [[color(0)]];uint2 g [[color(4)]];};fragment O side(){return {float4(1),uint2(1)};}"
+        options:nil error:&error];
+    CHECK(side_lib);
+    id<MTLFunction> side_pixel=[side_lib newFunctionWithName:@"side"];
+    id<MTLFunction> side_vertex=[lib newFunctionWithName:@"v"];
+    id<MTLFunction> (^side_stage)(uint64_t,unsigned)=^id<MTLFunction>(uint64_t key,unsigned mode) {
+        (void)mode;
+        return key==1 ? side_vertex : side_pixel;
+    };
+    if(enabled())pipeline_gbuffer_register(side_stage);
+    for(int i=0;i<4;++i) {
+        held_workers[i]=queues[i];
+        dispatch_suspend(queues[i]);
+    }
     if(!skip) pipeline_prewarm(queues,1);
-    for(int i=0;i<4;++i)dispatch_sync(queues[i],^{});
-    CHECK(states.count==((skip || disabled)?0:2));
+    pthread_mutex_lock(&pipeline_cache_mu);
+    NSUInteger at_startup=states.count;
+    pthread_mutex_unlock(&pipeline_cache_mu);
+    pipeline_loading_done();
+    Cpu world={.esp=0x1000};
+    f_00662950(&world);
+    unsigned started_pending=world.calls && world.ready==0 && !skip && enabled();
+    if (!world.calls) {
+        CHECK(world.esp==0x1004 && M32(0x00925E70u)==0x00662950u && M32(0x00925E78u)==0x008A8D0Cu);
+        // The game services BeginWorldLoad again after another loading frame.
+        M32(0x00925E70u)=M32(0x00925E78u)=0;
+        wait_for_test_catalogue(catalogue_jobs);
+        f_00662950(&world);
+        CHECK(!M32(0x00925E70u));
+    }
+    resume_catalogue_workers();
+    printf("pipeline catalogue ready: startup=%lu sim_start=%lu started_pending=%u\n",
+           (unsigned long)at_startup,(unsigned long)world.ready,started_pending);
+    if (at_startup != 0 || started_pending || world.ready != ((skip || !enabled())?0:5)) return 1;
+    f_00662950(&world);
+    CHECK(world.calls==2 && !catalogue_jobs);
+    pipeline_gbuffer_register(side_stage); // the demand path always has access to the side functions
     // Embedded source variants and secondary attachments must not alias.
     MTLRenderPipelineDescriptor *embedded=descriptor(&recipes[0]);
     id<MTLRenderPipelineState> first=pipeline_cached_library(embedded,lib,"embedded",&error);CHECK(first);
@@ -158,7 +455,20 @@ int main(int argc,const char **argv) { @autoreleasepool {
     embedded.colorAttachments[1].writeMask=MTLColorWriteMaskNone;
     id<MTLRenderPipelineState> masked=pipeline_cached_library(embedded,other,"embedded",&error);CHECK(masked && masked!=mrt);
     puts("pipeline embedded identity: library/function/MRT/write-mask 4/4");
-    pipeline_loading_done();
+    uint64_t before_side=frame_builds;
+    NSMutableSet *side_states=[NSMutableSet new];
+    for(unsigned mode=GBUFFER_PRESERVE;mode<=GBUFFER_SURFACE;++mode) {
+        PipelineRecipe side=recipes[0];
+        side.gbuffer=mode;
+        MTLRenderPipelineDescriptor *d=descriptor(&side);
+        id<MTLRenderPipelineState> state=pipeline_cached_gbuffer(d,1,2,mode,"gbuffer test",&error);
+        CHECK(state);
+        if(state)[side_states addObject:state];
+    }
+    CHECK(side_states.count==3);
+    printf("pipeline gbuffer: frame builds=%llu variants=%lu\n",
+        (unsigned long long)(frame_builds-before_side),(unsigned long)side_states.count);
+    CHECK(frame_builds-before_side==((skip || disabled)?3:0));
     for(size_t i=0;i<2;++i) {
         MTLRenderPipelineDescriptor *d=descriptor(&recipes[i]);
         id<MTLRenderPipelineState> p=pipeline_cached(d,1,2,"test",&error);CHECK(p);
@@ -220,6 +530,30 @@ int main(int argc,const char **argv) { @autoreleasepool {
     CHECK(frame_builds==before);
     CHECK(pipeline_library_source(src,"off",&error));CHECK(frame_library_compiles==1);
     diag_on=1;
+
+    // The descriptor captured at race entry, plus the same draw without a side attachment.
+    const PipelineRecipe contact = {
+        .vertex=0xB04ADA7FB6F80A4Full,.fragment=0x9095C4EB915DDCF8ull,.samples=2,.a2c=0,.color=80,
+        .depth=260,.stencil=260,.blend=1,.mask=14,.srcRGB=4,.dstRGB=5,.opRGB=0,.srcAlpha=4,.dstAlpha=5,.opAlpha=0,
+        .attributes={[0]={30,0,0},[1]={42,12,0},[2]={29,16,0}},.layouts={[0]={24,1,1}},
+    };
+    id<MTLFunction> ray=[lib newFunctionWithName:@"f2"];
+    pipeline_car_contact_register(^id<MTLFunction>(uint64_t key) { return key==contact.fragment ? ray : nil; }, NO);
+    if (!skip) pipeline_prewarm(queues, 2);
+    if (catalogue_jobs) wait_for_test_catalogue(catalogue_jobs);
+    CHECK(pipeline_catalogue_ready());
+    id<MTLFunction> warmed=pipeline_car_contact_fragment(contact.fragment);
+    CHECK((warmed==ray)==(!skip && !disabled));
+    before=frame_builds;
+    for (unsigned mode=0; mode<=GBUFFER_PRESERVE; ++mode) {
+        MTLRenderPipelineDescriptor *d=descriptor(&contact);
+        d.fragmentFunction=warmed ?: ray;
+        render_gbuffer_formats(d, mode);
+        CHECK(pipeline_cached_car_contact(d,contact.vertex,contact.fragment,mode,&error));
+    }
+    unsigned long long contact_builds=frame_builds-before;
+    printf("pipeline ray car contact: frame builds=%llu\n",contact_builds);
+    CHECK(contact_builds==((skip || disabled)?2:0));
     printf("pipeline cache: listed frame builds=%llu held=1024/1024 bytes failures=%d\n",(unsigned long long)known_builds,failures);
     return failures || known_builds ? 1 : 0;
 }}
@@ -242,9 +576,11 @@ enum { MAT_VARIANT_AUX=512, MAT_VARIANT_WATER, MAT_VARIANT_ROAD_FILM,
        MAT_VARIANT_REAL_GLASS, MAT_VARIANT_REAL_CHROME, MAT_VARIANT_CARBON_LAMP,
        MAT_VARIANT_HEADLAMP_CLEAR, MAT_VARIANT_GLASS, MAT_VARIANT_TREES,
        MAT_VARIANT_BONE, MAT_VARIANT_SOFT_SMOKE, MAT_VARIANT_SOFT_SMOKE_RESOLVED,
-       MAT_VARIANT_SOFT_SMOKE_LATE, MAT_VARIANT_CLEARCOAT };
+       MAT_VARIANT_SOFT_SMOKE_LATE, MAT_VARIANT_CLEARCOAT,
+       MAT_VARIANT_RAIN_COVER, MAT_VARIANT_RAIN_COVER_FILM };
 enum { HL_RECEIVER=0x10000, HL_CASTER=0x20000 };
 static int headlights_enabled(void) { return 0; }
+static int headlights_night_enabled(void) { return 0; }
 static int aux_count;
 static size_t sm_token_count(const uint32_t *t, size_t n) { return n>=2?2:0; }
 static uint64_t fnv(const void *p,size_t n,uint64_t seed) { return seed; }
@@ -252,10 +588,12 @@ static ShaderShape *shader_shape(const uint32_t *t,uint32_t n,uint64_t h) { stat
 static void sm_default_options(SmOptions *o) { memset(o,0,sizeof *o); }
 static void get_shader(Obj *s,const SmOptions *o) {}
 static void shader_preload_variant(Obj *s,const SmOptions *o,uint32_t v) { aux_count+=v==MAT_VARIANT_AUX; }
+static void tree_preload_variants(Obj *s,const SmOptions *o) {}
 static int roadfilm_shader_hash(uint64_t h) { return 0; }
 static int roadfilm_enabled(void) { return 0; }
 static int realworld_materials_mode(void) { return 0; }
 static int clearcoat_shader_hash(uint64_t h) { return 0; }
+static int rain_cover_on(void) { return 0; }
 """
     main = r"""
 int main(void) {
@@ -284,23 +622,206 @@ int main(void) {
         assert p.returncode == expected and f'prepared={count}/3' in p.stdout, p.stdout + p.stderr
 
 
+def race_diagnostic(path, events=None):
+    """All gameplay builds, including recipes absent from the startup catalogue."""
+    frames = {}
+    if (path / 'frame_times.tsv').exists():
+        for line in (path / 'frame_times.tsv').read_text().splitlines():
+            ns, frame, flow = map(int, line.split())
+            frames[frame] = (Decimal(ns) / 1000000000, flow, 1.)
+    else:
+        flow = 0
+        for line in (path / 'frames.log').read_text().splitlines():
+            if line.startswith('gameflow '):
+                flow = int(re.search(r'-> (\d+)', line)[1])
+            match = re.match(r'frame (\d+) draws \d+ t ([\d.]+).* simtime ([\d.-]+)', line)
+            if match:
+                frames[int(match[1])] = (Decimal(match[2]), flow, float(match[3]))
+    if events is None:
+        events = (path / 'events.log').read_text()
+    builds = [int(frame) for frame in re.findall(r'f(\d+) t\d+ pipeline_build: pass=', events)]
+    # A build logged at N occurs between frame-end records N and N+1.
+    intervals = {frame: (frames[frame + 1][0] - value[0]) * 1000
+                 for frame, value in frames.items() if frame + 1 in frames
+                 and value[1] == frames[frame + 1][1] == 6
+                 and value[2] > 0 and frames[frame + 1][2] > 0}
+    assert intervals and 'pipeline_frame:' in events, 'missing race/pipeline diagnostics'
+    start = min(frames[frame][0] for frame in intervals)
+    racing = [frame for frame in builds if frame in intervals]
+    late = sum(frames[frame][0] - start > 30 for frame in racing)
+    build_frames = set(racing)
+    with_build = sum(ms > 50 and frame in build_frames for frame, ms in intervals.items())
+    without_build = sum(ms > 50 and frame not in build_frames for frame, ms in intervals.items())
+    print(f'race pipelines: builds={len(racing)} after30={late} '
+          f'over50_with_build={with_build} over50_without_build={without_build} '
+          f'intervals={len(intervals)}')
+    return int(bool(racing))
+
+
+def carbon_opening_diagnostic(path):
+    """Count synchronous PSO builds during the first 5-to-6 Present interval."""
+    previous = None
+    for line in (path / 'frame_times.tsv').read_text().splitlines():
+        _, frame, flow = map(int, line.split()[:3])
+        if previous == (frame - 1, 5) and flow == 6:
+            break
+        previous = frame, flow
+    else:
+        raise AssertionError('missing Carbon load-to-race transition')
+    events = (path / 'events.log').read_text()
+    assert re.search(rf'present-frame frame={frame}\b', events) and 'pipeline_frame:' in events
+    builds = re.findall(rf'^f{frame - 1} t\d+ pipeline_build_ms: pass=.* ms=([\d.]+)$', events, re.M)
+    print(f'Carbon opening frame={frame} builds={len(builds)} ms={sum(map(Decimal, builds)):.3f}')
+    timer_starts = [int(f) for f in re.findall(r'carbon race timer: start frame=(\d+)', events)]
+    go = next((f for f in timer_starts if f >= frame), None)
+    if go is not None:
+        presents = {int(f): Decimal(t) for f, t in re.findall(r'present-frame frame=(\d+) Present=([\d.]+)', events)}
+        end = presents[go] + 10
+        assert max(presents.values()) > end, 'missing the end of the ten-second post-GO window'
+        intervals = [presents[f] - presents[f - 1] for f in range(frame, max(presents) + 1) if presents[f] <= end]
+        severe = sum(ms > Decimal('0.0167') for ms in intervals)
+        print(f'Carbon opening through GO+10s: frames={len(intervals)} over16.7ms={severe} '
+              f'first-frame-ms={intervals[0] * 1000:.3f}')
+    return int(bool(builds))
+
+
+def material_preload_check(render, td):
+    """Execute startup selection/composition and cache admission without private shaders."""
+    base = 'static int shader_headlight_base_valid' + render.split('static int shader_headlight_base_valid', 1)[1].split('static void cache_append', 1)[0]
+    preload = 'static void shader_preload_variant' + render.split('static void shader_preload_variant', 1)[1].split('static void shader_catalogue_warm(void) {', 1)[0]
+    prelude = r'''
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+enum { SM_VERTEX, SM_PIXEL };
+enum { HL_RECEIVER=0x10000, HL_CASTER=0x20000, HL_RAY_RECEIVER=0x30000, HL_VARIANTS=0x30000 };
+enum { MAT_VARIANT_WATER=0x100, MAT_VARIANT_GLASS, MAT_VARIANT_TREES,
+       MAT_VARIANT_BONE, MAT_VARIANT_SOFT_SMOKE, MAT_VARIANT_SOFT_SMOKE_RESOLVED,
+       MAT_VARIANT_SOFT_SMOKE_LATE, MAT_VARIANT_CARBON_LAMP, MAT_VARIANT_HEADLAMP_CLEAR,
+       MAT_VARIANT_ROAD_FILM, MAT_VARIANT_REAL_GLASS, MAT_VARIANT_REAL_CHROME,
+       MAT_VARIANT_CLEARCOAT, MAT_VARIANT_RAIN_COVER=0x110, MAT_VARIANT_RAIN_COVER_FILM,
+       MAT_VARIANT_AUX=0x200 };
+enum { MAT_TREES_EARLY=0x1000, MAT_TREES_ZERO=0x2000, MAT_TREES_DEPTH=0x8000,
+       MAT_TREES_VARIANTS=MAT_TREES_EARLY | MAT_TREES_ZERO | MAT_TREES_DEPTH };
+typedef struct { uint16_t shadow_samplers; } SmOptions;
+typedef struct { int shadow; } ShaderShape;
+typedef struct { int shader_type; } SmResult;
+typedef struct { uint32_t *tokens, ntokens; uint64_t tokens_hash; } Obj;
+typedef struct { uint32_t *tokens, ntokens, variant; SmOptions opt; SmResult refl; } ShaderEntry;
+static unsigned char prepared[2][0x40000];
+static int headlights_enabled(void) { return 1; }
+static int headlights_night_enabled(void) { return 0; }
+static int rt_shadow_requested(void) { return 0; }
+static int rt_shadow_supported(void) { return 0; }
+static int headlights_material(uint64_t h) { return h != 0; }
+static int rain_cover_on(void) { return 1; }
+static int roadfilm_enabled(void) { return 1; }
+static int realworld_materials_mode(void) { return 1; }
+static int clearcoat_shader_hash(uint64_t h) { return 1; }
+static int roadfilm_shader_hash(uint64_t h) { return 1; }
+static size_t sm_token_count(const uint32_t *t,size_t n) { return n>=2?2:0; }
+static uint64_t fnv(const void *p,size_t n,uint64_t h) { return h; }
+static ShaderShape *shader_shape(const uint32_t *t,uint32_t n,uint64_t h) { static ShaderShape s;return &s; }
+static SmOptions shader_options(ShaderShape *s,const SmOptions *o) { return *o; }
+static void sm_default_options(SmOptions *o) { memset(o,0,sizeof *o); }
+static int sm_translate(const uint32_t *t,uint32_t n,const SmOptions *o,SmResult *r) { r->shader_type=t[0]>>16==0xfffe?SM_VERTEX:SM_PIXEL;return 0; }
+static void sm_result_free(SmResult *r) {}
+static char *shader_replacement(ShaderEntry *e) { return strdup("prepared"); }
+static void get_shader(Obj *s,const SmOptions *o) {}
+static void tree_preload_variants(Obj *s,const SmOptions *o) {}
+static void get_shader_variant(Obj *s,const SmOptions *o,uint32_t v) { prepared[s->tokens[0]>>16==0xfffe?SM_VERTEX:SM_PIXEL][v]=1; }
+'''
+    main = r'''
+int main(void) {
+    uint32_t blob[]={0xFEFF0901u,0,0xFFFE0200u,0xFFFFu,0xFFFF0200u,0xFFFFu};
+    shader_preload_blob(blob,6,"IDI_WORLD_FX");
+    shader_preload_blob(blob,6,"IDI_CAR_FX");
+    const uint32_t bases[]={MAT_VARIANT_CLEARCOAT,MAT_VARIANT_RAIN_COVER,MAT_VARIANT_RAIN_COVER_FILM};
+    int failures=0, count=0;
+    for(unsigned i=0;i<3;i++)for(int stage=0;stage<2;stage++) {
+        uint32_t receiver=bases[i]|HL_RECEIVER;
+        count+=!!prepared[stage][receiver];failures+=!prepared[stage][receiver];
+        failures+=!shader_cache_variant_valid(receiver);
+        if(stage==SM_VERTEX) {
+            uint32_t caster=bases[i]|HL_CASTER;
+            count+=!!prepared[stage][caster];failures+=!prepared[stage][caster];
+            failures+=!shader_cache_variant_valid(caster);
+        }
+    }
+    failures+=shader_cache_variant_valid(HL_RECEIVER|11);
+    printf("material startup: prepared=%d/9 failures=%d\n",count,failures);
+    return failures?1:0;
+}
+'''
+    controls = [
+        ('normal', base + preload, 0, 9, 0),
+        ('compositions omitted', base + preload.replace('!(variant & HL_VARIANTS) && headlights_enabled()', '0'), 1, 0, 9),
+        ('shelter omitted', base + preload.replace('aux && rain_cover_on()', '0'), 1, 3, 6),
+        ('old cache admission', base.replace('shader_headlight_base_valid(base)', '(base==0 || base==MAT_VARIANT_ROAD_FILM || base==MAT_VARIANT_REAL_CHROME)') + preload, 1, 9, 9),
+    ]
+    for label, contents, expected, count, failures in controls:
+        source, binary = td / 'material-startup.c', td / 'material-startup'
+        source.write_text(prelude + contents + main)
+        p = subprocess.run(['clang', '-O1', '-Werror', '-Wno-unused-parameter', str(source), '-o', str(binary)], capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr[-3000:]
+        p = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+        print(label + ': ' + p.stdout.strip())
+        assert p.returncode == expected and f'prepared={count}/9 failures={failures}' in p.stdout, p.stdout + p.stderr
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == '--opening-diag':
+        return carbon_opening_diagnostic(Path(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] == '--race-diag':
+        return race_diagnostic(Path(sys.argv[2]))
     if len(sys.argv) == 3 and sys.argv[1] == '--diag':
         return diagnostic(Path(sys.argv[2]))
+    if CARBON_CATALOGUE.is_file():
+        carbon = CARBON_CATALOGUE.read_text()
+        assert carbon_catalogue_check(carbon) == 0
+        assert carbon_catalogue_check(carbon, remove_one='street_circuit_recipes') > 0
+        assert carbon_catalogue_check(carbon, remove_one='race_opening_recipes') > 0
     source = mw_source(ROOT / 'pipeline_cache.m')
     assert catalogue_check(source) == 0
     # Removing a newly added recipe must fail independently of GPU support.
     new_row = source.split("// Scene-AA, reflection and AO variants", 1)[1].split("\n};", 1)[0].splitlines()[-1]
     missing = source.replace(new_row + "\n", "", 1)
     assert missing != source and catalogue_check(missing) == 1
+    assert tree_catalogue_check(source) == 0
+    tree_row = recipe_rows(source, 'tree_beam_gbuffer_recipes')[0]
+    assert tree_catalogue_check(source.replace(f'    {tree_row}\n', '', 1)) == 1
+    assert gate_race_check(source) == 0
+    gate_row = source.split(GATE_RACE_MARK, 1)[1].split(SWEEP_MARK, 1)[0].splitlines()[-1]
+    assert gate_race_check(source.replace(gate_row + "\n", "", 1)) == 1
+    assert sweep_check(source) == 0
+    sweep_row = source.split(SWEEP_MARK, 1)[1].split(ROAM_MARK, 1)[0].splitlines()[-1]
+    assert sweep_check(source.replace(sweep_row + "\n", "", 1)) == 1
+    pursuit_row = source.split(PURSUIT_MARK, 1)[1].split('\n};', 1)[0].splitlines()[-1]
+    assert sweep_check(source.replace(pursuit_row + "\n", "", 1)) == 1
+    assert roam_check(source) == 0
+    roam_row = source.split(ROAM_MARK, 1)[1].split('\n};', 1)[0].splitlines()[-1]
+    assert roam_check(source.replace(roam_row + "\n", "", 1)) == 1
+    assert arrest_check(source) == 0
+    arrest_row = source.split('static const PipelineRecipe arrest_recipes[] = {', 1)[1].split('\n};', 1)[0].splitlines()[-1]
+    assert arrest_check(source.replace(arrest_row + "\n", "", 1)) == 1
+    assert scene_shell_check(source) == 0
+    underived = source.replace('        prewarm_scene_shells(queues,scheduled,recipes,', '        (void)(queues,scheduled,recipes,', 1)
+    assert underived != source and scene_shell_check(underived) == 1
+    assert grass_shell_check(source) == 0
+    assert grass_shell_check(source.replace('prewarm_grass_shells(queues, scheduled, HL_RECEIVER);', '', 1)) == 4
     render = mw_source(ROOT / 'render.m')
     def post_prewarm_joins(text):
         tail = text.split('    pipeline_prewarm(shader_workers,', 1)[1].split('    pipeline_loading_done();', 1)[0]
-        return tail.count('dispatch_sync(')
+        return tail.count('dispatch_sync(') + tail.count('pipeline_catalogue_ready(')
     assert post_prewarm_joins(render) == 0
     joined = render.replace('    pipeline_loading_done();', '    dispatch_sync(shader_workers[0], ^{});\n    pipeline_loading_done();', 1)
     assert post_prewarm_joins(joined) == 1
-    print('pipeline frame barrier: normal=0 joined control=1')
+    print('pipeline history barrier: normal=0 joined control=1')
+    world_hook = re.search(r'void f_00662950_orig\(Cpu \*c\);\nvoid f_00662950\(Cpu \*c\).*?\n}', render, re.S)
+    # Without a registered BeginWorldLoad hook the guest runs the retail body directly.
+    hooks = (ROOT.parent / 'recomp' / 'hooks.txt').read_text()
+    world_hook = world_hook[0] if world_hook and re.search(r'^00662950\s', hooks, re.M) else '#define f_00662950 f_00662950_orig'
     source = source.replace('#include "pipeline_cache.h"', '').replace('#include "d3d9_internal.h"', '')
     source = source.replace('    int measure=on_frame_path();',
         '    if (!strcmp(pass,"blocked")) { dispatch_semaphore_signal(build_entered); dispatch_semaphore_wait(build_release,DISPATCH_TIME_FOREVER); }\n    int measure=on_frame_path();')
@@ -308,13 +829,23 @@ def main():
     catalogue = catalogue.replace('recipes[]', 'scene_recipes[]', 1)
     source = re.sub(r'(static const PipelineRecipe recipes\[\] = \{).*?(\n\};)',
                     lambda m: m[1] + FIXTURES + m[2], source, count=1, flags=re.S)
+    side_rows = ''.join(FIXTURES.splitlines()[1:3]).strip().removesuffix('},')
+    side_fixtures = ''.join(f'\n    {side_rows},.gbuffer={mode}}},' for mode in range(1, 4))
+    source = re.sub(r'(static const PipelineRecipe gbuffer_recipes\[\] = \{).*?(\n};)',
+                    lambda m: m[1] + side_fixtures + m[2], source, count=1, flags=re.S)
+    # The fixture device has none of the arrest shaders; an empty row schedules nothing.
+    source = re.sub(r'(static const PipelineRecipe arrest_recipes\[\] = \{).*?(\n};)',
+                    lambda m: m[1] + '\n    {0},' + m[2], source, count=1, flags=re.S)
+    # Nor any grass shader: its fixture side-buffer stage accepts only the fixture keys.
+    source = source.replace('        prewarm_grass_shells(queues,scheduled,0);\n', '', 1)
     with tempfile.TemporaryDirectory(prefix='pipeline-cache-test-') as td:
         td = Path(td)
         aux_preload_check(render, td)
+        material_preload_check(render, td)
         src = td / 'test.m'
         exe = td / 'test'
-        def build(production):
-            src.write_text(PRELUDE + production + catalogue + MAIN)
+        def build(production, hook=world_hook):
+            src.write_text(PRELUDE + production + '\n' + hook + '\n' + catalogue + MAIN)
             p = subprocess.run(['clang', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                                 '-fobjc-arc', '-I', str(ROOT), str(src), str(ROOT / 'blackbox.c'), str(ROOT / 'blackbox_errors.c'), '-framework', 'Foundation',
                                 '-framework', 'Metal', '-o', str(exe)], capture_output=True, text=True)
@@ -325,8 +856,28 @@ def main():
             print(p.stdout.strip())
             if p.returncode == 3:
                 return 3
-            assert p.returncode == expected, p.stderr
+            assert p.returncode == expected, p.stdout + p.stderr
+            assert f'pipeline catalogue ready: startup=0 sim_start={0 if expected else 5} started_pending=0' in p.stdout
             assert f'listed frame builds={2 if expected else 0}' in p.stdout
+            assert f'pipeline gbuffer: frame builds={3 if expected else 0} variants=3' in p.stdout
+            assert f'pipeline ray car contact: frame builds={2 if expected else 0}' in p.stdout
+        no_contact = source.replace('    prewarm_car_contact(queues[3]);', '    (void)prewarm_car_contact;', 1)
+        assert no_contact != source
+        build(no_contact)
+        p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        print('ray car contact job omitted:', p.stdout.strip())
+        assert p.returncode == 1 and 'pipeline ray car contact: frame builds=2' in p.stdout, p.stdout + p.stderr
+        startup_wait = source.replace('    history_replay(queues,scheduled);',
+                                      '    wait_for_test_catalogue(catalogue_jobs);\n    history_replay(queues,scheduled);', 1)
+        no_sim_wait = world_hook.replace('if (pipeline_catalogue_ready())', 'if (1)', 1)
+        assert startup_wait != source and no_sim_wait != world_hook
+        for label, production, hook, states in [
+                ('startup wait restored', startup_wait, world_hook, 'startup=5 sim_start=5 started_pending=0'),
+                ('simulation wait removed', source, no_sim_wait, 'startup=0 sim_start=0 started_pending=1')]:
+            build(production, hook)
+            p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+            print(label + ':', p.stdout.strip())
+            assert p.returncode == 1 and f'pipeline catalogue ready: {states}' in p.stdout, p.stdout + p.stderr
         broken = source.replace('return !s || atoi(s);', 'return s && atoi(s);')
         assert broken != source
         build(broken)
@@ -363,4 +914,9 @@ def main():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) >= 4 and sys.argv[1] == '--beam-diag':
+        baseline, *after = (beam_capture_counts(Path(arg)) for arg in sys.argv[2:])
+        assert baseline['beam_surface'] > 0, 'step-1 control has no late surface builds'
+        assert all(not any(result[k] for k in ('beam_surface', 'beam_other', 'lamp_pool')) for result in after)
+        sys.exit(0)
     sys.exit(main())

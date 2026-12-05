@@ -11,7 +11,6 @@ Uncoupled interaction: 1 failed batch, 2 passing singletons still ends FAIL;
 removing the failed-parent latch falsely ends PASS and fails this check.
 """
 from pathlib import Path
-import importlib.util
 import json
 import os
 import subprocess
@@ -20,9 +19,8 @@ import tempfile
 from unittest import mock
 
 RT = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location('sweep', RT / 'live_picture_sweep.py')
-sweep = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(sweep)
+sys.path.insert(0, str(RT))
+import live_picture_sweep as sweep
 import numpy as np
 from PIL import Image
 
@@ -109,8 +107,11 @@ def discovery(tmp):
 else
     private.c
 fi
-clang \\
+exec "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-build boot fixture \\
+    -- \\
     table.c \\
+    -- \\
+    fixture.a
 ''')
     (fixture / 'runtime/private.c').write_text('')
     table = '''

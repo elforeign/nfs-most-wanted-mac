@@ -28,7 +28,7 @@ enum {
 
 typedef struct { float m[16], eye[3]; double t; uint64_t serial; } StreakCamera;
 
-static int enabled = -1, daynight = -1;
+static int enabled = -1, daynight = -1, soft_head;
 static StreakCamera views[2][2];            // [view][0 previous, 1 current]
 
 // One flare quad (four float4 corners at 16-byte steps, texture coordinates, colours ARGB) turned into the streak
@@ -220,9 +220,56 @@ static void diag_count(Cpu *c) {
     if (M32(c->ebp + 4) == WORLD_RET && M32(c->ebp + 0x1c) == 0) ++count_world; else ++count_other;
 }
 
+static void write_quad(uint32_t poly, const float *corner, const float *uv, const uint32_t *colour) {
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 3; ++j) MF32(poly + i * 16 + j * 4) = corner[i * 4 + j];
+        MF32(poly + 0x40 + i * 8) = uv[i * 2]; MF32(poly + 0x44 + i * 8) = uv[i * 2 + 1];
+        M32(poly + 0x80 + i * 4) = colour[i];
+    }
+}
+
+// Taper the head over 1.25 glow radii, or half the streak if shorter.
+// Both quads share the interpolated position, texture coordinates and colour of the original streak at the join.
+static void split_streak_head(float *corner, float *uv, uint32_t *colour, float len,
+                              float *head, float *head_uv, uint32_t *head_colour) {
+    float width_sq = 0;
+    for (int j = 0; j < 3; ++j) {
+        float d = corner[j + 4] - corner[j];
+        width_sq += d * d;
+    }
+    float radius = .5f * sqrtf(width_sq);
+    float t = fminf(.5f, 1.25f * radius / len);
+    for (int i = 0; i < 2; ++i) {
+        int tail = 3 - i;
+        for (int j = 0; j < 3; ++j) {
+            float start = corner[i * 4 + j], end = corner[tail * 4 + j];
+            head[i * 4 + j] = start;
+            corner[i * 4 + j] = start + t * (end - start);
+            head[tail * 4 + j] = corner[i * 4 + j];
+        }
+        for (int j = 0; j < 2; ++j) {
+            float start = uv[i * 2 + j], end = uv[tail * 2 + j];
+            head_uv[i * 2 + j] = start;
+            uv[i * 2 + j] = start + t * (end - start);
+            head_uv[tail * 2 + j] = uv[i * 2 + j];
+        }
+        uint32_t join = 0;
+        for (int s = 0; s < 32; s += 8) {
+            float start = (colour[i] >> s) & 255, end = (colour[tail] >> s) & 255;
+            join |= (uint32_t)lrintf(start + t * (end - start)) << s;
+        }
+        head_colour[i] = 0;
+        colour[i] = join;
+        head_colour[tail] = join;
+    }
+}
+
 // From the Render 006BE750 hook (daynight_sky.c), before the polygon is submitted.
 void flare_streaks_poly(Cpu *c) {
-    if (enabled < 0) { enabled = streaks_env(); daynight = on_env("NFS_DAYNIGHT"); }
+    if (enabled < 0) {
+        enabled = streaks_env(); daynight = on_env("NFS_DAYNIGHT");
+        soft_head = on_env("NFS_FLARE_SOFT_HEAD");
+    }
     if (!enabled || M32(c->esp) != RENDER_RET) return;
     if (diag_on) diag_count(c);
     if (M32(c->ebp + 4) != WORLD_RET || M32(c->ebp + 0x1c) != 0) return;
@@ -244,15 +291,20 @@ void flare_streaks_poly(Cpu *c) {
     for (int k = 0; k < 16; ++k) before[k] = corner[k] = MF32(poly + k * 4);
     for (int k = 0; k < 8; ++k) uv0[k] = uv[k] = MF32(poly + 0x40 + k * 4);
     for (int i = 0; i < 4; ++i) colour[i] = M32(poly + 0x80 + i * 4);
-    if (flare_streak_apply(corner, uv, colour, &s[0], &s[1], factor) <= 0) { count_still += diag_on; return; }
+    float len = flare_streak_apply(corner, uv, colour, &s[0], &s[1], factor);
+    if (len <= 0) { count_still += diag_on; return; }
     Cpu saved = *c;                                  // the billboard as retail draws it, then the streak over it
     uint32_t args[5] = {poly, M32(c->esp + 8), M32(c->esp + 12), M32(c->esp + 16), M32(c->esp + 20)};
     call_guest(c, 0x006BE750u, 5, args);
     *c = saved;
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 3; ++j) MF32(poly + i * 16 + j * 4) = corner[i * 4 + j];
-        MF32(poly + 0x40 + i * 8) = uv[i * 2]; MF32(poly + 0x44 + i * 8) = uv[i * 2 + 1];
-        M32(poly + 0x80 + i * 4) = colour[i];
-    }
     if (diag_on) diag_streak(view, before, corner, uv0, uv);
+    if (soft_head) {
+        float head[16], head_uv[8];
+        uint32_t head_colour[4];
+        split_streak_head(corner, uv, colour, len, head, head_uv, head_colour);
+        write_quad(poly, head, head_uv, head_colour);
+        call_guest(c, 0x006BE750u, 5, args);
+        *c = saved;
+    }
+    write_quad(poly, corner, uv, colour);
 }

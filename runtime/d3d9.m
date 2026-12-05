@@ -17,6 +17,11 @@
 #include "materials.h"
 #include "live_picture.h"
 #include "present_image_diag.h"
+#include "render_gbuffer.h"
+
+#if NFS_GAME == NFS_GAME_MW
+void f_006DA350(Cpu *c) { envcube_update_cameras(c); }
+#endif
 
 void *user32_metal_layer(uint32_t hwnd);
 void user32_client_size(uint32_t hwnd, int *cw, int *ch);
@@ -387,7 +392,12 @@ static int q_GetData(Cpu *c) {         // (this, data*, size, flags)
     Obj *q = THIS;
     if (q && q->qtype == 9) {          // OCCLUSION: visible pixels once its frame has run on the GPU (render_query.m)
         uint32_t px;
-        if (!render_query_result(q, &px)) RET(S_FALSE, 4);
+        int sun = 0;
+#if NFS_GAME == NFS_GAME_MW
+        // LensFlare ignores S_FALSE and consumes its zero-initialised output.
+        sun = M32(c->esp) == 0x006D0405u;
+#endif
+        if (!render_query_result(q, &px, sun)) RET(S_FALSE, 4);
         if (arg(c, 1) && arg(c, 2) >= 4) M32(arg(c, 1)) = px;
         RET(D3D_OK, 4);
     }
@@ -579,14 +589,15 @@ static void default_states(void) {
 // before __getResolutionByIndex sizes the window and the device is created) and in Default__13VideoSettings once the
 // device exists (FUN_006c1990, then saved). Both used to overwrite values given with BOOT_REG, so tests silently ran
 // other settings. After each, the BOOT_REG values are applied again (boot.c), and the port's defaults replace what
-// detection picked (4x MSAA, shadows 2, native resolution) unless BOOT_REG gives a value.
+// detection picked (2x MSAA, shadows 2, display-based resolution) unless BOOT_REG gives a value.
 #define FSAA_LEVEL 0x00901808u           // g_FSAALevel (__multisamplequality)
 #define RES_INDEX  0x0090181Cu           // g_RacingResolution (__resolution_index)
 #define SHADOW_DETAIL 0x00901830u        // g_ShadowDetail
-int widescreen_native_slot(void);        // widescreen.c
 // F10 > Picture > Anti-aliasing (aa_setting.c): the same variable the Video options edit, applied as its Accept does.
 int aa_game_levels(void) { return (int)render_msaa_levels(NULL); }
 #if NFS_GAME == NFS_GAME_MW
+int user32_display_hz(void);
+int widescreen_first_run_slot(int refresh_hz);
 int aa_game_get(void) { return (int)M32(FSAA_LEVEL); }
 void aa_game_apply(int level) {
     void boot_reg_set_dword(const char *name, uint32_t v);
@@ -601,14 +612,13 @@ void first_run_settings(Cpu *c, const char *where) {     // also from widescreen
     if (!boot_reg_first_run()) return;
     uint32_t aa = M32(FSAA_LEVEL), res = M32(RES_INDEX);
     boot_reg_reapply(c);
-                                                                                                                   
-    // display's native resolution. A saved setting never gets here (the game's loader reads it instead).
-    int native = widescreen_native_slot();
-    if (!boot_reg_override("g_FSAALevel")) M32(FSAA_LEVEL) = 2;
+    int refresh_hz = user32_display_hz();
+    int slot = widescreen_first_run_slot(refresh_hz);
+    if (!boot_reg_override("g_FSAALevel")) M32(FSAA_LEVEL) = 1;
     if (!boot_reg_override("g_ShadowDetail")) M32(SHADOW_DETAIL) = 2;
-    if (native >= 0 && !boot_reg_override("g_RacingResolution")) M32(RES_INDEX) = (uint32_t)native;
-    fprintf(stderr, "boot: first run, %s: detection picked g_FSAALevel %u g_RacingResolution %u, using %u %u, g_ShadowDetail %u (defaults: 4x MSAA, shadows 2, native resolution; BOOT_REG wins)\n", where, aa, res,
-            M32(FSAA_LEVEL), M32(RES_INDEX), M32(SHADOW_DETAIL));
+    if (slot >= 0 && !boot_reg_override("g_RacingResolution")) M32(RES_INDEX) = (uint32_t)slot;
+    fprintf(stderr, "boot: first run, %s: detection picked g_FSAALevel %u g_RacingResolution %u, using %u %u, g_ShadowDetail %u (display max %d Hz; BOOT_REG wins)\n", where, aa, res,
+            M32(FSAA_LEVEL), M32(RES_INDEX), M32(SHADOW_DETAIL), refresh_hz);
 }
 #else
 #include "game_display_aa.h"
@@ -704,6 +714,7 @@ static void present(void) {
     if (dev.frames <= 3 || dev.frames % 300 == 0)
         fprintf(stderr, "boot: frame %llu, %llu draws this frame, %.1f s since CreateDevice\n",
                 (unsigned long long)dev.frames, (unsigned long long)dev.frame_draws, (now - dev.t0) / 1e9);
+    if (render_gbuffer_on) render_gbuffer_present();
     diag_frame(dev.frames, dev.frame_draws);
     uint64_t fd = dev.frame_draws;
     dev.frame_draws = 0;
@@ -948,7 +959,24 @@ static int v_UpdateTexture(Cpu *c) {           // (this, src, dst): copy system-
 }
 static int v_GetRenderTargetData(Cpu *c) { if (diag_on) diag_event("GetRenderTargetData not implemented (no-op) @%08X", M32(c->esp)); RET(D3D_OK, 3); }
 static int v_GetFrontBufferData(Cpu *c) { if (diag_on) diag_event("GetFrontBufferData not implemented (no-op) @%08X", M32(c->esp)); RET(D3D_OK, 3); }
-static int v_StretchRect(Cpu *c) { render_stretch(arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5)); RET(D3D_OK, 6); }
+#if NFS_GAME == NFS_GAME_PRIVATE
+static int v_StretchRect(Cpu *c) {
+    if (!arg(c, 2) && !arg(c, 4) && !arg(c, 5) &&
+        render_carbon_post_copy(M32(c->esp), arg(c, 1), arg(c, 3))) RET(D3D_OK, 6);
+    render_stretch(arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5));
+    RET(D3D_OK, 6);
+}
+#else
+static int v_StretchRect(Cpu *c) {
+    uint32_t caller = M32(c->esp);
+    // ScreenFilter's whole-scene copies. All other StretchRects retain the guest path.
+    if ((caller == 0x006DBEFDu || caller == 0x006DBF49u) &&
+        !arg(c, 2) && !arg(c, 4) && !arg(c, 5) &&
+        render_mw_world_copy(arg(c, 1), arg(c, 3))) RET(D3D_OK, 6);
+    render_stretch(arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5));
+    RET(D3D_OK, 6);
+}
+#endif
 static int v_ColorFill(Cpu *c) { if (diag_on) diag_event("ColorFill not implemented (no-op) @%08X", M32(c->esp)); RET(D3D_OK, 4); }
 static int v_CreateOffscreenPlainSurface(Cpu *c) {   // (this, w, h, fmt, pool, pp, shared)
     Obj *s = make_surface(arg(c, 1), arg(c, 2), arg(c, 3), 0, arg(c, 4), 1);
@@ -958,6 +986,9 @@ static int v_CreateOffscreenPlainSurface(Cpu *c) {   // (this, w, h, fmt, pool, 
 static int v_SetRenderTarget(Cpu *c) {
     uint32_t i = arg(c, 1);
     if (i > 3 || (i == 0 && !arg(c, 2))) RET(D3DERR_INVALIDCALL, 3);
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (i == 0 && arg(c, 2) == dev.backbuffer) render_carbon_hdr_hud(M32(c->esp));
+#endif
     if (i == 0) envcube_target_change(dev.rt[0], arg(c, 2));
     dev_bind(&dev.rt[i], arg(c, 2));
     render_targets_changed();

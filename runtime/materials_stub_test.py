@@ -27,7 +27,7 @@ TOKENS = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|[{};]', re.S)
 
 
 def function(src, name):
-    match = re.search(r'^[^\n]*\b' + name + r'\([^\n]*\) \{', src, re.M)
+    match = re.search(r'^[^\n]*\b' + name + r'\([^)]*\) \{', src, re.M)
     assert match, name
     start = src.index('{', match.start())
     depth = 0
@@ -75,13 +75,16 @@ def harness(src):
              'static char *glass_port_vs(const char *s, int b) { (void)s; (void)b; return NULL; }\n',
              function(src, 'mat_grass_shadow_slot')]
     for kind in KINDS:
-        body = function(src, f'mat_{kind}_shader')
+        name = f'mat_{kind}_shader'
+        body = function(src, f'{name}_variant' if kind == 'trees' else name)
         if kind in ('glass', 'trees', 'bone'):
             body, count = re.subn(
                 r'    uint64_t h = 1469598103934665603ull;.*?(?=    char \*result)',
                 '    uint64_t h = fixture_hash;\n', body, flags=re.S)
             assert count == 1, kind
         parts.append(body)
+        if kind == 'trees':
+            parts.append(function(src, name))
     parts.append(r'''
 static void save(const char *name, char *s) {
     if (!s) { printf("%s NULL\n", name); return; }

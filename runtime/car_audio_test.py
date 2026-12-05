@@ -287,6 +287,8 @@ void f_004F0840_orig(Cpu *c) { original(c); }
 static int category;
 static uint32_t object;
 int diag_on;
+static int g4_capture_active;
+static void g4_capture_vehicle(unsigned category, uint32_t object) { (void)category; (void)object; abort(); }
 static int posaudio_engine_realistic(void) { return 0; }
 static void source_register(int cat,uint32_t obj,uint32_t voice) { (void)cat;(void)obj;(void)voice; }
 VOICE_WRAPPERS
@@ -1066,7 +1068,7 @@ def safety(mutant=None, case=None):
         'pool-range': ('unsigned count=M8(0x009c204a),free=0;', 'unsigned count=M16(0x009c218c),free=0;'),
         'gain-rise': ('fminf(1,(float)engine_mix_gain(e)/e->mix_gain)', '(float)engine_mix_gain(e)/e->mix_gain'),
         'off': ('if(!car_audio_enabled() || engine(object)) return;', 'if(engine(object)) return;'),
-        'stock': ('if(key && p->key==key && !p->retiring && (!selected || p->vault>selected->vault)) selected=p;', 'if(key) return packages;'),
+        'stock': ('return selected;\n}', 'return key?packages:selected;\n}'),
         'ginsu-detach': ('if(e) detach_engine(c,e,0); f_004DC670_orig(c);', 'f_004DC670_orig(c);'),
     }
     if mutant in changes:

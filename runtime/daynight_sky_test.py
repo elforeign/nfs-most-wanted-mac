@@ -1,5 +1,11 @@
 """Sky identity, J2 orbit reconstruction and night-sky recipe proof.
 
+Default-on night sky (player report: a yellow sun flare at the moon's bearing
+at night): with NFS_DAYNIGHT unset the production switch parser arms the night
+sky, and the two solar producers (00503830 world sprites, 006D04E0 screen
+streaks) are called 0 and 0 times over the 24 moonlit half-hours; the
+opt-in parser control gives 24 and 24 and is rejected.
+
 Clear-moon regression (04:00, race 15.1.1, sim 25 s, held full X360 chain,
 3440x2160): ring mean Y 207.604898 -> 6.922093 (limit <=60/255), inner-face
 SD 0.508055 -> 44.244419 (>=15), disc-edge dY 1.060103 -> 177.548568 (>=19).
@@ -290,6 +296,27 @@ int main(void) {
     assert(screen_sun_producers==screen_before+1 && screen_off.esp==stack+8);
     Cpu off={.esp=stack}; unsigned producers_before=sun_producers;
     f_00503830(&off); assert(sun_producers==producers_before+1 && off.esp==stack+4);
+    // The clock runs unless switched off, so the production parser must arm
+    // the night sky with the switch unset. Count the solar producer at the
+    // 24 moonlit half-hours (after 18:00, before 06:00): 0 armed, 24 not armed.
+    setenv("NFS_DAYNIGHT","off",1); sky_configure(); assert(enabled==0);
+    setenv("NFS_DAYNIGHT","0",1); sky_configure(); assert(enabled==0);
+    unsetenv("NFS_DAYNIGHT"); sky_configure();
+    diag_on=0;
+    {
+        unsigned world=0, screen=0, hours=0;
+        for(int j=0;j<=48;j++) {
+            DaynightSample s; daynight_sample(j*.5,3.28f,.5f,&s);
+            if(!s.moon) continue;
+            write_float(0x1008,s.phase); write_float(0x1188,s.light[2]);
+            Cpu c={.esp=stack,.ebp=frame};
+            unsigned a=sun_producers, b=screen_sun_producers;
+            f_00503830(&c); c.esp=stack; f_006D04E0(&c);
+            world+=sun_producers-a; screen+=screen_sun_producers-b; ++hours;
+        }
+        if(world || screen) { fprintf(stderr,"FAIL default night sun: world=%u screen=%u of %u night half-hours\n",world,screen,hours); return 1; }
+        printf("PASS NFS_DAYNIGHT unset: sun flare producers at night world=%u screen=%u of %u half-hours\n",world,screen,hours);
+    }
     enabled=1; diag_on=1;
     for(int j=0;j<3;j++) {
         DaynightSample s; daynight_sample(12+j*3,3.28f,.5f,&s);
@@ -430,10 +457,11 @@ int main(void) { @autoreleasepool {
     // No generated include is on this compilation's include path: a genuine
     // missing-texture public build must return the exact original translation.
     SmResult refl={.shader_type=SM_PIXEL,.msl=(char *)source};
-    unsetenv("NFS_DAYNIGHT"); sky_configure(); assert(enabled==0);
+    setenv("NFS_DAYNIGHT","off",1); sky_configure(); assert(enabled==0);
+    unsetenv("NFS_DAYNIGHT");
     // Off returns the original translation without even reading shader tokens.
     assert(!daynight_sky_shader(NULL,1,&refl));
-    puts("PASS NFS_DAYNIGHT unset: original shader passthrough");
+    puts("PASS NFS_DAYNIGHT off: original shader passthrough");
     enabled=1;
     uint32_t token=0; // Deliberately unrelated input, not a shader program.
     assert(!daynight_sky_shader(&token,1,&refl));
@@ -519,9 +547,12 @@ int main(void) { @autoreleasepool {
     int bound=daynight_sky_bind((id<MTLRenderCommandEncoder>)record,d,0xd39c842f6c968e98ull,bound_source,1,night,fallback_sampler);
 #if defined(TEST_SKY_BIND) && !defined(TEST_SKY_WRONG_TEXTURE)
     assert(bound==1 && record.writes==3);
-    printf("moon emission: got=%.6f expected=3.200000 (previous=0.500000)\n",record.emission);
+    // Moon emission follows the night sky green (3.2 at the unscaled .04); MW night sky is x1.5 (night balance pick 2026-11-29).
+    DaynightRecord night_record; daynight_night_record(&night_record);
+    float moon_expected=3.2f*night_record.sky[1]/0.04f;
+    printf("moon emission: got=%.6f expected=%.6f (previous=0.500000)\n",record.emission,moon_expected);
     fflush(stdout);
-    assert(fabsf(record.emission-3.2f)<1e-6f);
+    assert(fabsf(record.emission-moon_expected)<1e-5f);
     assert(!daynight_sky_bind((id<MTLRenderCommandEncoder>)record,d,0xd39c842f6c968e98ull,source,1,night,fallback_sampler));
     assert(record.writes==3);
     enabled=0;
@@ -730,13 +761,17 @@ def run_math():
                                          'if (sky_night() > 1.0f) { c->esp += 8; return; }')
     assert screen_unsuppressed != source
     no_bearing = source.replace('> .996194698f', '> 1.0f')
+    opt_in = source.replace('!(e && (!strcmp(e, "0") || !strcasecmp(e, "off")))',
+                            '(e && (!strcmp(e, "1") || !strcasecmp(e, "on")))')
+    assert opt_in != source
     assert flip != source and no_suppression != source
     assert '00503830    daynight_sky.c:' in (ROOT / 'recomp/hooks.txt').read_text()
     assert '006D04E0    daynight_sky.c:' in (ROOT / 'recomp/hooks.txt').read_text()
     with tempfile.TemporaryDirectory(prefix='daynight-sky-') as temp:
         temp = Path(temp)
         harness = temp / 'check.c'
-        for label, code in [('production', source), ('restored-flip', flip), ('solar-fade-off', no_suppression), ('screen-sun-on', screen_unsuppressed), ('broken-bearing', no_bearing)]:
+        for label, code in [('production', source), ('restored-flip', flip), ('solar-fade-off', no_suppression), ('screen-sun-on', screen_unsuppressed), ('broken-bearing', no_bearing),
+                            ('opt-in-parser', opt_in)]:
             harness.write_text(HARNESS.replace('s.phase,s.light,azimuth,m', 's.phase,s.light,tilt,m')
                                if label == 'restored-flip' else HARNESS)
             test_source = temp / 'sky.c'
@@ -754,7 +789,8 @@ def run_math():
             else:
                 assert result.returncode != 0, label + ' control was accepted'
                 failure = {'restored-flip': 'FAIL moon bearing', 'solar-fade-off': 'sun_producers==',
-                           'screen-sun-on': 'screen_sun_producers==', 'broken-bearing': 'moon_flare_polys[type]==1'}[label]
+                           'screen-sun-on': 'screen_sun_producers==', 'broken-bearing': 'moon_flare_polys[type]==1',
+                           'opt-in-parser': 'FAIL default night sun: world=24 screen=24 of 24'}[label]
                 assert failure in result.stderr
                 line = 'PASS rejected ' + label + ': ' + (result.stdout.strip() or result.stderr.splitlines()[0])
                 print(line)

@@ -3,10 +3,12 @@
 Copied-save regression: matching catalog loads 1/1; one recomputed slot-signature
 byte flipped with the same generation refuses 1/1, notice 1/1, metadata writes 0.
 Different generation and different part ordering each refuse 1/1 with notice 1/1.
+The retail backup retry preserves the first dialog and notice. Its original
+two notices and changed reason fail 3/25 checks; the guarded retry passes 25/25.
 Frozen pre-fix call sites: copied save loads 0/1 (6/13 assertions fail), refusal
 notice 0/1 (2/15 fail). One stored signature byte flipped also refuses 1/1;
 omitting its signature check admits 1/1 (7/13 fail). Omitting the host notice
-fails 2/13. Current proof: 71 invocations, 1126 parent assertions, ASan/UBSan.
+fails 2/13. Current proof: 72 invocations, 1193 parent assertions, ASan/UBSan.
 
 Measured: 43 good runs, 685 parent assertions plus 21 retry-child assertions; original control fails 13/22 with two
 forbidden retail calls/profile writes. Eight baseline mutants fail respectively:
@@ -508,9 +510,17 @@ int main(int argc,char **argv) {
             CHECK(M32(frontend+8)==crc);
             unsigned char disk[SIZE]; readsave(path,disk); CHECK(!memcmp(disk,bytes,SIZE));
             CHECK(strstr(carsave_public_error(),"Restore or import"));
-            /* A second otherwise valid load cannot clear the process barrier. */
-            memcpy(G+buffer,bytes,SIZE); unsigned old_dialogs=dialogs;
-            invoke(&c,0,0); CHECK(dialogs==old_dialogs+1); CHECK(retail_calls==calls);
+            /* Retail tries to restore its backup immediately after a failure. */
+            char first_reason[512], first_notice[sizeof notice];
+            snprintf(first_reason,sizeof first_reason,"%s",carsave_public_error());
+            memcpy(first_notice,notice,sizeof notice);
+            memcpy(G+buffer,bytes,SIZE);
+            M32(frontend+0x10)=self; M32(frontend+0x128)=buffer;
+            c.ecx=frontend; uint32_t sp=c.esp; c.esp-=4; M32(c.esp)=0;
+            f_005ACE40(&c); CHECK(c.esp==sp);
+            CHECK(dialogs==1 && notices==1);
+            CHECK(!strcmp(first_reason,carsave_public_error()));
+            CHECK(!strcmp(first_notice,notice)); CHECK(retail_calls==calls);
             CHECK(!memcmp(before,G+self,sizeof before)); CHECK(mutations==writes);
             printf("refusal forbidden_retail_calls=%u forbidden_profile_writes=%u metadata_mutations=%u\n",retail_calls-calls,retail_writes,mutations-writes);
         } else {
@@ -792,6 +802,14 @@ def main():
         copy_save('copy-old-refuse')
         result = run('copy-refuse', store='incompatible', user='copy-old-refuse', binary='copy-predecessor', expect=1)
         assert 'notice=0/1' in result.stdout
+        retry_guard = 'if (refused && M32(c->esp)==0x005ACE79u)'
+        assert actual.count(retry_guard) == 1
+        (root/'mutant.c').write_text(actual.replace(retry_guard, 'if (0)'))
+        (root/'module.c').write_text(GUARD.replace('MODULE',str(root/'mutant.c')))
+        compile_native('replace-refusal-notice')
+        shutil.copytree(root/'user', root/'refusal-retry')
+        result = run('missing', switch='off', user='refusal-retry', binary='replace-refusal-notice', expect=1)
+        assert 'checks=25 failures=3' in result.stdout
         previous = '    if (why) latch(why);'
         start = actual.index('    if (why == journal_failure)')
         end = actual.index('\n}',start)

@@ -21,7 +21,7 @@ import tempfile
 import time
 import uuid
 
-from . import car_catalog, x360_extras
+from . import car_catalog, world_choice, x360_extras
 from . import install
 
 from .install import (APP_BUNDLE, PRODUCTS, InstallError, defer_interrupts, digest_tree, ident, is_current_app,
@@ -674,7 +674,7 @@ def validate_destination(destination, required=False):
 
 
 def publish(target, app, data, roots, destination, profile, version, provenance, on_commit=None,
-            prepare_cars=None):
+            prepare_cars=None, combined_choices=None, destination_identity=None):
     """A fresh directory only: failed/retried jobs can never inherit stale readiness.
 
     Roots are relative to the descriptor's directory. Consumers must verify the
@@ -684,10 +684,21 @@ def publish(target, app, data, roots, destination, profile, version, provenance,
     relative = {key: (Path("data") / Path(value).relative_to(data)).as_posix() for key, value in roots.items()}
     if "pc_root" not in relative:
         raise InstallError("The prepared update has no PC root.")
+    instance = None
+    if app.name == world_choice.COMBINED.bundle:
+        if (Path(profile).name != world_choice.COMBINED.profile or destination.name != app.name
+                or "combined_root" not in relative):
+            raise InstallError("Combined requires its own app, profile and world root.")
+        instance = world_choice.bundle_instance(app)
+        world_choice.validate_choices(combined_choices, destination, instance)
+        if world_choice.bundle_instance(destination) != instance:
+            raise InstallError("This update belongs to a different Combined instance.")
     # Capture the active destination without writing it or acquiring its locks.
     validate_destination(destination)
     destination_record = dict(path=str(destination), identity=ident(destination),
                               sha256=digest_tree(destination) if destination.exists() else None)
+    if destination_identity is not None and destination_record["identity"] != destination_identity:
+        raise InstallError("The installed Combined app changed during preparation. Prepare the update again.")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.mkdir(mode=0o700)  # refuses existing jobs, including partial or ready jobs
     ready = target / "ready.json"
@@ -705,11 +716,13 @@ def publish(target, app, data, roots, destination, profile, version, provenance,
         hashes = dict(app=digest_tree(target / app.name), data=digest_tree(target / "data"))
         if hashes != dict(app=digest_tree(app), data=digest_tree(data)):
             raise InstallError("The staged update copy failed verification.", "Check the staging disk and retry in a new directory.")
-        roots_body = "".join(f"{key}={value}\n" for key, value in sorted(relative.items())).encode()
+        roots_body = world_choice.roots_body(relative, instance)
         write_synced(target / "roots.txt", roots_body)
         hashes["roots"] = hashlib.sha256(roots_body).hexdigest()
         record = dict(format_version=1, version=version, app=app.name, data="data", roots=relative,
                       hashes=hashes, destination=destination_record, profile=str(profile), provenance=provenance)
+        if instance is not None:
+            record["combined_choices"] = combined_choices
         sync_tree(target)
         if prepare_cars is not None and destination.name == APP_BUNDLE:
             cars = prepare_cars(target, profile, target / relative["pc_root"])

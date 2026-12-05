@@ -12,6 +12,7 @@
 #include "bundle_roots.h"
 #include "game_select.h"
 #include "pub_update_manifest.h"
+#include "pub_update_trust.h"
 
 #if NFS_GAME == NFS_GAME_PRIVATE
 static NSString *const PublicBundleID = @"io.github.nfs-carbon-native-mac";
@@ -76,23 +77,38 @@ static BOOL NewerVersion(NSString *target, NSString *installed) {
     return pum_compare_versions(target.UTF8String, installed.UTF8String, &order) && order > 0;
 }
 
-static BOOL SignedJob(NSString *job, NSString *target) {
+static BOOL CombinedApp(void) {
+    return [NSBundle.mainBundle.bundleIdentifier isEqual:@"io.github.nfs-combined-native-mac"];
+}
+
+static BOOL SignedSetupJob(NSString *job, NSString *target, NSString *prefix, const char *repo, const char *product) {
     if (!ReleaseVersion(target)) return NO;
-    NSString *asset = [NSString stringWithFormat:@"%@-v%@.dmg", UpdateAssetPrefix, target];
+    NSString *asset = [NSString stringWithFormat:@"%@-v%@.dmg", prefix, target];
     NSString *path = [job stringByAppendingPathComponent:[asset stringByAppendingString:@".manifest"]];
     NSData *raw = UpdateBytes(path, PUM_MANIFEST_MAX);
     NSData *sig = UpdateBytes([path stringByAppendingString:@".sig"], PUM_SIGNATURE_MAX);
     PUMManifest proof;
     NSString *tag = [@"v" stringByAppendingString:target];
-    return pum_verify(raw.bytes, raw.length, sig.bytes, sig.length,
-                       UpdateRepository, UpdateProduct, tag.UTF8String, &proof) &&
-        pum_verify_file(&proof.dmg, [job stringByAppendingPathComponent:asset].fileSystemRepresentation) &&
+    const char *error = PUVerifyUpdate(raw, sig, repo, product, tag.UTF8String, &proof, PUTrustSupport());
+    if (error) {
+        fprintf(stderr, "boot: %s\n", error);
+        NSData *progress = [NSJSONSerialization dataWithJSONObject:@{
+            @"schema":@1, @"state":@"failed", @"message":[NSString stringWithUTF8String:error]
+        } options:0 error:NULL];
+        PUReplaceFile([job stringByAppendingPathComponent:@"progress.json"], progress, 0600);
+        return NO;
+    }
+    return pum_verify_file(&proof.dmg, [job stringByAppendingPathComponent:asset].fileSystemRepresentation) &&
         pum_verify_file(&proof.checksum, [job stringByAppendingPathComponent:[asset stringByAppendingString:@".sha256"]].fileSystemRepresentation);
 }
 
-static BOOL HealthyVersionAllows(NSString *target, NSString *profile) {
+static BOOL SignedJob(NSString *job, NSString *target) {
+    return SignedSetupJob(job, target, UpdateAssetPrefix, UpdateRepository, UpdateProduct);
+}
+
+static BOOL HealthyProductAllows(NSString *target, NSString *profile, const char *product) {
     NSString *path = [profile stringByAppendingPathComponent:
-        [NSString stringWithFormat:@".update-healthy-%s.json", UpdateProduct]];
+        [NSString stringWithFormat:@".update-healthy-%s.json", product]];
     struct stat st;
     if (lstat(path.fileSystemRepresentation, &st)) return errno == ENOENT;
     if (!S_ISREG(st.st_mode) || st.st_nlink != 1) return NO;
@@ -100,21 +116,53 @@ static BOOL HealthyVersionAllows(NSString *target, NSString *profile) {
     id record = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     return [record isKindOfClass:NSDictionary.class] && [record count] == 3 &&
         [record[@"format_version"] isEqual:@1] &&
-        [record[@"product"] isEqual:[NSString stringWithUTF8String:UpdateProduct]] &&
+        [record[@"product"] isEqual:[NSString stringWithUTF8String:product]] &&
         ReleaseVersion(record[@"version"]) && NewerVersion(target, record[@"version"]);
+}
+
+static BOOL HealthyVersionAllows(NSString *target, NSString *profile) {
+    return HealthyProductAllows(target, profile, UpdateProduct);
+}
+
+static BOOL CombinedVersionMatches(NSString *job, NSString *release, NSDictionary *descriptor,
+                                   NSDictionary *staged, NSString *destination, NSString *profile) {
+    NSDictionary *installed = NSBundle.mainBundle.infoDictionary;
+    id target = descriptor[@"version"], current = installed[@"CFBundleShortVersionString"];
+    id token = installed[@"NFSInstanceID"];
+    id provenance = descriptor[@"provenance"];
+    if (!ReleaseVersion(target) || !ReleaseVersion(current) || !NewerVersion(target, current) ||
+        ![target isEqual:staged[@"CFBundleShortVersionString"]] ||
+        ![destination.lastPathComponent isEqual:@"NFS Most Wanted + Carbon Native.app"] ||
+        ![descriptor[@"app"] isEqual:destination.lastPathComponent] ||
+        ![descriptor[@"profile"] isEqual:profile] || ![profile.lastPathComponent isEqual:@"Combined"] ||
+        ![staged[@"CFBundleIdentifier"] isEqual:installed[@"CFBundleIdentifier"]] ||
+        ![staged[@"CFBundleExecutable"] isEqual:@"NFSCombined"] ||
+        ![staged[@"NFSProfile"] isEqual:@"Combined"] ||
+        ![token isKindOfClass:NSString.class] || [token length] != 32 || ![token isEqual:staged[@"NFSInstanceID"]] ||
+        !HealthyProductAllows(target, profile, "combined") ||
+        ![provenance isKindOfClass:NSDictionary.class]) return NO;
+    id setup = provenance[@"setup_product"];
+    if ([setup isEqual:@"carbon"])
+        return SignedSetupJob(job, release, @"NFS-Carbon-Native-Setup", "elforeign/nfs-carbon-mac", "carbon");
+    if ([setup isEqual:@"mw"])
+        return SignedSetupJob(job, release, @"NFS-Most-Wanted-Native-Setup", "elforeign/nfs-most-wanted-mac", "mw");
+    return NO;
 }
 
 static BOOL ReadyVersionMatches(NSString *job, NSString *ready, NSString *destination, NSString *profile) {
     // Retained apply.py is supplied by the release and may predate this check.
     NSString *target = UpdateJSON([job stringByAppendingPathComponent:@"target-version.json"])[@"version"];
     NSDictionary *descriptor = UpdateJSON(ready);
+    NSString *staged = [[ready.stringByDeletingLastPathComponent stringByAppendingPathComponent:destination.lastPathComponent]
+        stringByAppendingPathComponent:@"Contents/Info.plist"];
+    if (CombinedApp())
+        return CombinedVersionMatches(job, target, descriptor, [NSDictionary dictionaryWithContentsOfFile:staged],
+                                      destination, profile);
     NSString *installed = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
     if (!ReleaseVersion(target) || !ReleaseVersion(installed) ||
         !SignedJob(job, target) ||
         ![target isEqual:descriptor[@"version"]] || ![descriptor[@"app"] isEqual:destination.lastPathComponent] ||
         !NewerVersion(target, installed) || !HealthyVersionAllows(target, profile)) return NO;
-    NSString *staged = [[ready.stringByDeletingLastPathComponent stringByAppendingPathComponent:destination.lastPathComponent]
-        stringByAppendingPathComponent:@"Contents/Info.plist"];
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:staged];
     return [target isEqual:info[@"CFBundleShortVersionString"]];
 }
@@ -213,14 +261,14 @@ static BOOL TrustedJob(NSString *job, NSDictionary *tools) {
     }
     return YES;
 }
-static NSURL *RecoverySetupURL(void) {
-    NSURL *registered = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:SetupBundleID];
-    if (registered && [[NSBundle bundleWithURL:registered].bundleIdentifier isEqual:SetupBundleID]) return registered;
+static NSURL *RecoverySetupURL(NSString *bundleID, NSString *bundleName) {
+    NSURL *registered = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundleID];
+    if (registered && [[NSBundle bundleWithURL:registered].bundleIdentifier isEqual:bundleID]) return registered;
     NSArray<NSURL *> *volumes = [NSFileManager.defaultManager mountedVolumeURLsIncludingResourceValuesForKeys:nil
         options:NSVolumeEnumerationSkipHiddenVolumes];
     for (NSURL *volume in volumes) {
-        NSURL *candidate = [volume URLByAppendingPathComponent:SetupBundleName isDirectory:YES];
-        if ([[NSBundle bundleWithURL:candidate].bundleIdentifier isEqual:SetupBundleID]) return candidate;
+        NSURL *candidate = [volume URLByAppendingPathComponent:bundleName isDirectory:YES];
+        if ([[NSBundle bundleWithURL:candidate].bundleIdentifier isEqual:bundleID]) return candidate;
     }
     return nil;
 }
@@ -244,14 +292,17 @@ static void InterruptedInstall(void) {
     [alert addButtonWithTitle:@"Quit"];
     if ([alert runModal] != NSAlertFirstButtonReturn) return;
 
-    NSURL *setup = RecoverySetupURL();
+    NSURL *setup = RecoverySetupURL(SetupBundleID, SetupBundleName);
+    if (!setup && CombinedApp())
+        setup = RecoverySetupURL(@"org.nfsmw-native.setup", @"NFS Most Wanted Native Setup.app");
     if (!setup) {
         UpdateError(@"Open the Setup disk image. Then open the game and click Open Setup again.");
         return;
     }
     NSTask *open = [NSTask new];
     open.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
-    open.arguments = @[@"-n", @"-a", setup.path, @"--args", @"--recover"];
+    open.arguments = CombinedApp() ? @[@"-n", @"-a", setup.path, @"--args", @"--recover", @"--combined"]
+                                    : @[@"-n", @"-a", setup.path, @"--args", @"--recover"];
     if ([open launchAndReturnError:nil]) {
         [open waitUntilExit];
         if (open.terminationStatus == 0) return;
@@ -264,7 +315,7 @@ static void InterruptedInstall(void) {
 // event pump. A blocked/failed startup never acknowledges the replacement.
 void pub_update_launch(int *argc, char ***argv, const char *profilePath) {
     if (roots_exported()) return;
-    if (![NSBundle.mainBundle.bundleIdentifier isEqual:PublicBundleID]) return;
+    if (![NSBundle.mainBundle.bundleIdentifier isEqual:PublicBundleID] && !CombinedApp()) return;
     NSString *profile = CanonicalPath([NSString stringWithUTF8String:profilePath]);
     NSString *destination = CanonicalPath(NSBundle.mainBundle.bundlePath);
     NSString *journal = [profile stringByAppendingPathComponent:@".install-journal.json"];

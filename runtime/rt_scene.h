@@ -33,7 +33,23 @@ typedef struct {
     uint64_t live_geometry_bytes, live_as_bytes, live_frame_bytes;
 } RTSceneStats;
 
+// Primitive payload shared by world and dynamic ray queries. Address modes
+// use the low four bits, in the same order as the native texture sampler.
+typedef struct {
+    float uv[3][2];
+    uint32_t offset, width, height, state;
+    float reference;
+} RTSceneOpacity;
+enum { RT_OPACITY_TEXKILL = 16, RT_OPACITY_GLASS = 32 };
+int rt_scene_decode_alpha(uint32_t format, uint32_t width, uint32_t height,
+                         size_t pitch, const void *data, size_t size, uint8_t *alpha);
+id<MTLComputePipelineState> rt_scene_probe_pipeline(id<MTLDevice> device, id<MTLFunction> *any_hit);
+id<MTLIntersectionFunctionTable> rt_scene_probe_filters(id<MTLComputePipelineState> pipeline,
+                                                        id<MTLFunction> any_hit, id<MTLBuffer> atlas);
+
 // Latched once, default Off. These guards precede all scene storage/device work.
+int rt_scene_primary_view(RTSceneView *view);
+
 int rt_scene_enabled(void);
 int rt_scene_supported(id<MTLDevice> device);
 void rt_scene_capture(const RTSceneDraw *draw); // game thread; snapshots before returning

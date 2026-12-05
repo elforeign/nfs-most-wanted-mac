@@ -15,9 +15,9 @@
  * bilinear interpolation below the explicit sharp cut-off gate.
  * E = I * max(N.L,0) / r^2 lux; unit normal, L points receiver -> lamp.
  * Fade: unity through 100 m, linear 100..120 m, zero at/after 120 m.
- * CPU proof: headlight_profile_test.py, 410/410 pass. Compiled controls:
- * broken falloff 17/410 failures (25/50 m ratio 2, expected 4);
- * broken cut-off 67/410 failures (upward light, expected zero).
+ * CPU proof: headlight_profile_test.py, 420/420 pass. Compiled controls:
+ * broken falloff 17/420 failures (25/50 m ratio 2, expected 4);
+ * broken cut-off 67/420 failures (upward light, expected zero).
  */
 #include "headlight_profile.h"
 #include <math.h>
@@ -40,6 +40,13 @@ const HLProfile hl_low_beam = {
     horizontal, vertical, &candela[0][0]
 };
 
+static const double high_h[] = {0, 2.5, 5, 10, 20, 45};
+static const double high_h_gain[] = {1, .55, .15, .05, .015, 0};
+static const double high_v[] = {0, 1, 2.5, 5, 7};
+static const double high_v_gain[] = {1, .85, .45, .12, 0};
+const HLHighAxis hl_high_horizontal = {sizeof high_h / sizeof *high_h, high_h, high_h_gain};
+const HLHighAxis hl_high_vertical = {sizeof high_v / sizeof *high_v, high_v, high_v_gain};
+
 double hl_cutoff_deg(double h) {
     if (!isfinite(h)) return -0.57;
     return fmin(0.0, -0.57 + 0.2679491924311227 * fmax(h, 0.0));
@@ -49,6 +56,16 @@ static size_t interval(const double *axis, size_t count, double value) {
     size_t i = 0;
     while (i + 2 < count && value > axis[i + 1]) ++i;
     return i;
+}
+static double axis_gain(const HLHighAxis *axis, double degrees) {
+    double a = fabs(degrees);
+    if (!(a < axis->degrees[axis->count - 1])) return 0;
+    size_t i = interval(axis->degrees, axis->count, a);
+    double t = (a-axis->degrees[i])/(axis->degrees[i+1]-axis->degrees[i]);
+    return axis->gain[i]*(1-t) + axis->gain[i+1]*t;
+}
+double hl_high_gain(double h, double v) {
+    return axis_gain(&hl_high_horizontal, h) * axis_gain(&hl_high_vertical, v);
 }
 double hl_candela(double h, double v) {
     const HLProfile *p = &hl_low_beam;

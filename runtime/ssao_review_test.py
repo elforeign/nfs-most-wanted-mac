@@ -42,6 +42,8 @@ with tempfile.TemporaryDirectory(prefix='ssao-review-') as td:
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#define NFS_GAME NFS_GAME_PRIVATE
+#include "game_select.h"
 #include "rt_scene.h"
 static void rt_scene_capture_fixture(const RTSceneDraw *draw){(void)draw;}
 #define rt_scene_capture rt_scene_capture_fixture
@@ -53,6 +55,8 @@ static int failures,emits,ssao_replay=2,ssao_tree_fringe=1,ssao_reference_record
 static uint8_t *G;
 #define M32(a) (*(uint32_t *)(G+(a)))
 #define M8(a) (*(uint8_t *)(G+(a)))
+static int ray_sun_active;
+static int rt_sun_active(void){return ray_sun_active;}
 int x360_post_ssao_enabled(void){return enabled;}
 int x360_post_chain_on(void){return chain;}
 static struct{uint32_t rs[256];} dev;
@@ -87,7 +91,8 @@ static void aux_emit(AuxDraw*a,void(^g)(void)){(void)a;(void)g;}
 static void grass_emit(GrassDraw*a,void(^g)(void)){(void)a;g();}
 static void mat_water_emit(int x){(void)x;}
 '''
-    fixed=mw_source(ROOT/'runtime/render.m')
+    # Keep the main-view-only preprocessor guards in both replay fixtures.
+    fixed=(ROOT/'runtime/render.m').read_text()
     old=fixed.replace(function(fixed,'ssao_can_record'),'static int ssao_can_record(void){return x360_post_ssao_enabled() && x360_post_chain_on() && M32(0x925E90)==6;}')
     old=old.replace('(dev.rs[27] || ssao_tree_fringe)','dev.rs[27]')
     old=old.replace('if(!headlights_casting()) trees_prepare(vs, ps,','if(!headlights_casting() && !ssao_replay) trees_prepare(vs, ps,',1)
@@ -105,6 +110,7 @@ static void mat_water_emit(int x){(void)x;}
         body=pre+gate+'\n'+predicate+'\n'+function(src,'trees_emit')+'\n'+function(src,'material_emit')+r'''
 int main(void){@autoreleasepool{
  G=calloc(1,0x1000000);M32(0x925E90)=6;M32(0x901828)=1;M32(0x982AF0)=1;M8(0x8F9B5C)=1;
+ CHECK(ssao_can_record());ray_sun_active=1;CHECK(!ssao_can_record());ray_sun_active=0;
  CHECK(ssao_can_record());M32(0x901828)=0;CHECK(!ssao_can_record());M32(0x901828)=1;
  M8(0x8F9B5C)=0;CHECK(!ssao_can_record());M8(0x8F9B5C)=1;M32(0x982AF0)=0;CHECK(!ssao_can_record());
  M32(0x982AF0)=1;M32(0x901828)=0;int queued=0;for(int frame=0;frame<1000;++frame)if(ssao_can_record())++queued;CHECK(queued==0);printf("disabled frames queued: %d/1000\n",queued);
@@ -180,7 +186,7 @@ static int failures;
 -(void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it indexBuffer:(id)b indexBufferOffset:(NSUInteger)o instanceCount:(NSUInteger)k baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi{++_calls;CHECK(t==MTLPrimitiveTypeTriangle&&n==6&&it==MTLIndexTypeUInt16&&b!=nil&&o==8&&k==2&&bv==-7&&bi==9);}
 @end
 int main(void){@autoreleasepool{
- Sink*s=[Sink new];__weak id weak;
+ Sink*s=[Sink new];__weak id weak, weak_indices;
  @autoreleasepool{
   id leaf=rt_render_list_new();id<MTLRenderCommandEncoder>e=leaf;
   unsigned char bytes[16000];for(int j=0;j<16000;++j)bytes[j]=(unsigned char)j;
@@ -189,16 +195,22 @@ int main(void){@autoreleasepool{
   id resource=[NSObject new];weak=resource;[e setFragmentTexture:resource atIndex:4];
   [e setViewport:(MTLViewport){12.5,0,1720,1080,0,1}];
   [e setScissorRect:(MTLScissorRect){3,5,100,200}];
-  [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:resource indexBufferOffset:8 instanceCount:2 baseVertex:-7 baseInstance:9];
+  id indices=[NSObject new];weak_indices=indices;
+  for(int j=0;j<2;++j)
+   [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:8 instanceCount:2 baseVertex:-7 baseInstance:9];
   resource=nil;CHECK(weak!=nil);CHECK(rt_render_list_ops(leaf)>0);
   id parent=rt_render_list_new();rt_render_list_replay(leaf,parent);
   CHECK(rt_render_list_ops(leaf)==0);CHECK(s.calls==0);
   // Later reuse/discard must never overwrite the queued immutable snapshot.
   value=999;[e setFragmentBytes:&value length:sizeof value atIndex:3];rt_render_list_replay(leaf,nil);
-  CHECK(weak!=nil);rt_render_list_replay(parent,(id)s);CHECK(s.calls==6);
-  CHECK(rt_render_list_ops(parent)==0);leaf=nil;parent=nil;e=nil;
+  [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:8 instanceCount:2 baseVertex:-7 baseInstance:9];
+  indices=nil;CHECK(weak_indices!=nil);
+  CHECK(weak!=nil);rt_render_list_replay(parent,(id)s);CHECK(s.calls==7);
+  CHECK(rt_render_list_ops(parent)==0);CHECK(weak_indices!=nil);
+  rt_render_list_replay(leaf,(id)s);CHECK(s.calls==8);
+  leaf=nil;parent=nil;e=nil;
  }
- CHECK(weak==nil);printf("typed recorder failures: %d\n",failures);return 0;
+ CHECK(weak==nil&&weak_indices==nil);printf("typed recorder failures: %d\n",failures);return 0;
 }}
 '''
     (td/'typed.m').write_text(typed)
@@ -236,6 +248,7 @@ static uint8_t enc_resolve[5],ssao_saved_resolve[5];
 static int pass_dirty,ssao_saved_dirty;
 static uint32_t enc_samples,ssao_saved_samples;
 static struct{uint32_t rs[256];}dev;
+static void render_flush_frame_clear(void) {} // The fixture never queues a guest clear.
 #define draw_impl(...) do{CHECK(mat_trees_draw.skip==TREES_NO_DRAW);mat_trees_draw.skip=99;++draws;}while(0)
 '''
     replay_body=function(fixed,'ssao_record')
@@ -311,7 +324,15 @@ static void gpt_name(id x){(void)x;}
     for mode in ('r8-fixed','bgra-mutant'):
         alloc=function(src,'ssao_prepare')
         if mode=='bgra-mutant':alloc=alloc.replace('MTLPixelFormatR8Unorm','MTLPixelFormatBGRA8Unorm')
-        body=layout+'\n#include "post_cuts.h"\nstatic id ssao_rec; static unsigned rt_render_list_ops(id x){(void)x;return 0;}\n'+alloc+chr(10)+function(src,'ssao_open')+r'''
+        body=layout+r'''
+#include "post_cuts.h"
+static id ssao_rec;
+static unsigned rt_render_list_ops(id x){(void)x;return 0;}
+static id<MTLRenderPipelineState> ssao_coverage_depth_pipeline;
+static void ssao_write_half_depth(id<MTLRenderCommandEncoder> e,id<MTLRenderPipelineState> p,id<MTLTexture> z) {
+    (void)e;(void)p;(void)z;CHECK(0);
+}
+'''+alloc+chr(10)+function(src,'ssao_open')+r'''
 int main(void){@autoreleasepool{
  mtl=(id)[Device new];Command*c=[Command new];cmd=(id)c;
  Texture*z=[Texture new];z.width=3440;z.height=2160;z.sampleCount=4;z.pixelFormat=MTLPixelFormatDepth32Float_Stencil8;
@@ -320,7 +341,7 @@ int main(void){@autoreleasepool{
  CHECK(ssao_mask.tex.pixelFormat==MTLPixelFormatR8Unorm);CHECK(ssao_mask.tex.sampleCount==1&&ssao_mask.ms.sampleCount==4);
  CHECK(ssao_half_depth.width==1720&&ssao_half_depth.height==1080&&ssao_half_depth.sampleCount==4&&ssao_half_depth.pixelFormat==MTLPixelFormatDepth16Unorm);
  Texture*resolved=[Texture new];resolved.width=3440;resolved.height=2160;resolved.sampleCount=1;resolved.pixelFormat=z.pixelFormat;
- ssao_open(ssao_half_depth,0);CHECK(c.last.depthAttachment.texture==ssao_half_depth);
+ ssao_open(ssao_half_depth,0,nil);CHECK(c.last.depthAttachment.texture==ssao_half_depth);
  CHECK(c.last.colorAttachments[0].texture==ssao_mask.ms);CHECK(c.last.colorAttachments[0].resolveTexture==ssao_mask.tex);CHECK(c.last.depthAttachment.loadAction==MTLLoadActionLoad);
  CHECK(enc_samples==4);printf("coverage layout failures: %d",failures);puts("");return 0;
 }}

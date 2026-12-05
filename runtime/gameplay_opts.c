@@ -334,6 +334,7 @@ void f_007A77F0(Cpu *c) {
 
 // AIPursuit::OnTask(handle, dt) (thiscall): the heat range the tick clamps to, at this+0xDC (min) and this+0xE0 (max).
 void f_00443BA0_orig(Cpu *c);
+void simrate_busted_tick(Cpu *c, void (*orig)(Cpu *));
 void f_00443BA0(Cpu *c) {
     uint32_t self = c->ecx;
     static uint32_t ours[16];                              // pursuits whose range this hook set (not the epic one)
@@ -351,7 +352,7 @@ void f_00443BA0(Cpu *c) {
             if (diag_on) diag_event("gameplay: pursuit %08X heat range %.1f..%.1f -> %.1f..%.1f", self, lo, hi, n, n);
         }
     }
-    f_00443BA0_orig(c);
+    simrate_busted_tick(c, f_00443BA0_orig);
 }
 
 // GRaceStatus::ComputeCatchUpSkill (005FF990, thiscall, 5 stack arguments: GRacerInfo*, PidError*, float*, float*,

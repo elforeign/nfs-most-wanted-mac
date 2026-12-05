@@ -52,6 +52,8 @@ The app's pure logic is compiled from tools/installer/SetupApp.swift and driven 
   constructed asset URL instead of html_url       3
   SIGKILL during install (old: always at 5 s)     1   (rollback cut off: previous version not restored)
   quit checks only "running" (old)                1   (quitting while checking left the backend running)
+  world choice (correct 4/4)                      2/4 without --game, 2/4 without --world, 2/4 with the old app name
+  Combined install estimate (correct 2/2)        2/2 wrong with the old world-only estimate
 The install/quit controls reproduce the code before the fix (98ac89e), which had no headless mode.
 """
 import hashlib
@@ -81,7 +83,7 @@ def compile_app(source_text):
         d.mkdir()
         src = d / 'SetupApp.swift'
         src.write_text(source_text)
-        r = subprocess.run(['swiftc', '-module-cache-path', str(d / 'modules'), '-Onone', '-parse-as-library', '-target', 'arm64-apple-macos14.5',
+        r = subprocess.run(['swiftc', '-module-cache-path', str(_CACHE / 'modules'), '-Onone', '-parse-as-library', '-target', 'arm64-apple-macos14.5',
                             '-o', str(d / 'Setup'), str(src)], capture_output=True, text=True)
         if r.returncode:
             # SwiftUI's macros expand in a plugin process the GPU-check sandbox does not allow; the host run covers it.
@@ -905,6 +907,148 @@ int main(int argc, char **argv) { @autoreleasepool {
         bad = carbon_product_failures(broken)
         print('Original Setup command for Carbon: %d of 23 violated' % len(bad))
         self.assertEqual(len(bad), 13)
+
+    def test_world_choice_routes_and_controls(self):
+        import io
+        from contextlib import redirect_stdout
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from setup_kit import backend, export, world_choice
+
+        cases = (
+            ('mw', 'original', 'NFS Most Wanted Native', '', '', 2, 3),
+            ('carbon', 'original', 'NFS Carbon Native', 'Carbon', '', 2, 2),
+            ('mw', 'combined', 'NFS Most Wanted + Carbon Native', 'Combined', 'carbon', 4, 1),
+            ('carbon', 'combined', 'NFS Most Wanted + Carbon Native', 'Combined', 'mw', 4, 1),
+        )
+        with tempfile.TemporaryDirectory(prefix='combp3_', dir='/private/tmp') as scratch:
+            root = Path(scratch)
+            dest, work, data = (root / name for name in ('Apps', 'work', 'data'))
+            mw, carbon, xbox = (root / name for name in ('MW', 'Carbon', 'Xbox'))
+            for folder in (dest, mw, carbon, xbox):
+                folder.mkdir()
+            env = dict(os.environ, NFSMW_SETUP_HOME=str(root / 'setup'), NFSMW_SETUP_DATA=str(data),
+                       NFSMW_SETUP_STATE=str(root / 'state'), NFSMW_SETUP_CACHE=str(root / 'cache'),
+                       NFSMW_SETUP_LOGS=str(root / 'logs'), NFSMW_SETUP_LEGACY=str(root / 'legacy'))
+
+            def failures(binary, omit=None):
+                bad = []
+                for product, world, name, profile, other, next_page, back_page in cases:
+                    got = json.loads(subprocess.check_output(
+                        [binary, '--world-choice-test', product, world, dest, work], env=env, text=True, timeout=30))
+                    combined = world == 'combined'
+                    expected = ('original', other, not combined, True, next_page, back_page, name,
+                                '1.0.0' if combined else '', str(dest / (name + '.app')), str(data / profile))
+                    keys = ('defaultWorld', 'otherPC', 'readyWithPrimaryOnly', 'ready', 'next', 'back',
+                            'name', 'version', 'app', 'profile')
+                    valid = tuple(got[key] for key in keys) == expected
+                    for mode in ('check', 'build', 'export'):
+                        argv = got[mode][2:]
+                        if omit in argv:
+                            index = argv.index(omit)
+                            del argv[index:index + 2]
+                        metrics = dict(seconds=1, logical_bytes=1, allocated_bytes=1, volume_used_delta_bytes=1)
+                        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(io.StringIO()), \
+                                mock.patch.object(backend, 'build', return_value=None) as builder, \
+                                mock.patch.object(world_choice, 'validate_sources', return_value=world_choice.Sources(mw, carbon)) as sources, \
+                                mock.patch.object(world_choice, 'execute', return_value=0) as merged, \
+                                mock.patch.object(export, 'export_app', return_value=metrics) as exported:
+                            rc = backend.main(argv)
+                        if mode == 'export':
+                            valid &= rc == 0 and exported.called and exported.call_args.args == (
+                                dest / (name + '.app'), data / profile, dest / 'Export.app')
+                            valid &= exported.called and exported.call_args.kwargs['game'] == ('combined' if combined else product)
+                            continue
+                        if combined and (merged.called or builder.called):
+                            if mode == 'check' and merged.called:
+                                choice, _, args = merged.call_args.args
+                            elif mode == 'build' and builder.called:
+                                args = builder.call_args.args[0]
+                                choice, _ = args._combined
+                            else:
+                                valid = False
+                                continue
+                            routed = (choice.product, choice.world, choice.mode, choice.app.name,
+                                      choice.app.profile, choice.app.version, choice.fresh_profile)
+                            valid &= routed == (product, world, mode, name, profile, '1.0.0', True)
+                            valid &= sources.call_args.args[1:3] == (str(mw), str(carbon))
+                            valid &= args.x360 is None and args.x360_extras is None
+                        elif not combined and builder.called:
+                            args = builder.call_args.args[0]
+                            valid &= (args.game, args.world, args.check, args.build) == (
+                                product, world, mode == 'check', mode == 'build')
+                            valid &= (args.pc, args.carbon, args.x360) == (
+                                str(mw) if product == 'mw' else None, str(carbon) if product == 'carbon' else None,
+                                str(xbox) if mode == 'build' else None)
+                        else:
+                            valid = False
+                            continue
+                        valid &= rc == 0 and args.dest == str(dest) and args.work == str(work)
+                    if not valid:
+                        bad.append((product, world))
+                return bad
+
+            self.assertEqual(failures(self.real), [])
+            self.assertEqual(failures(self.real, '--game'), [('carbon', 'original'), ('carbon', 'combined')])
+            combined_cases = [('mw', 'combined'), ('carbon', 'combined')]
+            self.assertEqual(failures(self.real, '--world'), combined_cases)
+            old_name = compile_app(mutate('let combinedAppName = "NFS Most Wanted + Carbon Native"',
+                                          'let combinedAppName = "NFS Combined Native"'))
+            self.assertEqual(failures(old_name), combined_cases)
+            print('Setup world matrix: 4/4; without product 2/4; without world 2/4; old name 2/4')
+            remembered = data / 'Combined/source-choices.json'
+            remembered.parent.mkdir(parents=True)
+            original_dest = root / 'Combined Install'
+            saved = world_choice.choices_record(world_choice.Sources(mw, carbon),
+                                                original_dest / world_choice.COMBINED.bundle, 'a' * 32)
+            for broken in (False, True):
+                remembered.write_text(json.dumps({**saved, 'instance_id': ''} if broken else saved))
+                for product, primary, other in (('mw', mw, carbon), ('carbon', carbon, mw)):
+                    info = json.loads(subprocess.check_output(
+                        [self.real, '--world-choice-test', product, 'combined', dest, work], env=env, text=True, timeout=30))
+                    self.assertEqual(info['remembered'] == [str(primary), str(other), str(original_dest)], not broken)
+                    args = json.loads(subprocess.check_output(
+                        [self.real, '--recovery-arguments-test', product, ROOT, work, '--combined'], env=env, text=True))
+                    self.assertEqual(args[-1], 'combined')
+            print('Setup remembered Combined folders and app 2/2; missing instance 0/2')
+
+    def test_both_setup_bundles_show_combined_install_estimate(self):
+        import plistlib
+
+        script = BUILD.read_text()
+        end = script.index('\n# Ad hoc signing')
+        plist_writer = script[script.index('combined_install='):end]
+        product_settings = script[script.index('MIN_MACOS='):script.index('# Accepts 4.0.0')]
+        with tempfile.TemporaryDirectory(prefix='combp3_', dir='/private/tmp') as scratch:
+            root = Path(scratch)
+            for product in ('mw', 'carbon'):
+                with self.subTest(product=product):
+                    bundle = root / (product + '.app')
+                    executable = bundle / 'Contents/MacOS/Setup'
+                    executable.parent.mkdir(parents=True)
+                    shutil.copy2(self.real, executable)
+                    env = dict(os.environ, APP=str(bundle), PYTHON=sys.executable, VERSION='1.0.0')
+                    subprocess.run(['/bin/sh', '-ec', product_settings + plist_writer, 'plist', '--game', product],
+                                   cwd=ROOT, env=env, check=True, capture_output=True, text=True)
+                    plist = bundle / 'Contents/Info.plist'
+                    metadata = plistlib.loads(plist.read_bytes())
+                    self.assertEqual(metadata.get('SetupProduct'), 'carbon' if product == 'carbon' else None)
+                    self.assertEqual(metadata['CombinedAppVersion'], '1.0.0')
+
+                    def estimate():
+                        return json.loads(subprocess.check_output(
+                            [executable, '--world-choice-test', product, 'combined', root / 'Apps', root / 'work'],
+                            text=True, timeout=30))['estimate']
+
+                    self.assertEqual(
+                        estimate(),
+                        'Allow about 12 minutes for a Combined install. The app and profile will use about 7 GB of disk space.',
+                    )
+                    for key in ('CombinedInstallSeconds', 'CombinedInstallBytes'):
+                        with self.subTest(missing=key):
+                            self.assertIn(key, metadata)
+                            incomplete = {k: v for k, v in metadata.items() if k != key}
+                            plist.write_bytes(plistlib.dumps(incomplete))
+                            self.assertEqual(estimate(), '')
 
     def test_carbon_disc_arguments_and_controls(self):
         # Original Carbon argument forwarding loses both inputs: two failed commands.

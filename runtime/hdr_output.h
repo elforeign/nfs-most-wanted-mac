@@ -6,6 +6,7 @@
 
 // Sampled on the main thread by the presenter, before float-scene startup.
 float render_hdr_display_potential(void);
+int render_hdr_output_enabled(void);
 static inline int nfs_hdr_output_mode(void) {
     const char *value=getenv("NFS_HDR_OUTPUT");
     if(!value)return 0; // Auto

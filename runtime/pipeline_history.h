@@ -9,7 +9,7 @@
 #include <errno.h>
 
 #define HISTORY_MAGIC 0x4850464Eu // "NFPH"
-#define HISTORY_VERSION 2u        // bump when PipelineRecipe fields change meaning
+#define HISTORY_VERSION 2u        // the former zero-only tail now carries an optional G-buffer mode
 #define HISTORY_MAX 4096
 typedef struct { uint32_t magic, record_size; uint64_t stamp, count; } HistoryHeader;
 typedef struct { PipelineRecipe recipe; uint64_t check; } HistoryRecord;
@@ -34,7 +34,7 @@ static uint64_t history_device_stamp(void) {
 // Only states produced by render.m's format/blend/vertex mappings are replayable.
 // Metal has 31 attribute/layout slots, offsets <= 2047 and strides <= 2048.
 static int history_recipe_valid(const PipelineRecipe *r) {
-    if (!r->vertex || !r->fragment || r->reserved || r->a2c>1 || r->blend>1 || r->mask>15 ||
+    if (!r->vertex || !r->fragment || r->gbuffer>GBUFFER_SURFACE || r->a2c>1 || r->blend>1 || r->mask>15 ||
         (r->samples!=1 && r->samples!=2 && r->samples!=4 && r->samples!=8) ||
         ![mtl supportsTextureSampleCount:r->samples] ||
         r->srcRGB>MTLBlendFactorOneMinusBlendColor || r->dstRGB>MTLBlendFactorOneMinusBlendColor ||
@@ -163,7 +163,6 @@ static int history_known(const PipelineRecipe *r) {
     pthread_mutex_unlock(&pipeline_cache_mu);
     return known;
 }
-#if NFS_GAME == NFS_GAME_MW
 // After the catalogue, on the same queues; frames never join these jobs.
 static void history_replay(dispatch_queue_t __strong queues[4], NSMutableSet<NSData *> *scheduled) {
     pthread_mutex_lock(&pipeline_cache_mu);
@@ -171,17 +170,22 @@ static void history_replay(dispatch_queue_t __strong queues[4], NSMutableSet<NSD
     pthread_mutex_unlock(&pipeline_cache_mu);
     history_replayed=0;
     for (NSData *key in records) {
-        if ([scheduled containsObject:key]) continue;
-        [scheduled addObject:key];
         PipelineRecipe r; memcpy(&r,key.bytes,sizeof r);
+#if NFS_GAME == NFS_GAME_PRIVATE
+        if (!r.gbuffer) continue;
+#endif
+        if ((r.gbuffer && !gbuffer_stage_function) || [scheduled containsObject:key]) continue;
+        [scheduled addObject:key];
         dispatch_async(queues[history_replayed++%4], ^{ @autoreleasepool {
             MTLRenderPipelineDescriptor *d=descriptor(&r);
             if (!d) { if (diag_on) diag_event("pipeline_history: missing_shader"); return; }
             NSError *error=nil;
-            if (!pipeline_cached(d,r.vertex,r.fragment,"prewarm",&error) && diag_on)
+            id<MTLRenderPipelineState> pso = r.gbuffer
+                ? pipeline_cached_gbuffer(d,r.vertex,r.fragment,r.gbuffer,"prewarm",&error)
+                : pipeline_cached(d,r.vertex,r.fragment,"prewarm",&error);
+            if (!pso && diag_on)
                 diag_event("pipeline_history: failed %s",error.localizedDescription.UTF8String);
         }});
     }
     if (diag_on) diag_event("pipeline_history: replayed=%zu",history_replayed);
 }
-#endif

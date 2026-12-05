@@ -6,9 +6,12 @@ Production: 7/14 source matches; seven retail sibling overrides pinned separatel
 CLS55 at 2077.431907 RPM: source 409.541029 lb-ft; broken nine-sample
 linear control 394.653288 lb-ft (error 14.887741, tolerance 0.0001).
 Use --linear-control to prove the off-grid torque check rejects the old path.
+Axle brake table: 56/56 within 0.01 lb-ft (max 0.004883). The
+--zero-speed-brakes control passes 14/56 (max 2453.44 lb-ft, exit 1).
 """
 
 import ctypes as ct
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -171,7 +174,7 @@ def compare(lib, source, native, row, record, enabled, verify_source=True):
         donor_inputs.append(old)
         source_inputs.append(expected)
 
-    # No source stock boost or capacity. CPF4 preserves the stock and both
+    # No source stock boost or capacity. CPF5 preserves the stock and both
     # equipped nitrous references for this entire roster.
     nos_refs = native.raw('pvehicle', retail, 'nos')
     assert len(nos_refs) == 36
@@ -181,12 +184,12 @@ def compare(lib, source, native, row, record, enabled, verify_source=True):
     return live == source_inputs, live == donor_inputs
 
 
-def discarded_curves(source, stock_key):
-    """Count nonconstant source curves whose speed dependence is not retained.
+def nonconstant_curves(source, stock_key):
+    """Count authored nonconstant curves.
 
     The native layout comparison pins front/rear /4, handbrake /10, and
     steering at zero mph. Rate and range retain the donor behavior entirely.
-    Counts describe serialized data, not source-game dynamic consumers.
+    Counts describe source data.
     """
     counts = []
     for name, count in (('BRAKES', 2), ('EBRAKE', 1), ('STEERING', 1),
@@ -255,10 +258,56 @@ def torque_checks(lib, hook, source, native, row, record, linear_control):
     assert abs(hook.probe_torque(engine, idle, 2)-nine[0]) <= 0.0001
     hook.probe_release(2)
     assert hook.probe_torque(engine, idle, 2) == -123.25
-    return sample_error, worst, len(rpms), discarded_curves(source, key)
+    return sample_error, worst, len(rpms), nonconstant_curves(source, key)
+
+def brake_wire_checks(lib, path, data, car, donor):
+    engine_end = 332 + 12*struct.unpack_from('<I', data, 328)[0]
+    rear_start = engine_end + 20 + 12*struct.unpack_from('<I', data, engine_end + 16)[0]
+    cases = [
+        (struct.pack('<4sI', b'CPF4', engine_end) + data[8:engine_end], 4),
+        (struct.pack('<4sI', b'CPF5', rear_start) + data[8:rear_start], 0),
+        (data[:rear_start+16] + struct.pack('<I', 65) + data[rear_start+20:], 0),
+        (data[:engine_end+8] + struct.pack('<2f', 0, 0) + data[engine_end+16:], 0),
+    ]
+    for payload, version in cases:
+        record = Record()
+        with path.open('w+b') as handle:
+            handle.write(payload)
+            handle.flush()
+            assert lib.car_performance_read(handle.fileno(), car, donor, ct.byref(record)) == (0 if version else -1)
+        assert record.version == version
+        if version == 4:
+            assert all(curve.count == 0 for curve in record.brakes)
 
 
-def main(donor_only=False, linear_control=False):
+def brake_checks(lib, source, native, row, record, zero_control):
+    car, donor = row['origin']['folder'], row['donors']['model']
+    kind = 0xF1E1032A
+    key = ref(source, hash32(car.lower()), kind, '<')
+    vault, dep, at, size, _, _ = source.field_site(kind, key, 'BRAKES')
+    assert size == 96
+    stock = layout(native, 'brakes', ref(native, hash32(donor.lower()), 'brakes', '<'), 0x14)
+    output = ct.create_string_buffer(stock)
+    lib.car_performance_layout(ct.byref(record), 4, False, stock, stock, output)
+    live = (ct.c_float * 2)(*struct.unpack_from('<2f', output.raw, 8))
+    samples, errors = [], []
+    for mph in (0, 50, 100, 150):
+        scaled = (ct.c_float * 2)()
+        assert lib.car_performance_brakes(ct.byref(record), mph, live, scaled) == 1
+        for axle in range(2):
+            expected = spline(vault, dep, at + 48*axle, mph)
+            samples.append(f'{expected:.2f}')
+            torque = live[axle] if zero_control else scaled[axle]
+            errors.append(abs(4*torque - float(samples[-1])))
+    kit = (ct.c_float * 2)(live[0]*1.25, live[1]*1.5)
+    scaled_kit = (ct.c_float * 2)()
+    assert lib.car_performance_brakes(ct.byref(record), 150, kit, scaled_kit) == 1
+    for axle, gain in enumerate((1.25, 1.5)):
+        assert abs(scaled[axle]*gain - scaled_kit[axle]) < 0.001
+    return samples, errors
+
+
+def main(donor_only=False, linear_control=False, brake_control=False):
     source_path = input_path('Need for Speed Undercover/GLOBAL/ATTRIBUTES.BIN')
     mw_root = Path(os.environ.get('NFS_GAME', ROOT.parent / 'Need For Speed Most Wanted Black Edition'))
     donor_path = mw_root / 'GLOBAL/attributes.bin'
@@ -288,13 +337,16 @@ def main(donor_only=False, linear_control=False):
         lib.car_performance_clamp_top_speed.restype = ct.c_float
         lib.car_performance_torque.argtypes = [ct.POINTER(Record), ct.c_void_p, ct.c_float,
                                                ct.POINTER(ct.c_float)]
+        lib.car_performance_brakes.argtypes = [ct.POINTER(Record), ct.c_float, ct.POINTER(ct.c_float),
+                                               ct.POINTER(ct.c_float)]
         hook = torque_hook_library(work)
         siblings = {'DOD_VIP_SRT_08', 'FOR_SHL_GT_08', 'FOR_SHL_TER_08',
                     'LAM_GAL_560_09', 'LEX_IS_F_08', 'MER_SLR_722_07', 'LAM_GAL_SUP_08'}
         assert {r['origin']['folder'] for r in rows} & car_performance.SIBLINGS.keys() == siblings
         on, off, wrong, production, overridden = [], [], [], [], []
         sample_worst = worst = points = 0
-        discarded, alias_discarded = [0]*5, [0]*5
+        nonconstant, alias_nonconstant = [0]*5, [0]*5
+        brake_samples, brake_errors = [], []
         for row in rows:
             car, donor = row['origin']['folder'], row['donors']['model']
             record = Record()
@@ -305,16 +357,19 @@ def main(donor_only=False, linear_control=False):
                     handle.flush()
                     assert lib.car_performance_read(handle.fileno(), hash32(car.lower()),
                                                     hash32(donor.lower()), ct.byref(record)) == 0, car
-                assert record.version == 4 and 392 <= len(output) <= 452
+                assert record.version == 5 and all(curve.count >= 2 for curve in record.brakes)
+                if car == 'AUD_S5_STK_08':
+                    brake_wire_checks(lib, work / 'WIRE.BIN', output,
+                                      hash32(car.lower()), hash32(donor.lower()))
                 record.source = 2
                 sample_error, error, count, dropped = torque_checks(
                     lib, hook, source, native, row, record, linear_control)
                 sample_worst, worst = max(sample_worst, sample_error), max(worst, error)
                 points += count
                 if car == 'LAM_GAL_SUP_08':
-                    alias_discarded = dropped
+                    alias_nonconstant = dropped
                 else:
-                    discarded = [a+b for a, b in zip(discarded, dropped)]
+                    nonconstant = [a+b for a, b in zip(nonconstant, dropped)]
                 actual = uc_attrib.performance(source_bytes, donor_bytes, car, donor)
                 production_record = Record()
                 with (work / 'PRODUCTION.BIN').open('w+b') as handle:
@@ -332,6 +387,16 @@ def main(donor_only=False, linear_control=False):
                     overridden.append(car)
                 else:
                     assert actual == output
+                    samples, errors = brake_checks(lib, source, native, row, production_record, brake_control)
+                    brake_samples.extend(samples)
+                    brake_errors.extend(errors)
+                    assert hook.probe_brake_binding(ct.byref(production_record)) == 1
+                    for disabled in ('off', '0'):
+                        os.environ['NFS_ADDCAR_UC_BRAKES'] = disabled
+                        assert hook.probe_brake_binding(ct.byref(production_record)) == 0
+                    del os.environ['NFS_ADDCAR_UC_BRAKES']
+                    production_record.source = 1
+                    assert hook.probe_brake_binding(ct.byref(production_record)) == 0
             os.environ['NFS_ADDCAR_PERFORMANCE'] = 'off'
             assert not lib.car_performance_enabled()
             source_match, donor_match = compare(lib, source, native, row, record, False)
@@ -346,16 +411,24 @@ def main(donor_only=False, linear_control=False):
             print(f'Production: {len(production)}/14 source matches; {len(overridden)}/7 sibling overrides pinned')
             print(f'Torque: 126 samples max {sample_worst:.9f} lb-ft; '
                   f'{points} off-grid max {worst:.9f} lb-ft')
-            print(f'Discarded nonconstant curves (brakes pairs/ebrake/steering/rate/range): '
-                  f'{discarded}/13 direct; {alias_discarded}/1 alias')
+            print(f'Authored nonconstant curves (brake pairs/ebrake/steering/rate/range): '
+                  f'{nonconstant}/13 direct; {alias_nonconstant}/1 alias')
             assert set(overridden) == siblings
             assert set(production) == {r['origin']['folder'] for r in rows} - siblings
             assert sample_worst <= 0.0001 and worst <= 0.0001 and points == 3585
-            assert discarded == [13, 13, 3, 13, 8] and alias_discarded == [1, 1, 0, 1, 1]
+            assert nonconstant == [13, 13, 3, 13, 8] and alias_nonconstant == [1, 1, 0, 1, 1]
+            assert len(brake_samples) == 56
+            assert hashlib.sha256(','.join(brake_samples).encode()).hexdigest() == (
+                '623efb659e2959bb1c73488e2e6a470bc36c3ac2f29f16852c93d44e5b7915f1')
+            passed = sum(error <= 0.01 for error in brake_errors)
+            print(f'Brake table: {passed}/56 within 0.01 lb-ft; max error {max(brake_errors):.6f} lb-ft')
+            if passed != 56:
+                return 1
         if wrong:
             print('Source mismatch: ' + ', '.join(wrong))
         return int(len(on) != 14 or len(off) != 14)
 
 
 if __name__ == '__main__':
-    raise SystemExit(main('--donor-only' in sys.argv, '--linear-control' in sys.argv))
+    raise SystemExit(main('--donor-only' in sys.argv, '--linear-control' in sys.argv,
+                          '--zero-speed-brakes' in sys.argv))

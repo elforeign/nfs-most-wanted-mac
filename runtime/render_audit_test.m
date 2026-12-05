@@ -75,6 +75,7 @@ id<MTLTexture> surface_target(uint32_t guest, NSUInteger *level, NSUInteger *sli
 }
 @end
 void query_segment(void) { [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0]; }
+void render_tree_batch_flush(void) {}
 static void query_test_ab(void) {}
 
 int mat_glass_uv1(const uint8_t *bytes, uint32_t size, const float **y, uint32_t *matched) {

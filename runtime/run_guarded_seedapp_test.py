@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""No game: BOOT_SEED_APP=<file> puts that file in the scratch profile as app.txt and is not passed to the game.
+"""No game: BOOT_SEED_APP=<file> seeds the selected game's app.txt path, and is not passed to the game.
 
-Proof (fake game, production launcher): ORIGINAL (seed block removed) 2 failures (no app.txt, setting leaks into the game env);
-fixed 0 failures; a missing file exits 2 before any game starts.
+Proof (fake game, production launcher): ORIGINAL Carbon destination 1 failure (missing Carbon/app.txt), fixed 0;
+MW writes the profile-root app.txt; a missing file exits 2 before any game starts.
 """
 import sys
 import tempfile
@@ -19,16 +19,13 @@ def run(root, original):
     if original:
         sh = root / 'runtime/run_guarded.sh'
         text = sh.read_text()
-        b = text.index('        BOOT_SEED_APP=*)')
-        e = text.index('continue ;;', b) + len('continue ;;\n')
-        text = text[:b] + text[e:]
-        b = text.index('if [ -n "$seed_app" ]; then')
-        e = text.index('fi\n', b) + 3
-        sh.write_text(text[:b] + text[e:])
+        text = text.replace('seed_app_dest="$diag.user/Carbon/app.txt"', 'seed_app_dest="$diag.user/app.txt"')
+        sh.write_text(text)
     seed = root / 'seed_app.txt'
     seed.write_text(SEED)
-    rc, _, values, capture, log = base.launch(root, 'seeded', args=['BOOT_SEED_APP=' + str(seed)])
-    app = Path(str(root / 'seeded') + '.user/app.txt')
+    rc, _, values, capture, log = base.launch(root, 'seeded', args=['BOOT_SEED_APP=' + str(seed)],
+                                               inherited={'NFS_GAME': '/game/NFS Carbon'})
+    app = Path(str(root / 'seeded') + '.user/Carbon/app.txt')
     failures = (not app.exists() or app.read_text() != SEED) + ('BOOT_SEED_APP' in values)
     return failures, rc, log
 
@@ -47,9 +44,15 @@ def main():
         root = Path(t)
         old, _, _ = run(root / 'old', True)
         new, rc, log = run(root / 'new', False)
-        assert old == 2 and new == 0 and rc == 0, (old, new, rc, log)
+        assert old == 1 and new == 0 and rc == 0, (old, new, rc, log)
+        mw_root = root / 'mw'
+        base.setup(mw_root)
+        seed = mw_root / 'seed_app.txt'; seed.write_text(SEED)
+        rc, _, _, _, log = base.launch(mw_root, 'seeded', args=['BOOT_SEED_APP=' + str(seed)], carbon=False)
+        mw_app = Path(str(mw_root / 'seeded') + '.user/app.txt')
+        assert rc == 0 and mw_app.read_text() == SEED and not (mw_app.parent / 'Carbon/app.txt').exists(), log
         missing(root / 'miss')
-    print(f'ORIGINAL: {old}/2 failures; fixed: {new}/2; missing file exit 2\nrun_guarded_seedapp_test PASS')
+    print(f'ORIGINAL: {old}/1 Carbon-path failure; fixed: {new}/1; MW root path PASS; missing file exit 2\nrun_guarded_seedapp_test PASS')
 
 
 if __name__ == '__main__':

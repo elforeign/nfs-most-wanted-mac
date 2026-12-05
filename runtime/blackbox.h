@@ -67,6 +67,15 @@ void blackbox_input(uint64_t frame, uint64_t now);
 void blackbox_game_frame(uint64_t frame, uint32_t flow, const BlackboxTiming *timing);
 void blackbox_menu(int open);
 void blackbox_menu_at(int open, uint64_t now);
+typedef struct {
+    struct BlackboxSnapshot *snapshot;
+    uint64_t now, last_ns, losses;
+    int enabled;
+} BlackboxExport;
+/* Retain the trigger-time history for formatting after the caller releases the guest lock. */
+BlackboxExport blackbox_export_capture(BlackboxTrigger trigger, uint64_t now);
+void blackbox_export_dump(FILE *f, const BlackboxExport *history, BlackboxTrigger trigger);
+void blackbox_export_release(BlackboxExport *history);
 void blackbox_export(FILE *f, BlackboxTrigger trigger);
 void blackbox_export_at(FILE *f, BlackboxTrigger trigger, uint64_t now);
 void blackbox_summary(FILE *f, BlackboxTrigger trigger);

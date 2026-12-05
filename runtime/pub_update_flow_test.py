@@ -407,24 +407,27 @@ def bridge_cases(root):
     """Run the retained preparation bridge, with a stub offline build protocol."""
     script = bridge_script()
     compile(script, 'prepare.py', 'exec')
-    for mode in ('good', 'failed', 'checksum'):
+    for mode in ('good', 'combined', 'failed', 'checksum'):
         job = root / mode; (job / 'source/tools/setup_kit').mkdir(parents=True)
         (job / 'python/bin').mkdir(parents=True)
         package = job / 'source/tools/setup_kit'
         (package / '__init__.py').touch()
-        (package / 'backend.py').write_text('import json\nfrom pathlib import Path\ndef main(args):\n'
+        (package / 'backend.py').write_text('import json, os\nfrom pathlib import Path\ndef main(args):\n'
             '    assert "--stage-only" in args and "--build" not in args\n'
+            f'    assert ("--world" in args) == {mode == "combined"}\n'
+            '    if "--world" in args: assert Path(os.environ["NFSMW_SETUP_DATA"]) == Path(args[args.index("--stage")+1]).parent\n'
             '    print(json.dumps(dict(ev="stage", title="Building audio")))\n'
             '    stage=Path(args[args.index("--stage")+1]); stage.mkdir()\n'
             '    (stage/"ready.json").write_text("{}")\n'
             + ('    print(json.dumps(dict(ev="error", msg="SHA256 checksum mismatch", fix="Retry")))\n    return 1\n' if mode == 'checksum' else '    return '+('1' if mode == 'failed' else '0')+'\n'))
         (package / 'apply.py').write_text('def publish_ready(ready, profile, destination):\n    (profile/".update-ready.json").write_text("published")\n')
-        profile = job / 'profile'; profile.mkdir()
+        profile = job / ('Combined' if mode == 'combined' else 'profile'); profile.mkdir()
         result = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(job), '--retained', str(profile), str(job/'app')], capture_output=True, text=True)
         value = json.loads((job / 'progress.json').read_text())
-        assert (result.returncode == 0) == (mode == 'good'), result.stderr
-        assert (value['state'] == 'ready') == (mode == 'good'), value
-        assert (profile / '.update-ready.json').exists() == (mode == 'good')
+        succeeds = mode in ('good', 'combined')
+        assert (result.returncode == 0) == succeeds, result.stderr
+        assert (value['state'] == 'ready') == succeeds, value
+        assert (profile / '.update-ready.json').exists() == succeeds
     # A helper failure must prevent executing any released Python, even when
     # it leaves a misleading verified receipt. The broken supervisor executes it.
     source = (ROOT/'pub_update.m').read_text()
@@ -434,7 +437,7 @@ def bridge_cases(root):
     assert before in source
     for broken in (False, True):
         native = root/('broken.m' if broken else 'good.m')
-        native.write_text(source.replace(before, 'if (YES)', 1).replace('ok = PUAdmit(job, delivery[1], delivery[2], delivery[3]);', 'ok = YES;', 1) if broken else source)
+        native.write_text(source.replace(before, 'if (YES)', 1).replace('const char *error = PUAdmit(job, delivery[1], delivery[2], delivery[3]);', 'const char *error = NULL;', 1) if broken else source)
         preparer = root/('broken-preparer' if broken else 'preparer')
         run(['clang', '-fobjc-arc', '-Wno-unused-function', '-I', ROOT, '-DPUB_UPDATE_WORKER=1', native, '-framework', 'Cocoa', '-framework', 'Security', '-o', preparer])
         for reason in ('helper failed', 'SHA256 checksum mismatch') + (() if broken else ('verified',)):
@@ -465,12 +468,12 @@ def signed_worker_cases(root):
     root.mkdir()
     headers = PROOF['fixture_headers'](root)
     source = (ROOT/'pub_update.m').read_text().replace('"pub_update_manifest.h"', '"fixture-headers/pub_update_manifest.h"')
-    gate = 'ok = PUAdmit(job, delivery[1], delivery[2], delivery[3]);'
+    gate = 'const char *error = PUAdmit(job, delivery[1], delivery[2], delivery[3]);'
     assert source.count(gate) == 1
     for product in ('mw', 'carbon'):
         setup_name = 'NFS Carbon Native Setup.app' if product == 'carbon' else 'NFS Most Wanted Native Setup.app'
         for broken in (True, False):
-            path=root/'preparer.m'; path.write_text(source.replace(gate, 'ok = YES;', 1) if broken else source)
+            path=root/'preparer.m'; path.write_text(source.replace(gate, 'const char *error = NULL;', 1) if broken else source)
             exe=root/'preparer'
             run(['clang', '-fobjc-arc', '-Wno-deprecated-declarations', '-Wno-unused-function', '-I', ROOT,
                  *(['-DNFS_GAME=2'] if product == 'carbon' else []), '-DPUB_UPDATE_WORKER=1', path,
@@ -506,7 +509,7 @@ def signed_launch_cases(root):
     headers=PROOF['fixture_headers'](root)
     digest_tree=runpy.run_path(str(ROOT.parent/'tools/setup_kit/install.py'))['digest_tree']
     source=(ROOT/'pub_update_launch.m').read_text().replace('"pub_update_manifest.h"', '"fixture-headers/pub_update_manifest.h"')
-    source=source.replace('if (![NSBundle.mainBundle.bundleIdentifier isEqual:PublicBundleID]) return;', '')
+    source=source.replace('if (![NSBundle.mainBundle.bundleIdentifier isEqual:PublicBundleID] && !CombinedApp()) return;', '')
     source=source.replace('CanonicalPath(NSBundle.mainBundle.bundlePath)', 'CanonicalPath([NSString stringWithUTF8String:getenv("FIXTURE_DEST")])')
     source=source.replace('NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]', '@"4.0.0"')
     a=source.index('static void UpdateError('); b=source.index('static void InterruptedInstall(', a)
@@ -536,8 +539,10 @@ int main(int argc, char **argv) { @autoreleasepool {
             run(['clang','-fobjc-arc','-Wno-deprecated-declarations','-I',ROOT,
                  *(['-DNFS_GAME=2'] if product=='carbon' else []),path,
                  '-framework','Cocoa','-framework','Security','-o',exe])
-            for case in ('unsigned','partial','dmg','checksum','signature','binding','good','legacy-recovery', *healthy_cases):
+            for case in ('unsigned','partial','dmg','checksum','signature','binding','good','legacy-recovery',
+                         'expired', 'replay', *healthy_cases):
                 work=root/f'{product}-{broken}-{case}'; work.mkdir()
+                home = work / 'home'; home.mkdir()
                 profile=work/'profile'; profile.mkdir()
                 destination=work/'Game.app'; destination.mkdir()
                 job=work/'job'; job.mkdir(mode=0o700)
@@ -561,6 +566,16 @@ int main(int argc, char **argv) { @autoreleasepool {
                 if case=='binding':
                     raw=proof.read_bytes().replace(b'version=4.2.0',b'version=4.3.0')
                     proof.write_bytes(raw); sig.write_bytes(PROOF['sign_bytes'](raw, headers/'key.pem'))
+                if case in ('expired', 'replay'):
+                    fields = b'sequence=4\n' + (b'expires=1\n' if case == 'expired' else b'')
+                    raw = proof.read_bytes() + fields
+                    proof.write_bytes(raw); sig.write_bytes(PROOF['sign_bytes'](raw, headers/'key.pem'))
+                    if case == 'replay':
+                        store = home / 'Library/Application Support/NFSMW-Setup/update-trust'
+                        store.mkdir(parents=True, mode=0o700)
+                        state = store / (product + '.state')
+                        state.write_text(f'NFS-UPDATE-STATE-1\nproduct={product}\nsequence=5\n')
+                        state.chmod(0o600)
                 if case in healthy_cases:
                     healthy = profile / ('.update-healthy-' + product + '.json')
                     version = {'healthy-lower':'4.1.0', 'healthy-padded':'4.2.0.0', 'healthy-higher':'4.3.0'}.get(case, '4.2.0')
@@ -577,7 +592,8 @@ int main(int argc, char **argv) { @autoreleasepool {
                 if case=='legacy-recovery':
                     pending=dict(kind='launch-update-v1',state='moving',job=str(job),tools=tools)
                     (profile/'.install-journal.json').write_text(json.dumps(pending))
-                result=subprocess.run([exe,profile],env=dict(env,FIXTURE_DEST=str(destination)),capture_output=True,text=True,timeout=20)
+                result=subprocess.run([exe,profile],env=dict(env,FIXTURE_DEST=str(destination),
+                    HOME=str(home), CFFIXED_USER_HOME=str(home)),capture_output=True,text=True,timeout=20)
                 assert result.returncode==0,(product,broken,case,result.stderr)
                 accepted = case == 'legacy-recovery' or (
                     (broken == 'signature' or case == 'good' or case in healthy_cases) and
@@ -589,12 +605,71 @@ int main(int argc, char **argv) { @autoreleasepool {
                 assert marker.exists()==accepted,(product,broken,case,result.stderr)
                 if not accepted:
                     assert (staged/'.apply-failed.json').is_file(), (case,result.stderr)
+                    if case in ('expired', 'replay'):
+                        progress = json.loads((job / 'progress.json').read_text())
+                        assert progress['state'] == 'failed' and case in progress['message'].lower(), progress
                 if broken == 'healthy' and case in healthy_refused: floor_bypass += marker.exists()
                 if broken is None and case in healthy_refused: floor_refused += not marker.exists()
                 if broken is None and case in ('good', 'healthy-lower'): floor_allowed += marker.exists()
-    print('Launch signed admission: bypass EXECUTE=12 / intact REFUSE=12; signed EXECUTE=2; legacy recovery EXECUTE=2 (both products)')
+    print('Launch signed admission: bypass EXECUTE=16 / intact REFUSE=16; signed EXECUTE=2; legacy recovery EXECUTE=2 (both products)')
     assert (floor_bypass, floor_refused, floor_allowed) == (18, 18, 4)
     print('Launch healthy floor: removed check EXECUTE=18/18; intact REFUSE=18/18; missing/lower EXECUTE=4/4 (both products)')
+
+
+def combined_signed_launch_cases(root):
+    """Exercise the native Combined admission check without running the game or alerts."""
+    import plistlib
+
+    root.mkdir()
+    headers = PROOF['fixture_headers'](root)
+    source = (ROOT / 'pub_update_launch.m').read_text().replace(
+        '"pub_update_manifest.h"', '"fixture-headers/pub_update_manifest.h"')
+    source += '''
+const char *game_dir;
+int main(int argc, char **argv) { @autoreleasepool {
+    if (argc != 5 || !CombinedApp()) return 2;
+    return ReadyVersionMatches(@(argv[1]), @(argv[2]), @(argv[3]), @(argv[4])) ? 0 : 1;
+} }
+'''
+    name = 'NFS Most Wanted + Carbon Native.app'
+    instance = '9' * 32
+    info = dict(CFBundleShortVersionString='1.0.0', CFBundleIdentifier='io.github.nfs-combined-native-mac',
+                CFBundleExecutable='NFSCombined', CFBundlePackageType='APPL', NFSProfile='Combined', NFSInstanceID=instance)
+    app = root / name
+    exe = app / 'Contents/MacOS/NFSCombined'
+    exe.parent.mkdir(parents=True)
+    plist = app / 'Contents/Info.plist'
+    plist.write_bytes(plistlib.dumps(info))
+    profile = root / 'Combined'
+    profile.mkdir()
+    gate = ' || ![token isEqual:staged[@"NFSInstanceID"]]'
+    assert source.count(gate) == 1
+    for broken in (False, True):
+        src = root / 'fixture.m'
+        src.write_text(source.replace(gate, '') if broken else source)
+        run(['clang', '-fobjc-arc', '-Wno-deprecated-declarations', '-DNFS_GAME=2', '-I', ROOT, src,
+             '-framework', 'Cocoa', '-framework', 'Security', '-o', exe])
+        run(['/usr/bin/codesign', '--force', '--sign', '-', app])
+        for product in ('mw', 'carbon'):
+            job = root / ('broken-' + product if broken else product)
+            staged = job / 'staged' / name / 'Contents'
+            staged.mkdir(parents=True)
+            asset = PROOF['retain_proof'](job, headers, product=product)
+            (job / 'target-version.json').write_text('{"version":"4.2.0"}')
+            ready = job / 'staged/ready.json'
+            ready.write_text(json.dumps(dict(app=name, profile=str(profile), version='1.0.1',
+                                             provenance=dict(setup_product=product))))
+            command = [exe, job, ready, app, profile]
+            for instance_id, expected in ((instance, 0), ('a' * 32, 0 if broken else 1)):
+                (staged / 'Info.plist').write_bytes(plistlib.dumps(
+                    dict(info, CFBundleShortVersionString='1.0.1', NFSInstanceID=instance_id)))
+                result = subprocess.run(command, capture_output=True, timeout=20)
+                assert result.returncode == expected, (product, broken, expected, result.stderr)
+            if not broken:
+                (staged / 'Info.plist').write_bytes(plistlib.dumps(dict(info, CFBundleShortVersionString='1.0.1')))
+                (job / asset).write_bytes(b'substituted disk image')
+                assert subprocess.run(command, capture_output=True, timeout=20).returncode == 1
+    print('Combined native signed admission 2/2; foreign instances 0/2 (guard removed 2/2); image swaps 0/2')
 
 
 def ready_while_playing(root):
@@ -631,7 +706,7 @@ def cancelled_launch(root):
     source=(ROOT/'pub_update_launch.m').read_text()
     a=source.index('static void UpdateError('); b=source.index('static void InterruptedInstall(', a)
     source=source[:a]+'static void UpdateError(NSString *reason) { fprintf(stderr, "UpdateError: %s\\n", reason.UTF8String); exit(99); }\n'+source[b:]
-    source=source.replace('if (![NSBundle.mainBundle.bundleIdentifier isEqual:PublicBundleID]) return;', '')
+    source=source.replace('if (![NSBundle.mainBundle.bundleIdentifier isEqual:PublicBundleID] && !CombinedApp()) return;', '')
     source=source.replace('CanonicalPath(NSBundle.mainBundle.bundlePath)', 'profile')
     main='const char *game_dir; int main(int argc, char **argv) { @autoreleasepool { const char *profile=argv[1]; argc=1; pub_update_launch(&argc,&argv,profile); return 0; } }'
     guard=' ||\n                [files fileExistsAtPath:[job stringByAppendingPathComponent:@"cancel"]]'
@@ -654,7 +729,7 @@ def interrupted_setup_launch(root):
     (root / '.install-journal.json').write_text('{"state":"preparing"}')
     (root / '.install-journal.json').chmod(0o600)
     source = (ROOT / 'pub_update_launch.m').read_text()
-    source = source.replace('if (![NSBundle.mainBundle.bundleIdentifier isEqual:PublicBundleID]) return;', '')
+    source = source.replace('if (![NSBundle.mainBundle.bundleIdentifier isEqual:PublicBundleID] && !CombinedApp()) return;', '')
     source = source.replace('[NSApplication sharedApplication];', '')
     source = source.replace('NSAlert *alert = [NSAlert new];', 'FixtureAlert *alert = [FixtureAlert new];')
     source = source.replace('static void UpdateError(', '''
@@ -671,7 +746,10 @@ static void UpdateError(''')
     start = source.index('static NSURL *RecoverySetupURL(')
     end = source.index('@interface FixtureAlert', start)
     source = source[:start] + '''
-static NSURL *RecoverySetupURL(void) { return [NSURL fileURLWithPath:@"/fixture/Setup.app"]; }
+static NSURL *RecoverySetupURL(NSString *bundleID, NSString *bundleName) {
+    (void)bundleID; (void)bundleName;
+    return [NSURL fileURLWithPath:@"/fixture/Setup.app"];
+}
 ''' + source[end:]
     source = source.replace('@"/usr/bin/open"', '@"/bin/echo"')
     source += '''
@@ -839,6 +917,8 @@ def carbon_selection():
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        # Native admission keeps per-product trust state under the user's Application Support folder.
+        os.environ.update(HOME=str(root/'home'), CFFIXED_USER_HOME=str(root/'home'))
         good = root/'good'; good.mkdir()
         result = checks(native_flow(good))
         assert all(result.values()), result
@@ -851,6 +931,7 @@ def main():
         bridge_cases(bridge)
         signed_worker_cases(root/"signed-preparation")
         signed_launch_cases(root/"signed-launch")
+        combined_signed_launch_cases(root/"combined-signed-launch")
         ready_while_playing(root/"locked-profile")
         cancelled_launch(root/"cancelled-launch")
         interrupted_setup_launch(root/"interrupted-setup")

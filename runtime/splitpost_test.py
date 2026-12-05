@@ -76,6 +76,9 @@ static inline float F32(uint32_t a){return MF32(a);}
 static inline void put_float(uint32_t a,float f){MF32(a)=f;}
 static X360PostParams params[2];
 static X360PostView contexts[2];
+void render_mw_lamp_pools(uint32_t texture,uint32_t platform,const X360PostView *view) {
+    (void)texture;(void)platform;(void)view;
+}
 static uint32_t update_vt[2],update_records[2][6];
 static RainDrop lists[2][64];
 static float readings[2]={.1f,.8f};

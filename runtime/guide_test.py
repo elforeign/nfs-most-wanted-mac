@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guide loader, CoreText layout, shortcut and real F10 input/pause tests (no GPU/game).
+"""Guide loader, layout, 4K composition and F10 input/pause tests (no GPU/game).
 
 Licences: wrong document 1917/4; omitted row 1917/9; good 1917/0.
 Proof (checks/failures): good 1917/0. Broken production source controls:
@@ -11,6 +11,7 @@ old step 1917/6; modified release 1917/1; wheel 1917/2; page/repeat 1917/4.
 31 controls rejected; replay key/pad/focus/disconnect: 1917 checks, 8/5/4/2 failures. Large panel 1960x1280; body 10, step 14; 28 lines
 versus 14 in each previous layout, for both Guide and What to test.
 Streaming input adds 10 checks: good 1921/0; repeat/editor-pad/close faults have 6/1/1 failures (1921 checks).
+4K composition: good 1961/0; old cap 1961/10, unclipped 1961/5, ignored End 1961/10.
 Each control changes code in a scratch copy; a nonzero test exit is required.
 """
 import os
@@ -49,6 +50,7 @@ MUTATIONS = {
     'pause': ('portmenu.m', 'return is_open && portmenu_racing();', 'return 0;'),
     'opening': ('portmenu.m', 'if (trig) { last_phys = phys; return ~0u; }', 'if (trig && 0) { last_phys = phys; return ~0u; }'),
     'scale': ('guide.m', 'return active ? 2 : 1;', 'return 1;'),
+    'end': ('portmenu.m', 'case 0x23: guide_command(GUIDE_END); break;', 'case 0x23: break;'),
     'old_fonts': ('guide.m', 'NSDictionary *normal=attributes(heading==1 ? 14 : heading==2 ? 12 : 10', 'NSDictionary *normal=attributes(heading==1 ? 28 : heading==2 ? 24 : 20'),
     'old_step': ('guide.m', 'fmax(14,ceil(ascent+descent+2))', 'fmax(28,ceil(ascent+descent+4))'),
     'modified_release': ('guide.m', 'r.hide |= s->modified;', 'r.hide |= 0;'),
@@ -98,8 +100,16 @@ def build_and_run(base, name, mutation=None):
     checks, failures = map(int, counts.groups())
     print(f'{name}: {checks} checks, {failures} failures')
     PROOF.append(f'{name}: {checks} checks, {failures} failures')
+    raster = [line for line in result.stdout.splitlines() if line.startswith('guide 4K ')]
+    if name in {'good', 'scale', 'clip', 'end'}:
+        for line in raster:
+            print(line)
+            PROOF.append(line)
     if mutation:
         assert result.returncode != 0 and failures > 0, name + ' mutation escaped detection'
+        if name == 'scale':
+            assert any(line.startswith('guide 4K 2x panel=') and line.endswith('expected bounds mismatch')
+                       for line in raster), 'old scale cap passed the 2x raster bounds check'
     else:
         assert result.returncode == 0 and failures == 0, result.stderr[-5000:]
 

@@ -1,7 +1,9 @@
 // Metal fixture: analytic plane/sphere normals; every min/max level (odd sizes);
 // Shipping MSAA resolve + four-tap AO encoders versus the pinned original.
+// 8x8 attachment writes (AO only / explicit / expired): 0/3/0.
+// Forced eager: 3/3/3 and 4 failures. The explicit chain is checked to 1x1.
 // Production graph hook vs pinned pre-graph main: 108 cases (SP/P0/P1;
-// RGBA/BGRA/HDR; x1/x2/x4/x8; AO/full/half smoke), 0 unequal stored codes.
+// RGBA/BGRA/HDR; x1/x2/x4/x8; AO/full/half smoke), 0 unequal AO or scene codes.
 // Omitted dispatch: 4,893,908 unequal codes / 176 failures; fixed: 0 / 0.
 // Registered normals/minmax with AO Off: old request path 42 checks / 13
 // failures, 0/6 ready; fixed 60 / 0, 6/6 ready. Empty/default-Off/mirror paths:
@@ -9,8 +11,8 @@
 // Limits: normal vector error <=0.04 (sphere finite differences), plane <=0.001;
 // pyramid relative error <=2e-5; AO/SDR <=1e-4. Stored HDR <=one half-float code
 // step, with AO checked before quantization (a rounding boundary may amplify it).
-// Measured: production 14,960,067 checks / 0 failures; 10,410 normals, plane max
-// 0.0000308623, sphere max 0.0351433; 1,138 min/max pairs, relative max 1.1058e-7.
+// Measured: production 14,960,659 checks / 0 failures; 10,410 normals, plane max
+// 0.0000308623, sphere max 0.0351433; 1,159 min/max pairs, relative max 1.1058e-7.
 // 10,084,488 AO/depth/colour samples: AO max 7.6294e-6; HDR differs in 24
 // samples by one code step (max 0.001953125 at scene red 2.5). Alpha exact.
 // SP/P0/P1 darkened pixels: SDR 3,814/3,860/5,921; HDR 9,166/9,255/9,386.
@@ -18,11 +20,13 @@
 // updated entry point 36/36 and 8/8 => 0. Original SP binding: 2/18 failures
 // vs 0/18 fixed, replacing only the live IPlayer with a stable camera/view.
 // Flipped normals: 967,424 failures, plane error 2.00000024, AO max 0.242798,
-// colour max 0.201172. Skipped L1: 315 failures, pyramid relative
-// error 8.47289944 (production 1.1058e-7). No resize reset: 4/58 lifetime failures
+// colour max 0.201172. Skipped L1: 321 failures, pyramid relative
+// error 8.47289944 (production 1.1058e-7). No resize reset: 4/61 lifetime failures
 // (production 0), held 33x25 instead of required 31x23, epoch delta 0 instead of 1.
 // Resets cover resize/MSAA/HDR/camera/player/generation/mode, current-frame cuts,
 // disjoint split rectangles, request expiry, mirror exclusion and same-frame reuse.
+// Joint normals/smoke depth: normals byte-exact, 0/19,641 depth mismatches.
+// Farthest-depth control: 19,640/19,641 mismatches, exit 1 (production exit 0).
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <math.h>
@@ -47,11 +51,13 @@ uint8_t *G;
 int diag_on,gpt_on;
 static int ao_enabled=1;
 int x360_post_ssao_enabled(void) { return ao_enabled; }
+int postfx_look_variant(const char *name) { (void)name;return 0; }
+int postfx_look_listed(const char *name) { return !strcmp(name,"depthpyreager"); }
 // The original bridge called this with zero outside a split-capture scope.
 uint32_t split_capture_player(uint32_t original) { return original; }
 static unsigned production_cases,bridge_cases,player_cases;
 static unsigned hdr_rounding_samples;
-static unsigned graph_cases,graph_mismatches,smoke_applied,smoke_finished;
+static unsigned graph_cases,graph_mismatches,graph_ao_mismatches,smoke_applied,smoke_finished;
 static unsigned graph_sp_cases,graph_split_cases;
 static id<MTLTexture> active_smoke,active_smoke_depth;
 int ssao_cpu_diag;
@@ -280,6 +286,45 @@ static void check_ao(AOPipelines current,AOPipelines reference,const SharedDepth
 - (id)renderCommandEncoderWithDescriptor:(id)d { (void)d;++_calls;return nil; }
 - (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i { (void)t;(void)i;++_calls; }
 @end
+
+@interface DepthPassCount : NSObject
+@property(nonatomic,strong) id<MTLCommandBuffer> buffer;
+@property(nonatomic) unsigned normals, minmax;
+@end
+@implementation DepthPassCount
+- (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)pass {
+    MTLPixelFormat first=pass.colorAttachments[0].texture.pixelFormat;
+    MTLPixelFormat second=pass.colorAttachments[1].texture.pixelFormat;
+    _normals+=first==MTLPixelFormatRGBA32Float;
+    _minmax+=(first==MTLPixelFormatRG32Float)+(second==MTLPixelFormatRG32Float);
+    return [_buffer renderCommandEncoderWithDescriptor:pass];
+}
+@end
+static void check_passes(void) {
+    SharedDepthInput in=input(8,8,50);
+    float *raw=NULL;
+    id<MTLTexture> z=depth_texture(8,8,3,&in,&raw);
+    unsigned writes[3];
+    for (unsigned frame=0;frame<3;++frame,++in.frame) {
+        int requested=frame==1;
+        if (requested) {
+            shared_depth_request(0,in.frame,SHARED_DEPTH_MINMAX);
+            shared_depth_request(0,in.frame,SHARED_DEPTH_NORMALS);
+        }
+        DepthPassCount *counter=[DepthPassCount new];
+        counter.buffer=[queue commandBuffer];
+        const SharedDepthSet *s=shared_depth_prepare(device,(id)counter,0,z,&in,1);
+        complete(counter.buffer);
+        CHECK(s && s->depth_normal);
+        CHECK(counter.normals==1);
+        writes[frame]=counter.minmax;
+        CHECK(writes[frame]==(requested?3u:0u));
+        if (s && requested) check_pyramid(s,&in,raw);
+        if (s && !requested) CHECK(s->levels==0 && !s->minmax[0]);
+    }
+    free(raw);
+    printf("min/max attachment writes: normals-only=%u explicit=%u expired=%u\n",writes[0],writes[1],writes[2]);
+}
 static void check_off(id<MTLTexture> z,SharedDepthInput *in) {
     NoWork *trap=[NoWork new];
     CHECK(shared_depth_prepare((id)trap,(id)trap,0,z,in,0)==NULL);
@@ -291,6 +336,8 @@ static void check_lifetime(id<MTLTexture> z,SharedDepthInput in) {
     CHECK(shared_depth_get(0,in.frame)==s);CHECK(shared_depth_get(0,in.frame+1)==NULL);
     NoWork *trap=[NoWork new];
     CHECK(shared_depth_prepare(device,(id)trap,0,z,&in,1)==s);CHECK(trap.calls==0);
+    shared_depth_request(0,in.frame,SHARED_DEPTH_MINMAX);
+    s=prepare(0,z,&in,1);CHECK(s && s->levels && s->depth_normal==original);
     ++in.frame;prepare(0,z,&in,1);CHECK(shared_depth_get(0,in.frame-1)==NULL);
     CHECK(shared_depth_get(0,in.frame)->depth_normal==original); // no allocations between frames
     ++in.frame;in.params.proj[0]*=1.1f; // normal camera FOV changes reuse spatial storage
@@ -309,10 +356,10 @@ static void check_lifetime(id<MTLTexture> z,SharedDepthInput in) {
         epoch=s->epoch;original=s->depth_normal;
     }
     ++in.frame;check_off(z,&in); // release active storage; Off expires old set
-    shared_depth_request(0,in.frame);s=prepare(0,z,&in,0);CHECK(s->frame==in.frame);
+    shared_depth_request(0,in.frame,SHARED_DEPTH_NORMALS);s=prepare(0,z,&in,0);CHECK(s->frame==in.frame);
     ++in.frame;check_off(z,&in); // request lasts one frame
     CHECK(shared_depth_get(3,in.frame)==NULL);
-    shared_depth_request(3,in.frame); // mirror rejected, even if explicitly requested
+    shared_depth_request(3,in.frame,SHARED_DEPTH_MINMAX); // mirrors reject explicit requests
     CHECK(shared_depth_prepare(device,(id)trap,3,z,&in,1)==NULL);CHECK(trap.calls==0);
     in.width-=2;in.height-=2;in.params.size[0]=1.f/in.width;in.params.size[1]=1.f/in.height;
     ++in.frame;s=prepare(0,z,&in,1);epoch=s->epoch;original=s->depth_normal;
@@ -348,6 +395,8 @@ static void check_split(void) {
     [z replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:raw bytesPerRow:w*4];
     a.params.rect[3]=27.f/h;a.params.bounds[1]=.5f/h;a.params.bounds[3]=26.5f/h;
     b.params.rect[1]=27.f/h;b.params.rect[3]=28.f/h;b.params.bounds[1]=27.5f/h;b.params.bounds[3]=54.5f/h;
+    shared_depth_request(1,a.frame,SHARED_DEPTH_MINMAX);
+    shared_depth_request(2,b.frame,SHARED_DEPTH_MINMAX);
     const SharedDepthSet *sa=prepare(1,z,&a,1),*sb=prepare(2,z,&b,1);
     CHECK(sa->depth_normal!=sb->depth_normal);CHECK(shared_depth_get(0,1000)==NULL);
     float *av=read_texture(sa->minmax[sa->levels-1],2),*bv=read_texture(sb->minmax[sb->levels-1],2);
@@ -368,6 +417,7 @@ static int resolve_magenta;
 static uint8_t enc_resolve[5];
 static uint64_t stat_resolves;
 static void end_pass(void) { CHECK(enc==nil); }
+static void render_flush_frame_clear(void) {} // This fixture has no guest clear calls.
 static void ensure_cmd(void) { if (!cmd) cmd=[queue commandBuffer]; }
 static FILE *dump_file(void) { return NULL; }
 void probe_applied(int p,int applied) { (void)p;(void)applied;CHECK(0); }
@@ -381,6 +431,12 @@ static id<MTLTexture> render_ssao_reference_coverage(void) { CHECK(0);return nil
 static id<MTLTexture> render_ssao_cpu_reference_coverage(void) { CHECK(0);return nil; }
 static id<MTLTexture> render_soft_smoke_layer(void) { return active_smoke; }
 static id<MTLTexture> render_soft_smoke_half_depth(void) { return active_smoke_depth; }
+static id<MTLTexture> render_soft_smoke_late_depth_target(id<MTLTexture> scene,id<MTLTexture> depth) {
+    (void)scene;(void)depth;CHECK(0);return nil;
+}
+static int sign_diag_on;
+static void sign_diag_scene(id<MTLCommandBuffer> cb,id<MTLTexture> scene) { (void)cb;(void)scene;CHECK(0); }
+static void render_soft_smoke_late(id<MTLTexture> scene,int depth_prepared) { if (!scene || depth_prepared) CHECK(0); }
 static void render_soft_smoke_layer_applied(void) { ++smoke_applied; }
 static void render_soft_smoke_late_finish(id<MTLTexture> scene) { CHECK(scene!=nil);++smoke_finished; }
 static void x_contact_shot(id<MTLTexture> t,const char *a,const char *b) { (void)t;(void)a;(void)b;CHECK(0); }
@@ -477,25 +533,62 @@ static void check_bridge(int player_only) {
         epoch=s->epoch;held=s->depth_normal;++bridge_cases;
     }
     ++frame_serial;ao_enabled=0;NoWork *trap=[NoWork new];cmd=(id)trap;
-    render_shared_depth_pre_treatment(scene,z,2,0,NULL,&v,9);
+    render_shared_depth_pre_treatment(scene,z,2,0,NULL,&v,9,nil);
     CHECK(trap.calls==0 && shared_depth_get(2,frame_serial)==NULL);
     cmd=nil;ao_enabled=1;
-    shared_depth_request(2,frame_serial);ao_enabled=0;s=bridge(scene,z,2,0,&v,9);CHECK(s!=NULL);
+    shared_depth_request(2,frame_serial,SHARED_DEPTH_NORMALS);ao_enabled=0;s=bridge(scene,z,2,0,&v,9);CHECK(s!=NULL);
     // Projection invalidation and mirror policy also pass through the bridge.
     ao_enabled=1;MF32(0x21040)=NAN;++frame_serial;cmd=(id)trap;
-    render_shared_depth_pre_treatment(scene,z,2,0,NULL,&v,9);
+    render_shared_depth_pre_treatment(scene,z,2,0,NULL,&v,9,nil);
     CHECK(shared_depth_get(2,frame_serial)==NULL && trap.calls==0);
     v.source_view=0x009197A0u;
-    render_shared_depth_pre_treatment(scene,z,2,0,NULL,&v,9);
+    render_shared_depth_pre_treatment(scene,z,2,0,NULL,&v,9,nil);
     CHECK(trap.calls==0);cmd=nil;
 }
 
-static unsigned input_nodes,input_ready;
+static void check_smoke_depth_fold(void) {
+    live_inputs();
+    frame_serial=4000;
+    const X360PostParams p={.znear=.5f,.zfar=100};
+    const unsigned sizes[][2]={{65,49},{384,196}};
+    for(unsigned i=0;i<sizeof sizes/sizeof *sizes;++i){
+        unsigned w=sizes[i][0],h=sizes[i][1],hw=(w+1)/2,hh=(h+1)/2;
+        SharedDepthInput in=input(w,h,++frame_serial);
+        float *raw=NULL;
+        id<MTLTexture> z=depth_texture(w,h,3,&in,&raw);
+        id<MTLTexture> scene=tex(MTLPixelFormatRGBA8Unorm,w,h,0);
+        id<MTLTexture> smoke=tex(MTLPixelFormatDepth32Float,hw,hh,0);
+        cmd=[queue commandBuffer];
+        CHECK(!render_shared_depth_pre_treatment(scene,z,1,0,&p,NULL,0,nil));
+        complete(cmd);
+        float *before=read_texture(shared_depth_get(0,frame_serial)->depth_normal,4);
+        ++frame_serial;
+        cmd=[queue commandBuffer];
+        CHECK(render_shared_depth_pre_treatment(scene,z,1,0,&p,NULL,0,smoke));
+        complete(cmd);cmd=nil;
+        float *after=read_texture(shared_depth_get(0,frame_serial)->depth_normal,4);
+        float *actual=read_texture(smoke,1);
+        unsigned mismatches=0;
+        for(unsigned y=0;y<hh;++y) for(unsigned x=0;x<hw;++x){
+            unsigned x1=MIN(2*x+1,w-1),y1=MIN(2*y+1,h-1);
+            float min_depth=fminf(fminf(raw[2*y*w+2*x],raw[2*y*w+x1]),fminf(raw[y1*w+2*x],raw[y1*w+x1]));
+            mismatches+=actual[y*hw+x]!=min_depth;
+        }
+        CHECK(!memcmp(before,after,hw*hh*4*sizeof(float)));
+        CHECK(mismatches==0);
+        printf("smoke depth fold: %u samples mismatches=%u failures=%u\n",hw*hh,mismatches,failures);
+        free(actual);free(before);free(after);free(raw);
+    }
+}
+
+static unsigned input_nodes,input_ready,expected_levels;
 static id<MTLTexture> needs_geometry(id<MTLTexture> scene,const PreTreatmentFrame *frame) {
     ++input_nodes;
     const SharedDepthSet *s=frame->geometry;
-    CHECK(s && s->depth_normal && s->levels && s->minmax[0] && s->frame==frame_serial);
-    if (s && s->depth_normal && s->levels && s->minmax[0] && s->frame==frame_serial) ++input_ready;
+    int ready=s && s->depth_normal && s->frame==frame_serial && s->levels==expected_levels &&
+        (s->minmax[0]!=nil)==(expected_levels!=0);
+    CHECK(ready);
+    input_ready+=ready;
     return scene;
 }
 static void check_graph_inputs(void) {
@@ -519,6 +612,7 @@ static void check_graph_inputs(void) {
     RenderTex depth={.tex=depth_texture(65,49,0,&in,NULL)};
     id<MTLTexture> scene=tex(MTLPixelFormatRGBA8Unorm,31,23,0);
     for (unsigned kind=0;kind<2;++kind) for (unsigned slot=0;slot<3;++slot) {
+        expected_levels=kind?5:0;
         x_pre_treatment=saved;
         PreTreatmentNode node={.name="spatial consumer",.id=1,.after=1,
             .inputs=POST_BIT(POST_SCENE)|POST_BIT(kind?POST_MINMAX:POST_NORMALS),
@@ -622,13 +716,19 @@ static void check_graph(id<MTLTexture> original,RenderTex *depth,const X360PostP
         // Baseline is the pinned pre-graph main encoder and call order. Each
         // path gets a fresh frame so dispatch must prepare its own geometry.
         ++frame_serial;cmd=[queue commandBuffer];
-        render_shared_depth_pre_treatment(direct,depth->tex,depth->ms?(unsigned)depth->ms.sampleCount:1,hdr,p,view,0);
+        shared_depth_request(view?(view->source_view==0x009196C0u?2:1):0,frame_serial,SHARED_DEPTH_MINMAX);
+        render_shared_depth_pre_treatment(direct,depth->tex,depth->ms?(unsigned)depth->ms.sampleCount:1,hdr,p,view,0,nil);
         CHECK(x_contact_scene_impl(direct,depth->tex,p,view)==direct);CHECK(xr->ao_ready);
         if (!view) render_soft_smoke_late_finish(direct);
         complete(cmd);cmd=nil;
+        size_t ao_bytes=xr->ao[0].width*xr->ao[0].height*2*sizeof(float);
+        float *direct_ao=read_texture(xr->ao[0],2);
         ++frame_serial;cmd=[queue commandBuffer];
         CHECK(production_pre_treatment(through,depth,hdr,p,view,0)==through);CHECK(xr->ao_ready);
         complete(cmd);cmd=nil;
+        float *graph_ao=read_texture(xr->ao[0],2);
+        int ao_differs=memcmp(direct_ao,graph_ao,ao_bytes)!=0;
+        CHECK(!ao_differs);graph_ao_mismatches+=ao_differs;free(direct_ao);free(graph_ao);
         CHECK(smoke_applied==(!view&&smoke?2u:0));CHECK(smoke_finished==(view?0u:2u));
         float *a=read_texture(direct,4),*b=read_texture(through,4);unsigned differences=0;
         // Readback expands finite stored half/UNORM codes losslessly. memcmp also
@@ -666,7 +766,7 @@ static void check_production(AOPipelines reference) {
                 .depth={0,offset,w,h}};
             const X360PostView *view=slot?&v:NULL;
             const X360PostParams p={.znear=.5f,.zfar=100};
-            cmd=[queue commandBuffer];render_shared_depth_pre_treatment(scene,depth.tex,samples,hdr,&p,view,0);
+            cmd=[queue commandBuffer];render_shared_depth_pre_treatment(scene,depth.tex,samples,hdr,&p,view,0,nil);
             complete(cmd);cmd=nil;
             const SharedDepthSet *s=shared_depth_get(slot,frame_serial);CHECK(s!=NULL);if (!s) continue;
             coverage=tex(MTLPixelFormatR8Unorm,hw,hh,1);uint8_t mask[hw*hh];
@@ -694,7 +794,8 @@ static void check_production(AOPipelines reference) {
 static void check_production_coverage(void) {
     CHECK(production_cases==36); // SP/P0/P1, x1/x2/x4/x8, RGBA/BGRA/HDR
     if (production_cases==36) CHECK(graph_cases==108 && graph_sp_cases==36 && graph_split_cases==72 && graph_mismatches==0);
-    printf("pre-treatment AO/smoke parity: cases=%u SP=%u split=%u expanded_code_mismatches=%u\n",graph_cases,graph_sp_cases,graph_split_cases,graph_mismatches);
+    printf("pre-treatment AO/smoke parity: cases=%u SP=%u split=%u AO_mismatched_cases=%u expanded_code_mismatches=%u\n",
+        graph_cases,graph_sp_cases,graph_split_cases,graph_ao_mismatches,graph_mismatches);
     CHECK(bridge_cases==8); // live camera/MSAA/HDR/FOV/mode/generation/split inputs
 }
 int main(int argc,char **argv) {
@@ -704,6 +805,16 @@ int main(int argc,char **argv) {
         if (argc==2 && !strcmp(argv[1],"--graph-inputs")) {
             check_graph_inputs();
             printf("shared_depth graph inputs: checks=%u failures=%u\n",checks,failures);
+            return failures?1:0;
+        }
+        if (argc==2 && !strcmp(argv[1],"--smoke-fold")) {
+            check_smoke_depth_fold();
+            return failures?1:0;
+        }
+        if (argc==2 && !strcmp(argv[1],"--eager-passes")) {
+            diag_on=1;
+            check_passes();
+            printf("shared_depth eager: checks=%u failures=%u\n",checks,failures);
             return failures?1:0;
         }
         if (argc==2 && (!strcmp(argv[1],"--bridge") || !strcmp(argv[1],"--player"))) {
@@ -725,10 +836,11 @@ int main(int argc,char **argv) {
             return failures?1:0;
         }
         SharedDepthInput in=input(65,49,1);id<MTLTexture> z=nil;
-        check_off(nil,&in);
+        check_off(nil,&in);check_passes();
         for (int shape=0;shape<4;++shape) {
             in=input(shape==1?513:65,shape==1?385:49,in.frame+1);
             float *raw=NULL;z=depth_texture(in.width,in.height,shape,&in,&raw);
+            if (shape==3) shared_depth_request(0,in.frame,SHARED_DEPTH_MINMAX);
             const SharedDepthSet *set=prepare(0,z,&in,1);
             if (shape<2) check_normals(set,&in,raw,shape);
             if (shape==3) {
@@ -741,14 +853,16 @@ int main(int argc,char **argv) {
                     rp.colorAttachments[0].storeAction=MTLStoreActionStore;rp.colorAttachments[0].clearColor=MTLClearColorMake(-7,-9,0,0);
                     id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:rp];[e endEncoding];
                 }
-                complete(cb);++in.frame;set=prepare(0,z,&in,1);check_pyramid(set,&in,raw);
+                complete(cb);++in.frame;
+                shared_depth_request(0,in.frame,SHARED_DEPTH_MINMAX);
+                set=prepare(0,z,&in,1);check_pyramid(set,&in,raw);
             }
             if (shape<3) check_ao(current,reference,set,&in,z);
             free(raw);
         }
         CHECK(normal_samples>500);CHECK(pyramid_samples>1000);CHECK(ao_samples>50000);CHECK(ao_peak>.01f);
         ++in.frame;check_lifetime(z,in);check_cut();check_split();check_bridge(0);check_graph_inputs();check_production(reference);
-        check_production_coverage();CHECK(player_cases==1);
+        check_production_coverage();CHECK(player_cases==1);check_smoke_depth_fold();
         printf("shared_depth: checks=%u failures=%u normals=%u plane=%.9g sphere=%.9g pyramid=%u rel=%.9g AO=%u max=%.9g colour=%.9g peak=%.9g hdr_rounding=%u\n",
             checks,failures,normal_samples,plane_error,sphere_error,pyramid_samples,pyramid_error,ao_samples,ao_error,colour_error,ao_peak,hdr_rounding_samples);
         return failures?1:0;

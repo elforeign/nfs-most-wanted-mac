@@ -4,32 +4,23 @@
 // then apply the existing 0.75 gain and 0.8 total luminance ceiling.
 // Lamp positions and mesh vertices share the rig's car-local space.
 #include "host.h"
-#include "auxlights.h"
+#include "night_lamps.h"
 #include "car_locallight.h"
 #include "daynight.h"
+#include "daynight_lamps.h"
+#include "headlights.h"
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#ifndef X360LC_09C0DE10_C255
-#if __has_include("gen/x360_shader_lits.inc")
-#include "gen/x360_shader_lits.inc"   // the scenery light shader's constants, from the player's files
-#endif
-#endif
-
-unsigned materials_aux_serial(void);
-int materials_aux_section(unsigned slot, uint32_t *id, uint32_t *instances, uint32_t *count);
-
-typedef struct { float position[3], radius, rgb[3], gain, soft; } Lamp;   // falloff gain / (2 d2 + soft)
-static Lamp *lamps;
-static unsigned lamp_count, lamp_room, misplaced, serial_seen, street_count;
-static uint32_t packs_seen;
-
-#define FLARE_PACKS 0x0091757Cu   // list of loaded flare packs (LoaderLights 00501A10 links, 00501BF0 unlinks)
-#define STREET_RADIUS 22.f
-static const float street_rgb[3] = {182 / 255.f, 215 / 255.f, 240 / 255.f};
+#include <strings.h>
 int car_locallight_on;
-static int built;
+int car_lamp_reflections_on;
+
+int postfx_look_variant(const char *);
+int car_lamp_reflections_active(void) {
+    return car_lamp_reflections_on && !(diag_on && postfx_look_variant("lampreflold"));
+}
 
 uint64_t diag_current_frame(void);
 void car_locallight_diag(unsigned entry, int work) {
@@ -56,149 +47,63 @@ void car_locallight_diag(unsigned entry, int work) {
 
 static float luma(const float *c) { return .2126f * c[0] + .7152f * c[1] + .0722f * c[2]; }
 
-static void add(const Lamp *lamp) {
-    // The same world light is listed by every scenery instance it lights: keep one of each.
-    for (unsigned k = 0; k < lamp_count; ++k) {
-        const Lamp *o = &lamps[k];
-        if (fabsf(o->position[0] - lamp->position[0]) < .05f && fabsf(o->position[1] - lamp->position[1]) < .05f &&
-            fabsf(o->position[2] - lamp->position[2]) < .05f && o->radius == lamp->radius &&
-            o->gain == lamp->gain && o->soft == lamp->soft && !memcmp(o->rgb, lamp->rgb, sizeof o->rgb)) return;
-    }
-    if (lamp_count == lamp_room) {
-        Lamp *grown = realloc(lamps, (lamp_room ? lamp_room * 2 : 256) * sizeof *lamps);
-        if (!grown) return;
-        lamps = grown;
-        lamp_room = lamp_room ? lamp_room * 2 : 256;
-    }
-    lamps[lamp_count++] = *lamp;
-}
-
-// One 64-byte scenery instance: bounds +0, flags +0x18, position +0x20, 3x3 basis (int16 / 8192) +0x2c; flag
-// 0x200 = no transform (SceneryInstance::GetMatrix 006BEEB0, as materials.m reads it for the scenery draw).
-static void instance_lights(uint32_t id, uint32_t instance) {
-    const AuxLightContext *context = auxlights_find(id, G + instance);
-    if (!context) return;
-    float m[4][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0, 0, 0}}, bounds[6];
-    if (!(M32(instance + 0x18) & 0x200)) {
-        int16_t basis[9];
-        memcpy(basis, G + instance + 0x2c, sizeof basis);
-        for (int r = 0; r < 3; ++r) for (int k = 0; k < 3; ++k) m[r][k] = basis[r * 3 + k] / 8192.f;
-        memcpy(m[3], G + instance + 0x20, 12);
-    }
-    memcpy(bounds, G + instance, sizeof bounds);
-    // The shader weights a light's green and blue by its constant's x and y (red by 1).
-    static float tint[3] = {1, 1, 1};
-    static int tint_read;
-    if (!tint_read) {
-        tint_read = 1;
-#ifdef X360LC_09C0DE10_C255
-        float g, b;
-        if (sscanf(X360LC_09C0DE10_C255, "float4(%f,%f", &g, &b) == 2 && g >= 0 && g <= 1 && b >= 0 && b <= 1) {
-            tint[1] = g;
-            tint[2] = b;
-        }
-#endif
-    }
-    for (unsigned j = 0; j < context->count; ++j) {
-        const AuxLight *l = &context->lights[j];
-        Lamp lamp = {.radius = l->radius, .rgb = {l->rgb[0] * tint[0], l->rgb[1] * tint[1], l->rgb[2] * tint[2]},
-                     .gain = 3 * context->lights[0].intensity, .soft = l->intensity};
-        int ok = isfinite(lamp.radius) && lamp.radius > 0 && isfinite(lamp.gain) && lamp.gain > 0 &&
-                 isfinite(lamp.soft) && lamp.soft > 0;
-        float gap = 0;
-        for (int k = 0; k < 3; ++k) {
-            lamp.position[k] = m[3][k] + l->position[0] * m[0][k] + l->position[1] * m[1][k] + l->position[2] * m[2][k];
-            ok &= isfinite(lamp.position[k]) && isfinite(lamp.rgb[k]) && lamp.rgb[k] >= 0;
-            float d = fmaxf(bounds[k] - lamp.position[k], fmaxf(0, lamp.position[k] - bounds[k + 3]));
-            gap += d * d;
-        }
-        // A light further than four radii from its own instance is in the wrong space (auxlights_local's bound).
-        if (ok && !(gap <= 16 * lamp.radius * lamp.radius)) { ++misplaced; ok = 0; }
-        if (ok) add(&lamp);
-    }
-}
-
-// Changes whenever a flare pack is linked or unlinked.
-static uint32_t pack_signature(void) {
-    uint32_t signature = 0, n = 0;
-    for (uint32_t pack = M32(FLARE_PACKS); pack && pack != FLARE_PACKS && n < 1024; pack = M32(pack), ++n)
-        signature = signature * 31 + pack;
-    return signature + n;
-}
-
-// Pack header: flare count +0x50, flare list head +0x58; flare: position +0x10, type +0x2c (13 = lamp post).
-static void street_lamps(void) {
-    unsigned packs = 0;
-    for (uint32_t pack = M32(FLARE_PACKS); pack && pack != FLARE_PACKS && packs < 1024; pack = M32(pack), ++packs) {
-        uint32_t head = pack + 0x58, left = M16(pack + 0x50);
-        for (uint32_t flare = M32(head); flare && flare != head && left; flare = M32(flare), --left) {
-            if (M8(flare + 0x2c) != 13) continue;
-            Lamp lamp = {.radius = STREET_RADIUS, .rgb = {street_rgb[0], street_rgb[1], street_rgb[2]}};
-            int ok = 1;
-            for (int k = 0; k < 3; ++k) ok &= isfinite(lamp.position[k] = MF32(flare + 0x10 + 4 * k));
-            if (!ok) continue;
-            unsigned before = lamp_count;
-            add(&lamp);
-            street_count += lamp_count - before;
-        }
-    }
-}
-
-static void refresh(void) {
-    if (diag_on) car_locallight_diag(CAR_LOCAL_REFRESH, car_locallight_on);
-    if (!car_locallight_on) return;
-    uint32_t packs = pack_signature();
-    if (built && serial_seen == materials_aux_serial() && packs_seen == packs) return;
-    serial_seen = materials_aux_serial();
-    packs_seen = packs;
-    built = 1;
-    lamp_count = misplaced = street_count = 0;
-    unsigned sections = 0;
-    for (unsigned slot = 0; slot < 1024; ++slot) {
-        uint32_t id, instances, count;
-        if (!auxlights_enabled() || !materials_aux_section(slot, &id, &instances, &count) || count > 65536) continue;
-        ++sections;
-        for (uint32_t i = 0; i < count; ++i) instance_lights(id, instances + i * 64);
-    }
-    street_lamps();
-    static unsigned reported = UINT32_MAX;
-    if (diag_on && lamp_count != reported)
-        diag_event("car_locallight: sections=%u lamps=%u street=%u misplaced=%u", sections, reported = lamp_count,
-                   street_count, misplaced);
-}
-
-void car_locallight_gather(const float position[3], const float (*rows)[3], CarLocalLight *out) {
+static void gather(const float position[3], const float (*rows)[3], float pool_scale, CarLocalLight *out) {
     if (!car_locallight_on) return;
     memset(out, 0, sizeof *out);
-    refresh();
+    out->pool_scale = pool_scale;
+    if (diag_on) car_locallight_diag(CAR_LOCAL_REFRESH, 1);
+    unsigned lamp_count;
+    const NightLamp *lamps = night_lamps_current(&lamp_count);
     float total = 0;
     for (unsigned i = 0; i < lamp_count; ++i) {
-        const Lamp *l = &lamps[i];
+        const NightLamp *l = &lamps[i];
         float d[3], d2 = 0;
         for (int k = 0; k < 3; ++k) { d[k] = l->position[k] - position[k]; d2 += d[k] * d[k]; }
-        if (!(d2 < l->radius * l->radius)) continue;
+        float radius2 = l->radius * l->radius;
+        if (!(d2 < radius2)) continue;
         // Stable scenery-list order at the cap; distance ordering would swap
         // lights at midpoints. Each retained light fades to zero at its radius.
         if (out->lamps == CAR_LOCAL_LIGHT_MAX) continue;
-        float w = (l->gain > 0 ? l->gain / (2 * d2 + l->soft) : 1) * (1 - d2 / (l->radius * l->radius));
         float distance = sqrtf(d2);
         if (!out->lamps || distance < out->nearest) out->nearest = distance;
         CarLocalLamp *lamp = &out->lights[out->lamps++];
         for (int k = 0; k < 3; ++k) {
             lamp->position[k] = rows ? d[0] * rows[k][0] + d[1] * rows[k][1] + d[2] * rows[k][2] : d[k];
-            lamp->rgb[k] = l->rgb[k] * w;
             lamp->world[k] = l->position[k];
         }
+        if (pool_scale > 0) {
+            lamp->pool.numerator = luma(l->rgb) * night_lamp_gain(l);
+            lamp->pool.soft = night_lamp_soft(l);
+            lamp->pool.radius2 = radius2;
+            continue;
+        }
+        float w = (l->gain > 0 ? l->gain / (2 * d2 + l->soft) : 1) * (1 - d2 / radius2);
+        for (int k = 0; k < 3; ++k) lamp->rgb[k] = l->rgb[k] * w;
         total += luma(lamp->rgb);
     }
+    if (pool_scale > 0) return;
     float gain = LIGHT_GAIN;
     if (total * gain > TOTAL_LUMINANCE) gain = TOTAL_LUMINANCE / total;
     for (unsigned i = 0; i < out->lamps; ++i)
         for (int k = 0; k < 3; ++k) out->lights[i].rgb[k] *= gain;
 }
 
+void car_locallight_gather(const float position[3], const float (*rows)[3], CarLocalLight *out) {
+    gather(position, rows, 0, out);
+}
+
 static float light_luma(const CarLocalLight *light) {
     float sum = 0;
+    if (light->pool_scale > 0) {
+        for (unsigned i = 0; i < light->lamps; ++i) {
+            const CarLocalLamp *lamp = &light->lights[i];
+            float d2 = 0;
+            for (int k = 0; k < 3; ++k) d2 += lamp->position[k] * lamp->position[k];
+            float t = fminf(1, fmaxf(0, (d2 / lamp->pool.radius2 - .25f) / .75f));
+            sum += lamp->pool.numerator * (1 - t*t*(3 - 2*t)) / (2*d2 + lamp->pool.soft);
+        }
+        return light->pool_scale * NIGHT_LIGHT_KNEE * -expm1f(-sum / NIGHT_LIGHT_KNEE);
+    }
     for (unsigned i = 0; i < light->lamps; ++i) sum += luma(light->lights[i].rgb);
     return sum;
 }
@@ -213,7 +118,9 @@ static void count(const CarLocalLight *g, const float *p, float level, float sum
     if (frame != counted_frame) {
         if (counted_frame != UINT64_MAX && (counted_frame % 60 == 0 || diag_shot_due(counted_frame))) {
             // Where the frame's first car was, and the loaded light closest to it (to find and check lit places).
-            const Lamp *close = NULL;
+            unsigned lamp_count;
+            const NightLamp *lamps = night_lamps_current(&lamp_count);
+            const NightLamp *close = NULL;
             float best = 0;
             for (unsigned i = 0; i < lamp_count; ++i) {
                 float d = 0;
@@ -352,16 +259,26 @@ void car_locallight_constants(float out[CAR_LOCAL_LIGHT_CONSTANTS][4]) {
     if (!car_locallight_on) return;
     memset(out[12], 0, 2 * sizeof out[0]);
     memset(out[16], 0, (CAR_LOCAL_LIGHT_CONSTANTS - 16) * sizeof out[0]);
+    if (car_lamp_reflections_on) {
+        out[14][3] = selected.pool_scale;
+        out[15][3] = !(diag_on && postfx_look_variant("lampreflnolobe"));
+    }
     for (unsigned i = 0; i < selected.lamps; ++i) {
         const CarLocalLamp *lamp = &selected.lights[i];
-        if (!(luma(lamp->rgb) > 0)) continue;
+        if (selected.pool_scale > 0 ? !(lamp->pool.numerator > 0) : !(luma(lamp->rgb) > 0)) continue;
         unsigned index = i ? 14 + 2 * i : 12;
         memcpy(out[index], lamp->position, sizeof lamp->position);
-        memcpy(out[index + 1], lamp->rgb, sizeof lamp->rgb);
+        if (selected.pool_scale > 0) {
+            out[index][3] = lamp->pool.radius2;
+            out[index + 1][0] = lamp->pool.numerator;
+            out[index + 1][1] = lamp->pool.soft;
+        } else {
+            memcpy(out[index + 1], lamp->rgb, sizeof lamp->rgb);
+        }
         // First alpha gates the term; its value also bounds the shader loop.
         out[index + 1][3] = 1;
     }
-    if (light_luma(&selected) > 0) out[13][3] = selected.lamps;
+    if (selected.pool_scale > 0 || light_luma(&selected) > 0) out[13][3] = selected.lamps;
 }
 
 void car_locallight_apply(uint32_t context, uint32_t position, uint32_t local_world, float level) {
@@ -369,26 +286,37 @@ void car_locallight_apply(uint32_t context, uint32_t position, uint32_t local_wo
     if (!car_locallight_on || !context) return;
     CarLampContext *slot = lookup_context(context, 1);
     if (!slot) return;
-    int postfx_look_variant(const char *v);
-    if (!position || !(level > 0) || (diag_on && postfx_look_variant("carlightoff"))) return;
+    if (!position || (diag_on && postfx_look_variant("carlightoff"))) return;
+    if (!(level > 0) && !diag_on) return;
     float p[3], rows[3][3];
     for (int k = 0; k < 3; ++k) p[k] = MF32(position + 4 * k);
+    if (!(level > 0)) { count(&slot->light, p, level, 0); return; }
     if (local_world)
         for (int r = 0; r < 3; ++r) for (int k = 0; k < 3; ++k) rows[r][k] = MF32(local_world + 16 * r + 4 * k);
     CarLocalLight *g = &slot->light;
-    car_locallight_gather(p, local_world ? rows : NULL, g);
     if (level > 1) level = 1;
-    for (unsigned i = 0; i < g->lamps; ++i)
-        for (int k = 0; k < 3; ++k) g->lights[i].rgb[k] *= level;
+    float pool_scale = 0;
+    if (car_lamp_reflections_active() && daynight_lamps_active && headlights_night_enabled()) {
+        float unit = daynight_headlight_scale();
+        if (unit > 1) pool_scale = unit * level / NIGHT_LIGHT_DIFFUSE;
+    }
+    gather(p, local_world ? rows : NULL, pool_scale, g);
+    if (!pool_scale)
+        for (unsigned i = 0; i < g->lamps; ++i)
+            for (int k = 0; k < 3; ++k) g->lights[i].rgb[k] *= level;
 #ifdef CAR_LOCALLIGHT_BROKEN
-    for (unsigned i = 0; i < g->lamps; ++i) memset(g->lights[i].rgb, 0, sizeof g->lights[i].rgb);
+    g->lamps = 0;
 #endif
-    if (diag_on && postfx_look_variant("carlightzero")) for (unsigned i = 0; i < g->lamps; ++i) memset(g->lights[i].rgb, 0, sizeof g->lights[i].rgb);
+    if (diag_on && postfx_look_variant("carlightzero")) g->lamps = 0;
     if (diag_on && !postfx_look_variant("carlightzero")) count(g, p, level, light_luma(g));
 }
 
 __attribute__((constructor)) static void car_locallight_register(void) {
     const char *e = getenv("NFS_CAR_LOCALLIGHT");
     car_locallight_on = !(e && !strcmp(e, "0"));
+    e = getenv("NFS_LAMP_REFLECTIONS");
+#if NFS_GAME == NFS_GAME_MW
+    car_lamp_reflections_on = !(e && (!strcmp(e, "0") || !strcasecmp(e, "off")));
+#endif
     daynight_register_car_light(car_locallight_on ? car_locallight_apply : NULL);
 }

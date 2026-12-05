@@ -33,6 +33,7 @@
 #include "hd_file_cache.h"
 #include "sign_diag.h"
 #include "decal_depth.h"
+#include "night_barrier.h"
 
 // state: what the first look at this texture decided, for good (streamed textures load again and again)
 enum { HD_NEW, HD_SWAP, HD_KEEP };                         // not looked at yet / swap it / keep the PC texture
@@ -787,6 +788,7 @@ static void ui_diag_source(uint32_t ti, uint32_t pi) {
 }
 static void ui_diag_upload(uint32_t ti, uint32_t pi, uint32_t raw, uint32_t size) {
     decal_depth_texture(ti, pi);
+    night_barrier_texture(ti, pi);
     if (diag_on && sign_diag_on) sign_diag_texture(ti, pi);
     uint32_t hash = M32(ti + 0x24);
     if (!ui_diag_wanted(hash)) return;

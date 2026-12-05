@@ -16,6 +16,7 @@
 //                                                    to "restore" (writes MARKER); reports exit status and the marker
 //   Setup --quit-policy-test       what quitting does when idle, while checking and while building, as JSON
 //   Setup --carbon-product-test    the Carbon product's backend commands, app name and page order beside Most Wanted's
+//   Setup --world-choice-test PRODUCT WORLD DEST WORK   selected sources, build/check commands and install identity
 
 import AppKit
 import CoreServices
@@ -368,6 +369,10 @@ func logsDir() -> URL {
 }
 func sourceDir() -> URL { supportDir().appendingPathComponent("source") }
 func workDir() -> URL { supportDir().appendingPathComponent("work") }
+func setupDataDir() -> URL {
+    let fallback = setupHome()?.appendingPathComponent("data") ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/NFSMW-port")
+    return setupStoragePath("DATA", default: fallback)
+}
 
 @discardableResult
 func runQuick(_ exe: String, _ args: [String]) -> (status: Int32, output: String) {
@@ -594,21 +599,52 @@ enum SetupProduct: String {
         SetupProduct(rawValue: Bundle.main.object(forInfoDictionaryKey: "SetupProduct") as? String ?? "mw") ?? .mw
     }
     var title: String { self == .mw ? "NFS Most Wanted Native" : "NFS Carbon Native" }
+    var folderTitle: String { self == .mw ? "Most Wanted" : "Carbon" }
+    var other: SetupProduct { self == .mw ? .carbon : .mw }
 }
 
-func recoveryArguments(product: SetupProduct, source: URL, work: URL) -> [String] {
+enum WorldChoice: String, CaseIterable {
+    case original, combined
+
+    var title: String { self == .original ? "Original" : "Combined" }
+}
+
+let combinedAppName = "NFS Most Wanted + Carbon Native"
+let combinedAppVersion = Bundle.main.object(forInfoDictionaryKey: "CombinedAppVersion") as? String ?? "1.0.0"
+
+func combinedInstallEstimate() -> String? {
+    guard let seconds = Bundle.main.object(forInfoDictionaryKey: "CombinedInstallSeconds") as? Int,
+          let bytes = Bundle.main.object(forInfoDictionaryKey: "CombinedInstallBytes") as? Int else { return nil }
+    let minutes = Int((Double(seconds) / 60).rounded())
+    let gigabytes = Int((Double(bytes) / 1_000_000_000).rounded())
+    return "Allow about \(minutes) minutes for a Combined install. The app and profile will use about \(gigabytes) GB of disk space."
+}
+
+func combinedArguments(mode: RunMode, product: SetupProduct, mw: URL, carbon: URL, dest: URL, work: URL) -> [String] {
+    var args = ["-I", sourceDir().appendingPathComponent("tools/setup.py").path,
+                mode == .check ? "--check" : "--build", "--game", product.rawValue, "--world", "combined",
+                "--pc", mw.path, "--carbon", carbon.path, "--dest", dest.path, "--work", work.path, "--events"]
+    if let digest = bundledPrebuiltDigest() { args += ["--prebuilt-manifest-sha256", digest] }
+    return args
+}
+
+func recoveryArguments(product: SetupProduct, source: URL, work: URL, combined: Bool = false) -> [String] {
     // Reuse Setup's profile selection, locking and transaction recovery without starting a new build.
     let script = """
         import sys
         sys.path.insert(0, sys.argv[1])
-        from setup_kit.backend import Paths, CARBON_PRODUCT
+        from setup_kit.backend import Paths, CARBON_PRODUCT, world_choice
         from setup_kit.install import recover_interrupted
         profile = Paths(sys.argv[2]).data
-        if sys.argv[3] == "carbon":
+        if sys.argv[3] == "combined":
+            profile = profile / world_choice.COMBINED.profile
+            if profile.is_symlink():
+                raise ValueError("Combined profile uses a symbolic link")
+        elif sys.argv[3] == "carbon":
             profile = profile / CARBON_PRODUCT["data"]
         recover_interrupted(profile)
         """
-    return ["-I", "-c", script, source.appendingPathComponent("tools").path, work.path, product.rawValue]
+    return ["-I", "-c", script, source.appendingPathComponent("tools").path, work.path, combined ? "combined" : product.rawValue]
 }
 
 // carbon: the Carbon product (a plain flag: tests compile this function on its own).
@@ -644,7 +680,7 @@ func backendArguments(mode: RunMode, pc: URL, x360: URL?, dest: URL, work: URL, 
 }
 
 // Generated from the policy-validated metadata by test_car_release.py --generate-selections.
-let carSelectionsSHA256 = "023558557e9661c09ca81ab2f22337a49a2412060786b4bc722ac4114eb4e814"
+let carSelectionsSHA256 = "3ed2ac3d52f4f5ce90da1c5c4bf438d579e8498af73be8e406d9e67ec0ef09ed"
 let carGameNames = ["carbon": "Carbon", "prostreet": "ProStreet", "undercover": "Undercover"]
 
 func carSourceName(_ game: String, _ platform: String) -> String {
@@ -878,7 +914,8 @@ enum Page: Int { case welcome, pc, x360, extras, review, build, finished, recove
 enum PCKind: Int { case folder, disc }
 
 final class Setup: ObservableObject {
-    static let shared = Setup(recover: CommandLine.arguments.dropFirst().contains("--recover"))
+    static let shared = Setup(recover: CommandLine.arguments.dropFirst().contains("--recover"),
+                              recoverCombined: CommandLine.arguments.dropFirst().contains("--combined"))
     let product: SetupProduct
     var carbonProduct: Bool { product == .carbon }
 
@@ -887,6 +924,9 @@ final class Setup: ObservableObject {
     @Published var tools: DeveloperToolsStatus = hasCommandLineTools() ? .ready : .missing
     @Published var recoveryComplete = false
     @Published var recoveryMessage = "Repair the game installation so you can open it again."
+    @Published private(set) var world = WorldChoice.original
+    @Published var combinedPrimaryPC: URL?
+    @Published var combinedOtherPC: URL?
     @Published var pcKind = PCKind.folder
     @Published var pc: URL?
     @Published var pcUpdate: URL?
@@ -927,13 +967,19 @@ final class Setup: ObservableObject {
     private var stderrTail: [String] = []
     private var lastLog = ""
     private var toolsTimer: Timer?
+    private var originalDest: URL
+    private var combinedDest: URL
+    private var combinedLoaded = false
 
-    init(product: SetupProduct = .bundled, recover: Bool = false, rememberedState: URL? = nil) {
+    init(product: SetupProduct = .bundled, recover: Bool = false, recoverCombined: Bool = false, rememberedState: URL? = nil) {
         self.product = product
         if recover { page = .recovery }
         let apps = URL(fileURLWithPath: "/Applications")
-        dest = FileManager.default.isWritableFile(atPath: apps.path) ? apps
+        let defaultDest = FileManager.default.isWritableFile(atPath: apps.path) ? apps
             : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+        dest = defaultDest
+        originalDest = defaultDest
+        combinedDest = defaultDest
         let state = rememberedState ?? supportDir()
         let gameState = carbonProduct ? state.appendingPathComponent("Carbon") : state
         func read(_ url: URL) -> [String: Any] {
@@ -960,9 +1006,66 @@ final class Setup: ObservableObject {
             carbon = input(cars["source"])
             selectedCarIDs = Set(cars["selection"] as? [String] ?? [])
         }
+        if recover && recoverCombined { chooseWorld(.combined) }
     }
 
-    var installedApp: URL { dest.appendingPathComponent(product.title + ".app") }
+    private func loadCombinedChoices() {
+        guard !combinedLoaded else { return }
+        combinedLoaded = true
+        let path = setupDataDir().appendingPathComponent("Combined/source-choices.json")
+        guard let props = try? path.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              props.isRegularFile == true, props.isSymbolicLink == false, (props.fileSize ?? Int.max) <= 16384,
+              let data = try? Data(contentsOf: path),
+              let combined = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        func combinedPath(_ key: String) -> URL? {
+            guard let path = combined[key] as? String, path.hasPrefix("/") else { return nil }
+            return URL(fileURLWithPath: path)
+        }
+        if combined["format_version"] as? Int == 1, combined["profile"] as? String == "Combined",
+           let token = combined["instance_id"] as? String, token.count == 32,
+           token.allSatisfy({ "0123456789abcdef".contains($0) }),
+           let app = combinedPath("destination"), app.lastPathComponent == combinedAppName + ".app",
+           let mw = combinedPath("pc"), let carbon = combinedPath("carbon") {
+            combinedPrimaryPC = carbonProduct ? carbon : mw
+            combinedOtherPC = carbonProduct ? mw : carbon
+            combinedDest = app.deletingLastPathComponent()
+        }
+    }
+
+    var appName: String { world == .combined ? combinedAppName : product.title }
+    var installedApp: URL { dest.appendingPathComponent(appName + ".app") }
+    var installProfile: URL {
+        let data = setupDataDir()
+        if world == .combined { return data.appendingPathComponent("Combined") }
+        return carbonProduct ? data.appendingPathComponent("Carbon") : data
+    }
+    var otherPCProduct: SetupProduct? { world == .combined ? product.other : nil }
+    var selectedPC: URL? { world == .combined ? combinedPrimaryPC : pc }
+    var sourcesSelected: Bool { selectedPC != nil && (otherPCProduct == nil || combinedOtherPC != nil) }
+    var afterPC: Page { world == .combined ? .review : .x360 }
+    var beforeReview: Page { world == .combined ? .pc : carbonProduct ? .x360 : .extras }
+
+    func chooseWorld(_ choice: WorldChoice) {
+        guard !checking, choice != world else { return }
+        if choice == .combined {
+            loadCombinedChoices()
+            originalDest = dest
+            dest = combinedDest
+        } else {
+            combinedDest = dest
+            dest = originalDest
+        }
+        world = choice
+        discInputsChanged()
+    }
+
+    func chooseCombinedFolder(for product: SetupProduct) {
+        guard let url = pickFolder(message: "Choose your installed \(product.folderTitle) PC game folder.") else { return }
+        if product == self.product { combinedPrimaryPC = url } else { combinedOtherPC = url }
+        discInputsChanged()
+        runCheck(forX360: false)
+    }
+
     var requiredGB: Double { carbonProduct ? requiredFreeGB : x360Extras.requiredGB(hasX360: x360 != nil) }
     /// After the Xbox 360 page: Most Wanted's extras page; Carbon has none (its car import is Most Wanted's).
     var afterX360: Page { carbonProduct ? .review : .extras }
@@ -973,10 +1076,8 @@ final class Setup: ObservableObject {
         let size = gameSizeGB(source)
         let xbox = x360 == nil ? 0 : carbonProduct ? 0.04 : Double(x360Extras.bytes) / 1_000_000_000
         let shared = x360 != nil && !carbonProduct && x360Extras.textures && !x360Extras.arrest ? 0.146 : 0
-        let fallback = setupHome()?.appendingPathComponent("data") ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/NFSMW-port")
-        let data = setupStoragePath("DATA", default: fallback)
         return [(workDir(), size + 4 * gib + xbox + shared), (setupCacheDir(), 4 * gib + xbox),
-                (carbonProduct ? data.appendingPathComponent("Carbon") : data, size + 0.5 * gib + xbox), (dest, 0.25 * gib)]
+                (installProfile, size + 0.5 * gib + xbox), (dest, 0.25 * gib)]
     }
     var storageVolumes: [StorageVolume] { storagePlan(storageNeeds) }
 
@@ -1288,7 +1389,7 @@ final class Setup: ObservableObject {
         guard !busy else { return }
         checking = true
         recoveryMessage = "Repairing the installation…"
-        let args = recoveryArguments(product: product, source: sourceDir(), work: workDir())
+        let args = recoveryArguments(product: product, source: sourceDir(), work: workDir(), combined: world == .combined)
         launch(mode: .recover, arguments: args) { [weak self] outcome, _ in
             guard let self else { return }
             self.checking = false
@@ -1302,6 +1403,16 @@ final class Setup: ObservableObject {
     }
 
     func installArguments(mode: RunMode, pc: URL, x360: URL?, dest: URL, work: URL) -> [String] {
+        if world == .combined, mode == .exportApp {
+            return ["-I", sourceDir().appendingPathComponent("tools/setup.py").path, "--export-all-in-one",
+                    "--game", product.rawValue, "--world", "combined", "--app", pc.path,
+                    "--dest", dest.path, "--work", work.path, "--events"]
+        }
+        if world == .combined, mode == .check || mode == .build {
+            guard let other = combinedOtherPC else { preconditionFailure("Combined requires both PC folders.") }
+            return combinedArguments(mode: mode, product: product, mw: carbonProduct ? other : pc,
+                                     carbon: carbonProduct ? pc : other, dest: dest, work: work)
+        }
         let disc = carbonProduct ? isCarbonDiscSource(pc) : pcKind == .disc
         return backendArguments(mode: mode, pc: pc, x360: x360, dest: dest, work: work, carbon: carbonProduct,
                                 pcUpdate: disc ? pcUpdate : nil, pcExe: disc ? pcExe : nil,
@@ -1370,7 +1481,7 @@ final class Setup: ObservableObject {
     }
 
     func runCheck(forX360: Bool) {
-        guard let pc else { return }
+        guard !checking, sourcesSelected, let pc = selectedPC else { return }
         checking = true
         if forX360 { x360Status = "Checking…" } else { pcStatus = "Checking…"; pcOK = false }
         let args = installArguments(mode: .check, pc: pc, x360: forX360 ? x360 : nil, dest: dest, work: workDir())
@@ -1382,8 +1493,9 @@ final class Setup: ObservableObject {
             case .success:
                 if forX360 { self.x360Status = self.carbonProduct ? "Your Carbon Xbox 360 copy can be used." : "Your Xbox 360 copy can be used." }
                 else {
-                    self.pcStatus = self.carbonProduct ? "Your Carbon PC source can be used." : self.pcKind == .disc ? "Your disc images can be used."
-                        : ["zip", "7z"].contains(pc.pathExtension.lowercased()) ? "Your game archive can be used." : "Your game folder can be used."
+                    self.pcStatus = self.world == .combined ? "Both PC folders are ready."
+                        : self.carbonProduct ? "Your Carbon PC source can be used." : self.pcKind == .disc ? "Your disc images can be used."
+                            : ["zip", "7z"].contains(pc.pathExtension.lowercased()) ? "Your game archive can be used." : "Your game folder can be used."
                     // Notes on the game itself, e.g. no MOVIES folder (backend movie_note).
                     for note in st.warnings where note.hasPrefix("pc: ") { self.pcStatus += "\n" + note.dropFirst(4) }
                     self.pcOK = true
@@ -1392,7 +1504,7 @@ final class Setup: ObservableObject {
                 let text = [f.message, f.fix].filter { !$0.isEmpty }.joined(separator: "\n")
                 if forX360 { self.x360Status = text; self.x360 = nil } else {
                     self.pcStatus = text; self.pcOK = false
-                    if self.discSource { self.missingDiscs = missingDiscNumbers(f.message) }
+                    if self.world == .original && self.discSource { self.missingDiscs = missingDiscNumbers(f.message) }
                 }
             case .cancelled: break
             }
@@ -1400,11 +1512,11 @@ final class Setup: ObservableObject {
     }
 
     func build() {
-        guard let pc, !running else { return }
+        guard sourcesSelected, let pc = selectedPC, !running else { return }
         exporting = false
         page = .build; running = true; outcome = nil; started = Date()
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
-                                                         reason: "Building " + product.title)
+                                                         reason: "Building " + appName)
         let args = installArguments(mode: .build, pc: pc, x360: x360, dest: dest, work: workDir())
         launch(mode: .build, arguments: args) { [weak self] outcome, _ in
             guard let self else { return }
@@ -1418,7 +1530,7 @@ final class Setup: ObservableObject {
 
     var busy: Bool { child != nil }
 
-    private var exportPreference: String { "export." + (carbonProduct ? "carbon" : "mw") }
+    private var exportPreference: String { "export." + (world == .combined ? "combined" : product.rawValue) }
     var lastExportSource: URL? {
         UserDefaults.standard.string(forKey: exportPreference + ".source").map { URL(fileURLWithPath: $0) }
     }
@@ -1585,6 +1697,16 @@ struct ContentView: View {
                  + " on this Mac, from your own copy of the PC game. "
                  + "It contains no game files, everything happens on this Mac, and your game folder is never changed.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Picker("World", selection: Binding(get: { s.world }, set: { s.chooseWorld($0) })) {
+                ForEach(WorldChoice.allCases, id: \.self) { world in Text(world.title).tag(world) }
+            }.pickerStyle(.segmented)
+            if s.world == .combined {
+                Text("Use both installed PC games to join Rockport and Palmont. Setup creates a separate app with a fresh profile.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if let estimate = combinedInstallEstimate() {
+                    Text(estimate).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
             GroupBox(label: Text("Apple's developer tools").bold()) {
                 HStack {
                     if s.tools.canContinue { Label(s.tools.message, systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
@@ -1595,7 +1717,7 @@ struct ContentView: View {
             }
             nav(back: nil, next: .pc, nextEnabled: s.tools.canContinue)
             if !s.carbonProduct {
-                Button("Manage installed extras…") { s.manageExtras() }.disabled(s.busy)
+                Button("Manage installed extras…") { s.manageExtras() }.disabled(s.busy || s.world == .combined)
             }
             Button(s.exportActionTitle) { s.exportAllInOne() }.disabled(s.busy)
             Text("Back up an existing install with its game files inside one app. Update it here after changing your install.")
@@ -1620,11 +1742,29 @@ struct ContentView: View {
 
     var pcPage: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if s.carbonProduct { carbonPCBox } else { mwPCBox }
-            if s.pc != nil && !s.pcOK && !s.discSource {
+            if let other = s.otherPCProduct {
+                combinedPCBox(s.product, source: s.combinedPrimaryPC)
+                combinedPCBox(other, source: s.combinedOtherPC)
+                if !s.pcStatus.isEmpty { pcStatusLabel }
+                if s.sourcesSelected && !s.pcOK && !s.checking {
+                    Button("Check both folders") { s.runCheck(forX360: false) }
+                }
+            } else if s.carbonProduct { carbonPCBox } else { mwPCBox }
+            if s.world == .original && s.pc != nil && !s.pcOK && !s.discSource {
                 Button("Check remembered source") { s.runCheck(forX360: false) }.disabled(s.checking)
             }
-            nav(back: .welcome, next: .x360, nextEnabled: s.pcOK)
+            nav(back: .welcome, next: s.afterPC, nextEnabled: s.pcOK)
+        }
+    }
+
+    func combinedPCBox(_ product: SetupProduct, source: URL?) -> some View {
+        GroupBox(label: Text("Your \(product.folderTitle) PC game").bold()) {
+            HStack {
+                Text(source?.path ?? "Choose the installed PC game folder.")
+                    .lineLimit(2).truncationMode(.middle).foregroundStyle(source == nil ? .secondary : .primary)
+                Spacer()
+                Button("Choose…") { s.chooseCombinedFolder(for: product) }.disabled(s.checking)
+            }.padding(4)
         }
     }
 
@@ -1835,18 +1975,29 @@ struct ContentView: View {
     }
 
     var review: some View {
-        let volumes = s.storageVolumes
+        let volumes = s.world == .combined ? [] : s.storageVolumes
         let enoughSpace = volumes.allSatisfy { $0.sufficient }
         return VStack(alignment: .leading, spacing: 12) {
             GroupBox(label: Text("Review").bold()) {
                 VStack(alignment: .leading, spacing: 6) {
-                    row(s.carbonProduct ? "Carbon PC" : s.pcKind == .disc ? "PC discs" : "PC game", s.pc?.path ?? "")
-                    if s.carbonDiscSource || s.pcKind == .disc {
-                        ForEach(s.pcDiscs.keys.sorted(), id: \.self) { n in row("Disc \(n)", s.pcDiscs[n]?.path ?? "") }
-                        if let u = s.pcUpdate { row(s.carbonProduct ? "Carbon update" : "1.3 update", u.path) }
-                        if let e = s.pcExe { row(s.carbonProduct ? "NFSC.exe" : "speed.exe", e.path) }
+                    if let other = s.otherPCProduct {
+                        row("App", s.appName + " " + combinedAppVersion)
+                        row(s.product.folderTitle + " PC", s.combinedPrimaryPC?.path ?? "")
+                        row(other.folderTitle + " PC", s.combinedOtherPC?.path ?? "")
+                        row("Profile", s.installProfile.path)
+                    } else {
+                        row(s.carbonProduct ? "Carbon PC" : s.pcKind == .disc ? "PC discs" : "PC game", s.pc?.path ?? "")
+                        if s.carbonDiscSource || s.pcKind == .disc {
+                            ForEach(s.pcDiscs.keys.sorted(), id: \.self) { n in row("Disc \(n)", s.pcDiscs[n]?.path ?? "") }
+                            if let u = s.pcUpdate { row(s.carbonProduct ? "Carbon update" : "1.3 update", u.path) }
+                            if let e = s.pcExe { row(s.carbonProduct ? "NFSC.exe" : "speed.exe", e.path) }
+                        }
                     }
-                    if s.carbonProduct {
+                    if s.world == .combined {
+                        if let estimate = combinedInstallEstimate() {
+                            Text(estimate).font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if s.carbonProduct {
                         row("Carbon Xbox 360", s.x360?.path ?? "None (Carbon draws its own Xbox buttons)")
                     } else {
                         row("Xbox 360 copy", s.x360?.path ?? "None (PC game only)")
@@ -1865,7 +2016,8 @@ struct ContentView: View {
                         if !volume.sufficient { Text(volume.shortage).font(.caption) }
                     }
                     if FileManager.default.fileExists(atPath: s.installedApp.path) {
-                        Text(s.carbonProduct ? "NFS Carbon Native is already there. It is replaced only after the new one is complete."
+                        Text(s.world == .combined ? "\(s.appName) is already there."
+                             : s.carbonProduct ? "NFS Carbon Native is already there. It is replaced only after the new one is complete."
                              : "NFS Most Wanted Native is already there. A 3.x copy is kept as \"NFS Most Wanted Native 3.x\"; a 4.x copy is replaced only after the new one is complete.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -1873,10 +2025,11 @@ struct ContentView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
             }
             HStack {
-                Button("Back") { s.page = s.carbonProduct ? .x360 : .extras }
+                Button("Back") { s.page = s.beforeReview }
                 Spacer()
                 if !enoughSpace { Button("Retry") { s.objectWillChange.send() } }
-                Button("Build") { s.build() }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).disabled(!enoughSpace || s.running)
+                Button("Build") { s.build() }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    .disabled(!enoughSpace || !s.sourcesSelected || s.running)
             }
         }
     }
@@ -1974,7 +2127,7 @@ struct ContentView: View {
                 Spacer()
             }
             if !s.carbonProduct {
-                Button("Manage installed extras…") { s.manageExtras() }.disabled(s.busy)
+                Button("Manage installed extras…") { s.manageExtras() }.disabled(s.busy || s.world == .combined)
             }
             Button(s.exportActionTitle) { s.exportAllInOne() }.disabled(s.busy)
         }
@@ -2148,6 +2301,38 @@ struct Entry {
             print(root.path)
             exit(0)
         }
+        if args.count == 6, args[1] == "--world-choice-test",
+           let product = SetupProduct(rawValue: args[2]), let world = WorldChoice(rawValue: args[3]) {
+            let setup = Setup(product: product)
+            let defaultWorld = setup.world.rawValue
+            setup.chooseWorld(world)
+            let remembered = [setup.combinedPrimaryPC?.path ?? "", setup.combinedOtherPC?.path ?? "", setup.dest.path]
+            setup.dest = URL(fileURLWithPath: args[4])
+            let work = URL(fileURLWithPath: args[5])
+            let inputs = work.deletingLastPathComponent()
+            let mw = inputs.appendingPathComponent("MW")
+            let carbon = inputs.appendingPathComponent("Carbon")
+            let primary = product == .mw ? mw : carbon
+            setup.pc = primary
+            setup.combinedPrimaryPC = primary
+            let readyWithPrimaryOnly = setup.sourcesSelected
+            setup.combinedOtherPC = product == .mw ? carbon : mw
+            let xbox = inputs.appendingPathComponent("Xbox")
+            print(jsonString([
+                "defaultWorld": defaultWorld, "otherPC": setup.otherPCProduct?.rawValue ?? "",
+                "readyWithPrimaryOnly": readyWithPrimaryOnly, "ready": setup.sourcesSelected,
+                "next": setup.afterPC.rawValue, "back": setup.beforeReview.rawValue,
+                "name": setup.appName, "version": world == .combined ? combinedAppVersion : "",
+                "app": setup.installedApp.path, "profile": setup.installProfile.path,
+                "estimate": combinedInstallEstimate() ?? "",
+                "remembered": remembered,
+                "check": setup.installArguments(mode: .check, pc: primary, x360: nil, dest: setup.dest, work: work),
+                "build": setup.installArguments(mode: .build, pc: primary, x360: xbox, dest: setup.dest, work: work),
+                "export": setup.installArguments(mode: .exportApp, pc: setup.installedApp, x360: nil,
+                                                 dest: setup.dest.appendingPathComponent("Export.app"), work: work),
+            ]))
+            exit(0)
+        }
         if args.count > 1, args[1] == "--carbon-product-test" {
             // What the Carbon product's Setup runs and shows, beside Most Wanted's unchanged command.
             let carbon = Setup(product: .carbon), mw = Setup(product: .mw)
@@ -2230,9 +2415,9 @@ struct Entry {
             print(gameOpenFailure(NSError(domain: NSOSStatusErrorDomain, code: code)))
             exit(0)
         }
-        if args.count == 5, args[1] == "--recovery-arguments-test", let product = SetupProduct(rawValue: args[2]) {
+        if (args.count == 5 || args.count == 6), args[1] == "--recovery-arguments-test", let product = SetupProduct(rawValue: args[2]) {
             print(jsonString(recoveryArguments(product: product, source: URL(fileURLWithPath: args[3]),
-                                               work: URL(fileURLWithPath: args[4]))))
+                                               work: URL(fileURLWithPath: args[4]), combined: args.last == "--combined")))
             exit(0)
         }
         if args.count > 1, args[1] == "--env-test" {

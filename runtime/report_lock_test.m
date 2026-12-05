@@ -1,6 +1,7 @@
 // Production report save action + writer, with a fake guest sound writer and slow bundle export.
 // The paired Python driver pins the original functions and records before/after write gaps.
 #import <Cocoa/Cocoa.h>
+#import <ImageIO/ImageIO.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -11,8 +12,13 @@
 #include <time.h>
 #include <unistd.h>
 #include "d3d9_internal.h"
+#if REPORT_LOCK_BASELINE
+#define report_shot legacy_report_shot
+#define report_shot_ready legacy_report_shot_ready
+#endif
 #include "settings.h"
 #include "blackbox.h"
+#include "blackbox_render.h"
 #include "report_privacy.h"
 
 static int checks, failures;
@@ -50,7 +56,7 @@ uint8_t *G;
 Device dev;
 int diag_on;
 const char *diag_dir;
-void diag_profile_session_write(void) {}
+int diag_profile_report_write(const char *path) { (void)path; return 0; }
 const char speed_exe_fingerprint[] = "0123456789abcdef";
 static char profile[1200], status[1600];
 static int snapshot_gets, completed, export_held, exports;
@@ -89,14 +95,48 @@ void portmenu_status(const char *fmt, ...) {
     if (!strncmp(status, "Report saved:", 13) || !strcmp(status, "Couldn't write the report")) ++completed;
 }
 static BOOL interrupt_report, fail_redaction;
+static dispatch_semaphore_t slow_writer;
 static BOOL SlowRedact(NSString *folder) {
     if (interrupt_report) _exit(73);
     if (fail_redaction) return NO;
     // Model a slow disk/privacy pass; only the old path runs it while owning the guest lock.
     ++exports;
     export_held += guest_held;
+    if (slow_writer) {
+        dispatch_semaphore_signal(slow_writer);
+        usleep(6000000);
+        return YES;
+    }
     usleep(650000);
     return ReportRedactBundle(folder);
+}
+void diag_capture_begin(void) {}
+void diag_capture_end(void) {}
+#include "report_png.inc"
+
+static void fill_large_blackbox(void) {
+    uint64_t now = blackbox_now_ns();
+    BlackboxTiming timing = {4.167f, 3.5f, 0.5f, 451, 2};
+    for (uint64_t i = 1; i <= 7200; ++i) {
+        blackbox_record_frame(BLACKBOX_MW, i, 6, &timing, now - (7200 - i) * 4166666ull);
+        for (unsigned stage = BB_RENDER_SUBMIT; stage <= BB_PRESENT_SHOWN; ++stage)
+            blackbox_record_present(i, stage, 1, now, now, now);
+    }
+    blackbox_menu(1);
+}
+
+enum { LARGE_WIDTH = 3336, LARGE_HEIGHT = 2160 };
+static NSMutableData *large_pixels(void) {
+    NSMutableData *data = [NSMutableData dataWithLength:LARGE_WIDTH * LARGE_HEIGHT * 4];
+    uint32_t *pixels = data.mutableBytes;
+    uint32_t value = 1;
+    for (size_t i = 0; i < 2200000; ++i) {
+        value ^= value << 13;
+        value ^= value >> 17;
+        value ^= value << 5;
+        pixels[i] = value;
+    }
+    return data;
 }
 static time_t FixtureTime(time_t *out) { time_t value = 1700000000; if (out) *out = value; return value; }
 static uint64_t t_start = 100000000000ull;
@@ -135,6 +175,19 @@ static int GatedMkdir(const char *path, mode_t mode) {
 #undef time
 #undef mkdir
 #include "report_save.inc"
+
+#if !REPORT_LOCK_BASELINE
+static void fixture_shot(const char *bytes, int success) {
+    uint64_t generation = report_shot();
+    CHECK(generation);
+    report_shot_ready(generation, ^int(const char *path) {
+        FILE *image = fopen(path, "wb");
+        if (!image) return 0;
+        int written = fputs(bytes, image) >= 0;
+        return fclose(image) == 0 && written && success;
+    });
+}
+#endif
 
 static NSString *Read(const char *dir, NSString *name) {
     return [NSString stringWithContentsOfFile:[[NSString stringWithUTF8String:dir] stringByAppendingPathComponent:name]
@@ -261,21 +314,41 @@ int main(int argc, char **argv) {
         char stderr_path[1400]; snprintf(stderr_path, sizeof stderr_path, "%s/source.log", profile);
         FILE *source = fopen(stderr_path, "w"); fputs("build: log fixture\npassword=\"SyntheticSecret\"\n", source); fclose(source);
         if (!freopen(stderr_path, "a", stderr)) return 2;
-        snprintf(shot_file, sizeof shot_file, "%s/source.png", profile);
 #if REPORT_LOCK_BASELINE
+        snprintf(shot_file, sizeof shot_file, "%s/source.png", profile);
         shot_at = host_ticks() / 1e9;
-#endif
         FILE *shot = fopen(shot_file, "w"); fputs("synthetic image bytes", shot); fclose(shot);
         report_shot_ready(shot_file);
+#endif
         reports_dir(); // Initialize the capture directory before enabling the writer-only filesystem gate.
-        if (argc > 2 && !strcmp(argv[2], "--exit")) {
+#if !REPORT_LOCK_BASELINE
+        if (argc > 2 && (!strcmp(argv[2], "--large-exit") || !strcmp(argv[2], "--slow-exit"))) {
+            if (!strcmp(argv[2], "--slow-exit")) slow_writer = dispatch_semaphore_create(0);
+            fill_large_blackbox();
+            NSMutableData *pixels = large_pixels();
+            guest_enter();
+            uint64_t start = mono();
+            report_save(0);
+            guest_leave();
+            double menu_ms = (mono() - start) / 1e6;
+            blackbox_menu(0);
+            uint64_t generation = report_shot();
+            CHECK(generation);
+            report_shot_ready(generation, ^int(const char *path) {
+                return diag_png(path, pixels.bytes, LARGE_WIDTH, LARGE_HEIGHT, LARGE_WIDTH * 4, 0);
+            });
+            if (slow_writer && dispatch_semaphore_wait(slow_writer, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)))
+                return 2;
+            printf("quit menu_ms=%.2f\n", menu_ms);
+            fflush(stdout);
+            free(G);
+            return failures ? 1 : 0;
+        }
+#endif
+        if (argc > 2 && (!strcmp(argv[2], "--exit") || !strcmp(argv[2], "--exit-no-frame"))) {
             guest_enter(); report_save(0); guest_leave();
 #if !REPORT_LOCK_BASELINE
-            char exit_path[1100] = "";
-            CHECK(report_shot(exit_path, sizeof exit_path));
-            shot = fopen(exit_path, "w"); CHECK(shot != NULL);
-            if (shot) { fputs("synthetic image bytes", shot); fclose(shot); }
-            report_shot_ready(exit_path);
+            if (!strcmp(argv[2], "--exit")) fixture_shot("synthetic image bytes", 1);
 #endif
             free(G);
             return 0;
@@ -306,20 +379,16 @@ int main(int argc, char **argv) {
         memset(notes, 0, sizeof notes);
         guest_leave();
 #if !REPORT_LOCK_BASELINE
-        char fresh_path[1100] = "";
-        CHECK(report_shot(fresh_path, sizeof fresh_path));
-        shot = fopen(fresh_path, "w"); CHECK(shot != NULL);
-        if (shot) { fputs("synthetic image bytes", shot); fclose(shot); }
-        report_shot_ready(fresh_path);
-        // The writer has retained this report's image before a later menu request replaces the cache.
+        fixture_shot("synthetic image bytes", 1);
+        // The writer has retained this report's encoder before a later request replaces the cache.
         for (int i = 0; i < 1000 && atomic_load(&block_image); ++i) usleep(1000);
         CHECK(!atomic_load(&block_image));
         report_request_shot();
-        fresh_path[0] = 0;
-        CHECK(report_shot(fresh_path, sizeof fresh_path));
-#endif
+        fixture_shot("later menu image", 1);
+#else
         shot = fopen(shot_file, "w"); fputs("later menu image", shot); fclose(shot);
         report_shot_ready(shot_file);
+#endif
         if (image_gate) dispatch_semaphore_signal(image_gate);
         pump_until(1);
         usleep(15000);
@@ -364,6 +433,7 @@ int main(int argc, char **argv) {
         CHECK(!strcmp(previous, report_last_path()));
         snprintf(profile, sizeof profile, "%s", original_profile);
         guest_enter(); reset_guest_state(); report_save(0); guest_leave();
+        fixture_shot("incomplete PNG", 0);
         pump_until(3);
         CHECK(strstr(status, "Report saved:") == status);
         CHECK(strcmp(previous, report_last_path()));

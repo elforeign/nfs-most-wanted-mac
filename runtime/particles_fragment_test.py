@@ -127,7 +127,7 @@ def main():
     assert len(bindings.splitlines()) == 3, 'production particle bindings changed'
     prelude = ('#include <stdint.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\n'
                '#include "roots.h"\n#include "../host/shaders/sm_coverage.h"\n#include "gen/pc_shader_lits.inc"\n'
-               'typedef struct {int unused;} SmResult;\n')
+               'typedef struct {int unused;} SmResult;\nstatic const int diag_on = 0;\n')
     dump = prelude + cstring(materials, 'particles_msl') + cstring(materials, 'soft_smoke_math')
     dump += function(materials, 'edit') + '\n'
     dump += 'char *mat_replace(const uint32_t *t,uint32_t n,const SmResult *r,int *id){*id=1;return strdup(particles_msl);}\n'

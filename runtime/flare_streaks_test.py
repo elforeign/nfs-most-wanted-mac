@@ -13,6 +13,8 @@ edge mapping (the billboard's own spun texture axes) samples outside the texture
 -0.1923..1.1923, a hard edge where it clamps) where the fix stays at 0..1 with the long edges on the border.
 Default: with NFS_FLARE_STREAKS unset (day-night on, night) the hook changes 2 of 3 frames; the old Off default
 (unset reads as off) changes 0 and fails (exit 1); an explicit off still changes 0.
+With NFS_FLARE_SOFT_HEAD=on, the added streak's normalized luma jump at the texture core is 0.0000 (limit 1/255).
+The restored full-weight head jumps 1.0000 and fails (exit 1). With the option unset, the original jump is 1.0000.
 """
 from pathlib import Path
 import subprocess
@@ -39,7 +41,14 @@ int diag_shot_due(uint64_t f) { (void)f; return 0; }
 void diag_shot_request(uint64_t f) { (void)f; }
 uint64_t diag_current_frame(void) { return 0; }
 static int failures;
-uint32_t call_guest(Cpu *c,uint32_t fn,int n,const uint32_t *args) { (void)fn; (void)n; (void)args; c->ecx=0; c->esp-=99; return 0; }
+static uint8_t submitted[2][0x90];
+static unsigned submits;
+uint32_t call_guest(Cpu *c,uint32_t fn,int n,const uint32_t *args) {
+    (void)fn; (void)n;
+    if (submits < 2) memcpy(submitted[submits], G + args[0], sizeof submitted[0]);
+    ++submits;
+    c->ecx=0; c->esp-=99; return 0;
+}
 #include <time.h>
 static int fake_clock(int id,struct timespec *ts) { (void)id; ts->tv_sec=0; ts->tv_nsec=(long)(frame_serial%60)*16666667L; return 0; }
 #define clock_gettime fake_clock
@@ -77,6 +86,10 @@ static float streak(double hz,float factor,float jump,uint64_t gap,int same) {
         uv_lo=1e9f; uv_hi=-1e9f; for(int k=0;k<8;++k){ uv_lo=fminf(uv_lo,uv[k]); uv_hi=fmaxf(uv_hi,uv[k]); } }
     return len;
 }
+static float luma(uint32_t colour) {
+    return .2126f * ((colour >> 16) & 255) + .7152f * ((colour >> 8) & 255) + .0722f * (colour & 255);
+}
+static float last_head_jump;
 // The hook on guest memory: stack, flare frame, view, camera and polygon.
 static int hook_changes(const char *on,const char *dn,float lv) {
     if(on) setenv("NFS_FLARE_STREAKS",on,1); else unsetenv("NFS_FLARE_STREAKS"); setenv("NFS_DAYNIGHT",dn,1); enabled=-1; level=lv; memset(views,0,sizeof views);
@@ -89,13 +102,23 @@ static int hook_changes(const char *on,const char *dn,float lv) {
         float q[16],uv[8]; uint32_t col[4]; quad(q,uv,col); memcpy(G+poly,q,64); memcpy(G+poly+0x40,uv,32); memcpy(G+poly+0x80,col,16);
         uint8_t before[0x90]; memcpy(before,G+poly,0x90);
         Cpu c={.esp=esp,.ebp=ebp,.ecx=view};
+        submits=0;
         flare_streaks_poly(&c);
+        if (submits) {
+            CHECK(submits <= 2 && !memcmp(submitted[0], before, sizeof before));
+            // At the centre of the leading edge the texture is at its peak. Normalize to untapered luma.
+            const uint8_t *head = submits == 2 ? submitted[1] : G+poly;
+            uint32_t edges[2];
+            memcpy(edges, head + 0x80, sizeof edges);
+            last_head_jump = (luma(edges[0]) + luma(edges[1])) / (2 * luma(col[0]));
+        }
         changed+=memcmp(before,G+poly,0x90)!=0;
     }
     return changed;
 }
 int main(void) {
     G=calloc(1,0x1000000);
+    unsetenv("NFS_FLARE_SOFT_HEAD");
     float l60=streak(60,1,0,1,0), l120=streak(120,1,0,1,0);
     printf("streak 60Hz=%.4f m 120Hz=%.4f m ratio=%.4f core_gap=%.4f m\n",l60,l120,l60/l120,last_gap);
     CHECK(last_gap>=0 && last_gap<.01f);   // the streak's core sits on the lamp: no gap
@@ -114,6 +137,11 @@ int main(void) {
     CHECK(hook_changes("on","on",0)==0);    // noon
     CHECK(hook_changes("on","on",1)==2);    // first frame has no previous sample
     CHECK(hook_changes(NULL,"on",1)==2);    // switch unset: On by default
+    CHECK(last_head_jump == 1);
+    setenv("NFS_FLARE_SOFT_HEAD", "on", 1);
+    CHECK(hook_changes("on","on",1)==2);
+    printf("head jump=%.4f (limit %.4f)\n",last_head_jump,1.0/255);
+    CHECK(last_head_jump <= 1.0f/255);
     printf("checks failures=%d\n",failures);
     return failures!=0;
 }
@@ -132,10 +160,12 @@ def run():
             'uv[i * 2] = tex[0][0] + (sa[i] > 0 ? .5f : 0); uv[i * 2 + 1] = tex[1][0] + (sb[i] > 0 ? .5f : -.5f);',
             'for (int k = 0; k < 2; ++k) uv[i * 2 + k] = tex[k][0] + tex[k][1] * (sa[i] > 0 ? h : 0) + tex[k][2] * sb[i];')
         olddef = text.replace('return !e || !(!strcmp(e, "0") || !strcasecmp(e, "off"));', 'return e && (!strcmp(e, "1") || !strcasecmp(e, "on"));')
-        assert olddef != text
+        full_head = text.replace('if (soft_head) {', 'if (0) {')
+        assert olddef != text and full_head != text
         assert rate != text and offset != text and clipped.count('tex[k][2] * sb[i]') == 1 and 'w = .5f / g' not in clipped
         variants = {'normal': SOURCE}
-        for label, code in (('broken-rate', rate), ('broken-offset', offset), ('broken-edges', clipped), ('broken-default', olddef)):
+        for label, code in (('broken-rate', rate), ('broken-offset', offset), ('broken-edges', clipped),
+                            ('broken-default', olddef), ('broken-head', full_head)):
             (temp / (label + '.c')).write_text(code)
             variants[label] = temp / (label + '.c')
         cmd = ['clang', '-w', '-std=c11', '-I' + str(RUNTIME), '-I' + str(ROOT / 'recomp'), str(temp / 'harness.c'), '-lm']
@@ -151,6 +181,8 @@ def run():
         assert results['broken-offset'].returncode, 'streak core off the lamp passed the gap check'
         assert results['broken-edges'].returncode, 'streak edges outside the texture passed the edge check'
         assert results['broken-default'].returncode, 'the old Off default passed the default-on check'
+        assert results['broken-head'].returncode and 'head jump=1.0000' in results['broken-head'].stdout, (
+            'the full-weight head passed the jump check')
     print('PASS flare_streaks: rate-independent length, 0 stretch on previous = current, Off/noon unchanged; broken control fails')
     return 0
 

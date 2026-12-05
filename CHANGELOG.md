@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.13.0
+
+- **1800p on a 4K 120 Hz display:** the first run now starts at 1800p there; a setting you saved still wins.
+- **Shadows and lights:** sun shadows are ray traced, cars get soft contact shadows, the car's reflection in a wet road sits under the car, and street lamps light cars and trees.
+- **Loading screens:** with Xbox 360 music, the loading screen no longer pauses for about a second.
+- **Added cars:** cars you add drive with their real drivetrains (all-wheel drive where the real car has it); ProStreet cars play their own extra exhaust sound and gear-shift sounds.
+- **Setup (GitHub #24):** accepts the retail ProStreet 1.1 attributes file, and a car import that fails now names the file that did not match.
+- Going back to an older version after this update needs Setup to run again.
+
 ## 4.12.0
 
 - **Day and night on by default:** the in-game clock moves the sky and lighting from day to night; at night your headlights light the road ahead, the low beams light walls without grain or hard edges, and your car is lit to match the world.

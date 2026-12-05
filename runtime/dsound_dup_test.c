@@ -50,6 +50,10 @@ static void counted_release(DsBuffer *b) {
 #undef ds_buffer_release
 
 uint8_t *G; int diag_on, boot_trace;
+#if NFS_GAME == NFS_GAME_MW
+int g4_pcm_active;
+void g4_pcm_write(uint32_t p, uint32_t size) { (void)p; (void)size; abort(); }
+#endif
 int movies_playing(void) { return 0; }
 static uint32_t bump = 0x10000;
 static unsigned bump_allocs;

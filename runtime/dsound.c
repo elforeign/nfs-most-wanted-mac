@@ -491,6 +491,14 @@ static int b_Unlock(Cpu *c) {                  // (this, p1, l1, p2, l2)
     uint32_t p1 = arg(c, 1), p2 = arg(c, 3);
     if (wd_test_block(b)) { RET((uint32_t)DSERR_BUFFERLOST, 5); }   // test only: no write reaches the host
     DsResult r = ds_buffer_unlock(b->buf, p1 ? p1 - b->mem : 0, arg(c, 2), p2 ? p2 - b->mem : 0, arg(c, 4));
+#if NFS_GAME == NFS_GAME_MW
+    extern int g4_pcm_active;
+    void g4_pcm_write(uint32_t, uint32_t);
+    if (g4_pcm_active && r >= 0 && b->guest == M32(0x009C22B0u) && M8(0x009C2319u) == 6) {
+        g4_pcm_write(p1, arg(c, 2));
+        g4_pcm_write(p2, arg(c, 4));
+    }
+#endif
     wd_op(b, DA_UNLOCK, p1 ? p1 - b->mem : 0, arg(c, 2) + arg(c, 4), r);
     if (r >= 0 && b->wd.locked) { ++b->wd.unlocks; b->wd.last_unlock = host_ticks(); }
     b->wd.locked = 0;

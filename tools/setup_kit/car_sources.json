@@ -4758,6 +4758,14 @@
           "role": "textures",
           "car_hash": "72b370f2"
         }
+      ],
+      "shared_variants": [
+        {
+          "9775379a": {
+            "size": 3215744,
+            "sha256": "21a7127c623dc31f0d3d4ad728b5e20e8553475768a2e93653174dfe6f7dc3b6"
+          }
+        }
       ]
     },
     {

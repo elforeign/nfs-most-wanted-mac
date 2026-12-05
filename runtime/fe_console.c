@@ -6,6 +6,7 @@
 
 #include "host.h"
 #include "brightness.h"
+#include "lan_diag.h"
 #include "settings.h"
 
 void render_set_gamma(const uint16_t ramp[768]);
@@ -61,12 +62,6 @@ __attribute__((constructor)) static void brightness_register(void) {
 // MainLAN follows the original menu/login state machine. F10's saved choice
 // takes effect at restart; an explicit NFS_LAN keeps its original exact-1 override.
 // Dead MainOnline stays hidden in LAN mode; the legacy online switch is unchanged.
-static int lan_items(void) {
-    const char *e = getenv("NFS_LAN");
-    if (e) return !strcmp(e, "1");
-    const Setting *s = settings_find("gameplay.lan");
-    return s && s->boot_value == 1;
-}
 static int online_items(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("NFS_FE_ONLINE_ITEMS"); v = e && *e == '1'; }
@@ -223,6 +218,8 @@ static void brightness_add(Cpu *c, uint32_t screen) {
                            screen, slot, bright.value);
 }
 
+void mw_lighting_setup(Cpu *c, uint32_t screen);
+void mw_lighting_options(Cpu *c, int event);
 void f_005295F0_orig(Cpu *c);
 void f_005295F0(Cpu *c) {                                   // UIOptionsScreen::SetupVideo
     uint32_t screen = c->ecx;
@@ -242,8 +239,12 @@ void f_005295F0(Cpu *c) {                                   // UIOptionsScreen::
     if (tod.screen == screen) tod.widget = 0;               // previous widgets were cleared by Setup
     if (bright.screen == screen) bright.widget = 0;
     f_005295F0_orig(c);
-    if (!pause || M8(screen + 0x154)) return;
-    if (tod.screen != screen) { brightness_add(c, screen); return; }
+    if (!pause || M8(screen + 0x154)) { mw_lighting_setup(c, screen); return; }
+    if (tod.screen != screen) {
+        brightness_add(c, screen);
+        mw_lighting_setup(c, screen);
+        return;
+    }
     // Original basic rows consumed 1 and 2. Slot 3 is also used natively on Advanced.
     if (M32(screen + 0x104) != 3) return;
     if (!tod_vtable) {
@@ -264,6 +265,7 @@ void f_005295F0(Cpu *c) {                                   // UIOptionsScreen::
     if (diag_on) diag_event("fe_console: Time Of Day row added screen=%08X slot=3 value=%.6f range=0..1 step=0.01 scale=100",
                            screen, MF32(widget + 0x84));
     brightness_add(c, screen);
+    mw_lighting_setup(c, screen);
 }
 
 void f_0050F9E0_orig(Cpu *c);
@@ -317,6 +319,7 @@ void f_00510450(Cpu *c) {                                   // UIOptionsScreen::
     music_balance_options(c, 0);
     if (c->ecx == bright.screen) brightness_restore(c);
     if (c->ecx == tod.screen) tod_restore(c);
+    mw_lighting_options(c, 0);
     f_00510450_orig(c);
 }
 void f_00545750_orig(Cpu *c);
@@ -334,6 +337,7 @@ void f_00545750(Cpu *c) {                                   // UIOptionsScreen::
         if (message == 0x406415E3u || message == 0x4D0D83B9u || message == 0xE1FDE1D1u)
             tod.accepted = 1;                             // Accept / keep-display confirmation / leave accepted
     }
+    mw_lighting_options(c, 1);
     f_00545750_orig(c);
 }
 void f_00529280_orig(Cpu *c);
@@ -352,6 +356,7 @@ void f_00529280(Cpu *c) {                                   // UIOptionsScreen d
         else if (tod.changed && diag_on) diag_event("fe_console: Time Of Day accept keep %.6f", MF32(tod.object + 8));
         memset(&tod, 0, sizeof tod);
     }
+    mw_lighting_options(c, 2);
     f_00529280_orig(c);
 }
 

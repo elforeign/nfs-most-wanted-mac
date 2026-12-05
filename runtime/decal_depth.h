@@ -8,4 +8,5 @@ void decal_depth_texture(uint32_t ti, uint32_t pi);
 int decal_depth_tagged(uint32_t tex0);
 // render.m, soft particles: stage 0 holds the car ground shadow, a decal on the road that must not be depth-faded.
 int decal_depth_ground(uint32_t tex0);
+int decal_depth_car_shadow(uint32_t tex0);
 void decal_depth_offset(float *bias, float *slope);

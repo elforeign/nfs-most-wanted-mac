@@ -5,6 +5,8 @@ Original profile control: 0/19 banks; source inventory 336 live / 144 null.
 Fixed: 14 cars, 106 tier attachments, 212 layers, 312 selector rows (144 empty),
 5,077,075 PCM frames within one sample unit, 848 balanced tokens. Nine wrong
 selector/null/loop/tier/system/hook/release/CarID/bank controls exit -6.
+Production upgrade lookup: 56/56 primary identities across seven cars and
+levels 0-3. The original lookup resolves only the seven stock keys (14/56).
 The native proof checks all ordered authored tiers, both constructors and
 CSIS token ownership through unload; a half-volume PCM control also fails.
 car_audio_secondary.h supplies the isolated native-controller token hooks.
@@ -26,6 +28,42 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from setup_kit import car_audio, car_audio_undercover as uc, car_audio_pack, uc_attrib
 from setup_kit.car_convert import FitAttributes, hash32
 from setup_kit.input_paths import input_path
+
+
+ORIGINAL_LOOKUP = '''static Package *for_object(uint32_t object) {
+    uint32_t state=M32(object+0x14),car=state?M32(state+0x34):0,collection=car?M32(car+0x204):0;
+    uint32_t key=collection?M32(collection+0x20):0;
+    Package *selected=NULL;
+    for(unsigned i=0;i<MAX_PACKAGES;i++) {
+        Package *p=packages+i;
+        if(key && p->key==key && !p->retiring && (!selected || p->vault>selected->vault)) selected=p;
+    }
+    return selected;
+}'''
+
+
+def collection_keys():
+    """Registered import keys and MW GUKeyInternal overrides for the source records."""
+    from setup_kit.car_performance import SIBLINGS
+    rows = json.loads((ROOT / 'tools/setup_kit/car_selections.json').read_text())
+    result = {}
+    for row in rows:
+        car = row['origin']['folder']
+        if row['origin']['game'] != 'undercover':
+            continue
+        stock = hash32(row['bindings']['pvehicle'].lower())
+        donor = row['donors']['model'].lower()
+        # MW uses the donor collection name and a global counter. The saved
+        # Super Bee race requested hash32("gto_000000ad") at engine level 2.
+        first = 0xac if car == 'DOD_CHR_BEE_07' else row['id'] * 3
+        upgrades = [0] * 3
+        if car not in SIBLINGS:
+            upgrades = [hash32(f'{donor}_{index:08x}') for index in range(first, first + 3)]
+        result[car] = [stock, *upgrades]
+    assert len(result) == 14 and sum(keys[1] != 0 for keys in result.values()) == 7
+    assert len({key for keys in result.values() for key in keys if key}) == 14 + 7 * 3
+    assert result['DOD_CHR_BEE_07'][2] == 0x389122ce
+    return result
 
 
 def module(path, name):
@@ -110,6 +148,52 @@ def source_trace(folder, iso, attributes):
 
 
 MAIN = r'''
+enum { audio_object=0x20000, vehicle=0x22000, owned_collection=0x23000,
+       upgrade_collection=0x23100, fixture_sim=0x23200, fixture_sim_vtable=0x23300 };
+static unsigned fixture_level;
+static int fixture_upgrade_call(Cpu *c,uint32_t target) {
+    if(target==0x0041ad40) {
+        assert(arg(c,0)==1);
+        c->eax=fixture_sim;
+    } else if(target==0x00672d30) {
+        assert(arg(c,0)==fixture_sim+0x38 && arg(c,1)==4);
+        c->eax=fixture_level;
+    } else return 0;
+    c->esp+=4;
+    return 1;
+}
+static void setup_upgrade(unsigned level,uint32_t key) {
+    M32(owned_collection+0x24)=0x23400;
+    if(level) {
+        M32(upgrade_collection+0x10)=owned_collection;
+        M32(upgrade_collection+0x20)=key;
+        M32(vehicle+0x204)=upgrade_collection;
+    }
+    M32(vehicle+0x234)=1;
+    M32(fixture_sim)=fixture_sim_vtable;
+    M32(fixture_sim_vtable+0x44)=0x00686a40;
+    fixture_level=level;
+}
+static void unchanged_collections(void) {
+    /* An owned retail car blocks traversal into its parent's package. A
+     * ProStreet import still attaches by direct key and misses for a child. */
+    packages[0]=(Package){.key=77,.vault=1,.version=7};
+    packages[1]=(Package){.key=78,.vault=1,.version=5};
+    setup(79);
+    setup_upgrade(0,79);
+    M32(owned_collection+0x10)=0x23500;
+    M32(0x23500+0x20)=77;
+    M32(0x23500+0x24)=0x23400;
+    assert(!for_object(audio_object) && !original_for_object(audio_object));
+    setup_upgrade(1,80);
+    assert(!for_object(audio_object) && !original_for_object(audio_object));
+    setup(78);
+    setup_upgrade(0,78);
+    assert(for_object(audio_object)==packages+1 && original_for_object(audio_object)==packages+1);
+    setup_upgrade(1,80);
+    assert(!for_object(audio_object) && !original_for_object(audio_object));
+    memset(packages,0,sizeof packages);
+}
 static uint32_t source_u32(const uint8_t *p) { return (uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|p[3]; }
 static uint32_t hook(Cpu *c,void (*fn)(Cpu *),uint32_t object,unsigned n,const uint32_t *args) {
     Cpu saved=*c; c->ecx=object;
@@ -240,6 +324,7 @@ static void event(Cpu *c,Engine *e,unsigned kind,unsigned selector) {
 }
 int main(int argc,char **argv) {
     assert(argc==5);G=calloc(1,0x2000000);assert(G);
+    unchanged_collections();
     assert(strlen(argv[1])<sizeof oracle_root);strcpy(oracle_root,argv[1]);char *slash=strrchr(oracle_root,'/');assert(slash);*slash=0;
     M32(0x9c21f4)=0x80000;M16(0x9c218c)=128;M8(0x9c204a)=128;
     for(unsigned i=0;i<2;i++) {
@@ -251,23 +336,42 @@ int main(int argc,char **argv) {
     while(spans--) {uint32_t at,n;assert(fread(&at,4,1,mem)==1 && fread(&n,4,1,mem)==1);assert(at+n<0x1000000);assert(fread(G+at,1,n,mem)==n);}fclose(mem);
     MF32(0x9c1b54)=10;M32(0x9c2528)=0x825310;
     FILE *manifest=fopen(argv[1],"r");assert(manifest);char car[16],path[1024],expected[4][6][65];
-    unsigned cars=0,layers=0,tiers=0,rejected=0,authored;
-    while(fscanf(manifest,"%15s %1023s %u",car,path,&authored)==3) {
+    unsigned cars=0,layers=0,tiers=0,rejected=0,authored,keys[4];
+    unsigned upgrade_layers=0,original_layers=0;
+    while(fscanf(manifest,"%15s %1023s %u %x %x %x %x",car,path,&authored,keys,keys+1,keys+2,keys+3)==7) {
         assert(authored==1 || authored==4);
+        int upgrade_fixture=keys[1]!=0;
+        assert(!upgrade_fixture || authored==4);
         for(unsigned t=0;t<authored;t++)for(unsigned k=0;k<6;k++)assert(fscanf(manifest,"%64s",expected[t][k])==1);
         for(unsigned cycle=0;cycle<2;cycle++)for(unsigned tier=0;tier<authored;tier++) {
             assert(allocated==freed && packets_created==packets_destroyed);allocated=freed=0;heap=0x1000000;
-            if(car_audio_load(77,1,car,path)!=1) {++rejected;continue;}
-            char forced[2]={(char)('0'+tier),0};setenv("NFS_TEST_UPGRADE_INTERVAL",forced,1);
-            setup(77);MF32(0x20000+0x3c)=0;
+            if(car_audio_load(keys[0],1,car,path)!=1) {++rejected;continue;}
+            setup(keys[0]);MF32(0x20000+0x3c)=0;
+            Package *original=NULL;
+            if(upgrade_fixture) {
+                unsetenv("NFS_TEST_UPGRADE_INTERVAL");
+                setup_upgrade(tier,keys[tier]);
+                original=original_for_object(audio_object);
+                assert(tier ? !original : original && original->key==keys[0]);
+            } else {
+                char forced[2]={(char)('0'+tier),0};setenv("NFS_TEST_UPGRADE_INTERVAL",forced,1);
+            }
             Cpu c={0};c.esp=0x1f00000;c.cw=0x37f;c.ecx=0x20000;f_004EE3E0_orig(&c);c.esp=0x1f00000;
             if(!cycle)f_004EE1C0(&c);else f_004DC360(&c);MF32(0x20000+0x3c)=1;
             Engine *e=engine(0x20000);assert(e && e->replaced && e->package->version==7);Package *p=e->package;
+            assert(!original || original==p);
             assert(e->tier==p->tiers+tier);++tiers;
             for(int level=-1;level<=5;level++)assert(tier_for_level(p,level)==(unsigned)(level<0?0:(unsigned)level>=authored?authored-1:(unsigned)level));
             for(unsigned k=0;k<6;k++) {
                 unsigned index=k<2?e->tier->layer[k][0]:e->tier->secondary[k-2];Resource *r=p->resource+index;
-                char id[65];hex(r->digest,id);assert(!strcmp(id,expected[tier][k]));if(k<2)++layers;
+                char id[65];hex(r->digest,id);assert(!strcmp(id,expected[tier][k]));
+                if(k<2) {
+                    ++layers;
+                    if(upgrade_fixture && !cycle) {
+                        ++upgrade_layers;
+                        if(original) ++original_layers;
+                    }
+                }
             }
             for(unsigned i=0;i<p->count;i++)if(p->resource[i].kind==2)bank_proof(p->resource+i);
             event(&c,e,0,0);event(&c,e,0,1);event(&c,e,1,0);event(&c,e,2,0);event(&c,e,2,1);event(&c,e,2,2);
@@ -288,9 +392,13 @@ int main(int argc,char **argv) {
         ++cars;
     }
     fclose(manifest);free(stock_source[0]);free(stock_source[1]);free(G);
+    printf("Undercover upgrade lookup: original=%u/56 primary identities, fixed=%u/56; MW and ProStreet unchanged\n",
+        original_layers,upgrade_layers);
     printf("Undercover secondary: cars=%u tiers=%u layers=%u live=%u null=%u rows=%u empty=%u ticks=%u tokens=%u frames=%u PCM_error=%u rejected=%u\n",
         cars,tiers,layers,live_slots,null_slots,selector_rows,empty_rows,program_ticks,token_checks,decoded_frames,max_pcm_error,rejected);
-    return cars==14 && tiers==106 && layers==212 && live_slots==336 && null_slots==144 && selector_rows==312 && empty_rows==144 && decoded_frames==5077075 && !rejected?0:1;
+    return cars==14 && tiers==106 && layers==212 && live_slots==336 && null_slots==144 &&
+        selector_rows==312 && empty_rows==144 && decoded_frames==5077075 && !rejected &&
+        original_layers==14 && upgrade_layers==56?0:1;
 }
 '''
 
@@ -302,6 +410,7 @@ def private(original=False, mutant=None, pc=False):
     if not attr.is_file() or len(images) != 1 or not (ROOT / 'recomp/out/speed_55.c').is_file() or not ffmpeg.is_file():
         print('SKIP private secondary runtime: attributes, disc or translated fragments absent');return False
     attributes = attr.read_bytes(); expected = expectations(attributes)
+    keys = collection_keys()
     if mutant:
         subject='BMW_M6_STK_08' if mutant=='bank' else 'DOD_CHR_BEE_07'
         expected={car: tiers for car, tiers in expected.items() if car==subject}
@@ -341,8 +450,9 @@ def private(original=False, mutant=None, pc=False):
             at = implementation.index('static const struct { const char *car,*sha; } undercover_packages[]=')
             if not pc:
                 implementation = implementation[:at] + re.sub(pattern, lambda m:m[1]+pin+m[2], implementation[at:], count=1)
-            manifest.append(car.lower() + ' ' + str(file) + ' ' + str(len(tiers)) + ' ' + ' '.join(
-                hashlib.sha256(resources[p]).hexdigest() for tier in tiers for p in tier) + '\n')
+            manifest.append(' '.join([car.lower(), str(file), str(len(tiers)),
+                *(f'{key:08x}' for key in keys[car]),
+                *(hashlib.sha256(resources[p]).hexdigest() for tier in tiers for p in tier)]) + '\n')
         file = folder / 'manifest.txt';file.write_text(''.join(manifest))
         overrides = {}
         if mutant in ('selector', 'null'):
@@ -387,7 +497,11 @@ def private(original=False, mutant=None, pc=False):
         def transform(harness):
             old='void f_004F33B0_orig(Cpu *c) { c->eax=0; c->esp+=8; }'
             assert harness.count(old)==1
-            return harness.replace(old,'void fixture_shift_update(Cpu *);\nvoid f_004F33B0_orig(Cpu *c) { fixture_shift_update(c); }')
+            harness=harness.replace(old,'void fixture_shift_update(Cpu *);\nvoid f_004F33B0_orig(Cpu *c) { fixture_shift_update(c); }')
+            dispatch='void dispatch(Cpu *c,uint32_t t) {'
+            assert harness.count(dispatch)==1
+            return harness.replace(dispatch, 'static int fixture_upgrade_call(Cpu *,uint32_t);\n' +
+                dispatch + '\n    if(fixture_upgrade_call(c,t)) return;')
         def check(result):
             if mutant:
                 failures={'selector':'voice && voice->sample.pcm==r->samples[index].pcm',
@@ -401,7 +515,8 @@ def private(original=False, mutant=None, pc=False):
                 assert result.returncode==1 and 'rejected=106' in result.stdout, result.stderr[-3000:]
             else:
                 assert result.returncode==0, result.stderr[-5000:]+result.stdout[-1000:]
-        main = MAIN
+        assert hashlib.sha256(ORIGINAL_LOOKUP.encode()).hexdigest() == '9e114117f9fe88b695a734df3ff3b0a5a13002fb04879aa1ab99b2716b061ddc'
+        main = ORIGINAL_LOOKUP.replace('for_object', 'original_for_object') + '\n' + MAIN
         if pc:
             main = main.replace('decoded_frames==5077075', 'decoded_frames==5002331')
             # ABKC/module controls are LE; embedded S10A/SNR stays BE.

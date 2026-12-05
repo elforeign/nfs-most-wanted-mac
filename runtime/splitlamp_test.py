@@ -103,6 +103,7 @@ id<MTLTexture> new_ms_texture(MTLPixelFormat f,NSUInteger w,NSUInteger h,uint32_
 '''
 POST=r'''
 void end_pass(void){enc=nil;pass_dirty=1;if(lamp_n&&!lamp_flushing&&!lamp_replay)lamp_flush(0);}
+void render_flush_frame_clear(void) {} // The fixture never queues a guest clear.
 static void draw_impl(uint32_t a,uint32_t b,int c,int32_t d,uint32_t e,uint32_t f,uint32_t g,uint32_t h,uint32_t i,uint32_t j,uint32_t k){
  (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;
  [enc setViewport:(MTLViewport){dev.viewport[0],dev.viewport[1],dev.viewport[2],dev.viewport[3],0,1}];
@@ -149,7 +150,7 @@ def source():
     storage='\n'.join(re.search(r'^static '+declaration+r'.*$',src,re.M)[0] for declaration in (
         r'RenderTex lamp_rt;',r'int lamp_replay;',r'uint64_t lamp_serial;',r'uint64_t lamp_valid\[2\];'))+'\n'
     storage+=function(src,'lamp_prepare')+'\n'
-    storage+=src[src.index('static id lamp_rec;'):src.index('void end_pass(void) {')]
+    storage+=src[src.index('static id lamp_rec;'):src.index('void end_encoder(void) {')]
     return PRE+storage+'\n'+ '\n'.join(function(src,n) for n in ['lamp_open','lamp_flush','lamp_record','render_lamp_source_view'])+POST
 
 

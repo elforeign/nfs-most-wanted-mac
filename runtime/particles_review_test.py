@@ -1040,6 +1040,7 @@ int main(void){char *s=particle_t0_patch(NULL);if(!s)return 1;puts(s);free(s);}
         src += function(files['particles_physical.c'], name) + '\n'
     src += '''
 typedef struct {int unused;} SmResult;
+static const int diag_on = 0;
 char *mat_replace(const uint32_t *t,uint32_t n,const SmResult *r,int *id){*id=1;return particle_t0_patch(NULL);}
 int mat_is_particle(int id){return id==1;}
 '''

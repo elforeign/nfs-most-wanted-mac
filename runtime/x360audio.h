@@ -18,6 +18,7 @@ int x360audio_open(const char *win, const char *host);
 // NULL on malformed/missing required presets; inputs are unchanged, *out_size is zero on failure.
 uint8_t *x360audio_merge_memory(const uint8_t *pc, size_t pc_size, const uint8_t *x360, size_t x360_size,
                               int mix, int reverb, size_t *out_size);
+void x360music_warm(void);
 int x360music_open(const char *win, X360MusicHandle *out);
 size_t x360music_read(X360MusicHandle *h, void *dst, size_t n);
 int64_t x360music_seek(X360MusicHandle *h, int64_t distance, unsigned method);

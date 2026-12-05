@@ -7,6 +7,8 @@
 // HEVC accepted=0 vs 1. Capture recording/replay/live=181/181/181 vs removed
 // hook 181/181/0. Off: 3110400 identical NV12 bytes, 0 live sessions/submissions;
 // faulty luma changes 2073600 bytes. All measured controls run in the driver.
+// A fifth outstanding frame and injected VT submit/callback/flush errors all
+// report -12915 with distinct origins. The fifth submission never reaches VT.
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <mutex>
@@ -17,7 +19,7 @@
 #include <chrono>
 static unsigned liveCreates,liveSubmits,liveRetains,liveReleases;
 static CFStringRef rejectProperty;
-static bool deferOutput,failSubmission,rejectHardware,failCreation;
+static bool deferOutput,failSubmission,failFlush,rejectHardware,failCreation;
 static VTCompressionSessionRef latestSession;
 static VTCompressionOutputCallback liveCallback;
 struct HeldOutput { void *context,*source; OSStatus status; VTEncodeInfoFlags flags; CMSampleBufferRef sample; };
@@ -55,8 +57,12 @@ static OSStatus liveCopy(VTSessionRef session,CFStringRef key,CFAllocatorRef all
 static OSStatus liveSubmit(VTCompressionSessionRef s,CVImageBufferRef image,CMTime pts,CMTime duration,
         CFDictionaryRef options,void *context,VTEncodeInfoFlags *flags) {
     ++liveSubmits;
-    if(failSubmission) return kVTVideoEncoderMalfunctionErr;
+    if(failSubmission) return kVTVideoEncoderNotAvailableNowErr;
     return VTCompressionSessionEncodeFrame(s,image,pts,duration,options,context,flags);
+}
+static OSStatus liveComplete(VTCompressionSessionRef session,CMTime until) {
+    if(failFlush) return kVTVideoEncoderNotAvailableNowErr;
+    return VTCompressionSessionCompleteFrames(session,until);
 }
 static CVPixelBufferRef liveRetain(CVPixelBufferRef pixel) { ++liveRetains; return CVPixelBufferRetain(pixel); }
 static void liveRelease(CVPixelBufferRef pixel) { ++liveReleases; CVPixelBufferRelease(pixel); }
@@ -64,6 +70,7 @@ static void liveRelease(CVPixelBufferRef pixel) { ++liveReleases; CVPixelBufferR
 #define VTSessionSetProperty liveSet
 #define VTSessionCopyProperty liveCopy
 #define VTCompressionSessionEncodeFrame liveSubmit
+#define VTCompressionSessionCompleteFrames liveComplete
 #define CVPixelBufferRetain liveRetain
 #define CVPixelBufferRelease liveRelease
 #ifndef LIVE_ENCODE_SOURCE
@@ -74,6 +81,7 @@ static void liveRelease(CVPixelBufferRef pixel) { ++liveReleases; CVPixelBufferR
 #undef VTSessionSetProperty
 #undef VTSessionCopyProperty
 #undef VTCompressionSessionEncodeFrame
+#undef VTCompressionSessionCompleteFrames
 #undef CVPixelBufferRetain
 #undef CVPixelBufferRelease
 #define main recorder_main
@@ -112,10 +120,13 @@ static std::vector<uint8_t> payload(CMSampleBufferRef sample) {
     if(status) fprintf(stderr,"payload copy status=%d bytes=%zu samples=%ld ready=%d\n",(int)status,data.size(),(long)CMSampleBufferGetNumSamples(sample),CMSampleBufferDataIsReady(sample));
     check(!status,"copy compressed payload"); return data;
 }
-static void releaseHeld() {
+static void releaseHeld(OSStatus injectedStatus=0) {
     std::vector<HeldOutput> output;
     { std::lock_guard<std::mutex> lock(heldLock); output.swap(held); }
-    for(auto p:output) { liveCallback(p.context,p.source,p.status,p.flags,p.sample); if(p.sample) CFRelease(p.sample); }
+    for(auto p:output) {
+        liveCallback(p.context,p.source,injectedStatus?injectedStatus:p.status,p.flags,p.sample);
+        if(p.sample) CFRelease(p.sample);
+    }
 }
 static void negotiatedProfile() {
     auto value=[](const char *key,const char *expected) {
@@ -305,8 +316,11 @@ static void lifetime() {
     CVPixelBufferRelease(extra); CFRelease(pool);
     failSubmission=true; auto pixel=image(); live::Encoder failed(live::Profile::youtube(320,180));
     check(!failed.encode(pixel,kCMTimeZero,CMTimeMake(1,60)) && failed.status() && !failed.pending(),"submission error retires its surface reference");
+    check(failed.status()==kVTVideoEncoderNotAvailableNowErr && failed.failure().source==live::EncoderFailure::Source::submit &&
+        failed.submissions()==1 && failed.peakPending()==1,"VT submission status has its own origin");
     CVPixelBufferRelease(pixel); check(liveRetains==liveReleases,"submission failure balances references");
-    printf("lifetime: blocked=4 recycled=4 submission-error pending=0 refs=%u/%u\n",liveRetains,liveReleases);
+    printf("lifetime: blocked=4 recycled=4 status=%d origin=%s pending=0 refs=%u/%u\n",
+        (int)failed.status(),failed.failure().reason(),liveRetains,liveReleases);
 }
 static void overload() {
     live::Encoder encoder(live::Profile::youtube(320,180));
@@ -318,8 +332,34 @@ static void overload() {
     auto pixel=image(); bool accepted=encoder.encode(pixel,CMTimeMake(4,60),CMTimeMake(1,60)); CVPixelBufferRelease(pixel);
     printf("overload: fifth accepted=%d pending=%u status=%d refs=%u\n",accepted,encoder.pending(),(int)encoder.status(),liveRetains); fflush(stdout);
     check(!accepted && encoder.pending()==4 && encoder.status() && liveRetains==4,"live overload leaves four recording surfaces available");
-    releaseHeld(); deferOutput=false;
+    releaseHeld(kVTVideoEncoderNotAvailableNowErr); deferOutput=false;
     check(!encoder.pending() && liveRetains==liveReleases,"live overload retires all surface references");
+    auto failure=encoder.failure();
+    check(failure.code==kVTVideoEncoderNotAvailableNowErr && failure.source==live::EncoderFailure::Source::pendingLimit &&
+        failure.pending==4 && encoder.peakPending()==4 && encoder.submissions()==4,"first error retains four-frame saturation evidence");
+    printf("overload: origin=%s pending_at_error=%u peak_pending=%u submits=%llu\n",
+        failure.reason(),(unsigned)failure.pending,encoder.peakPending(),(unsigned long long)encoder.submissions());
+}
+static void vtOutputFailure() {
+    auto profile=live::Profile::youtube(320,180);
+    live::Encoder callback(profile);
+    deferOutput=true;
+    auto pixel=image();
+    check(callback.encode(pixel,kCMTimeZero,CMTimeMake(1,60)),"callback failure fixture submission");
+    CVPixelBufferRelease(pixel);
+    callback.complete();
+    check(held.size()==1,"one callback to inject");
+    releaseHeld(kVTVideoEncoderNotAvailableNowErr); deferOutput=false;
+    auto failure=callback.failure();
+    check(failure.code==kVTVideoEncoderNotAvailableNowErr && failure.source==live::EncoderFailure::Source::callback &&
+        failure.pending==1 && !callback.pending() && !callback.frames() && liveRetains==liveReleases,"VT callback status retires its pending frame");
+    live::Encoder flush(profile);
+    failFlush=true; flush.complete(); failFlush=false;
+    check(flush.status()==kVTVideoEncoderNotAvailableNowErr && flush.failure().source==live::EncoderFailure::Source::flush &&
+        !flush.failure().pending && !flush.submissions(),"VT flush status has its own origin");
+    printf("VT status: callback=%d/%s pending_at_error=%u; flush=%d/%s pending_at_error=%u\n",
+        (int)failure.code,failure.reason(),(unsigned)failure.pending,
+        (int)flush.status(),flush.failure().reason(),(unsigned)flush.failure().pending);
 }
 static void routing() {
     live::Encoder encoder(live::Profile::youtube(320,180));
@@ -406,6 +446,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     std::string mode=argv[1];
     if(mode=="headers") headers(argv[2]); else if(mode=="sizes") profileSizes(argv[2]); else if(mode=="negotiation") negotiation();
     else if(mode=="overload") overload(); else if(mode=="dimensions") dimensions(); else if(mode=="lifetime") lifetime(); else if(mode=="routing") routing();
+    else if(mode=="vt-output-failure") vtOutputFailure();
     else if(mode=="file-failure") liveFileFailureProof(argv[2]);
     else captureProof(argv[1],argv[2]);
     return 0;

@@ -136,6 +136,7 @@ static int particle_inverse(const float *input, float output[4][4]) {
     return 1;
 }
 void particles_physical_constants(MatConsts *out, unsigned view_id, const uint32_t viewport[4]) {
+    if (diag_on && postfx_look_variant("smokeref")) out->k[3][2] = 1;
     if(!particles_physical_enabled() || (view_id!=1 && view_id!=2) || !viewport[2] || !viewport[3])return;
     uint32_t view=M32(0x009195E0u+view_id*0x70u);
     if(!view || !particle_inverse((const float *)(G+view+0x80),&out->k[4]))return;

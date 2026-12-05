@@ -532,3 +532,10 @@ suspension, contact, steering and brake envelopes, and nitrous kits.
 Superleggera keeps its own save ID and fit with the authored LP560-4 tuning
 link. Reimport existing Undercover cars to add source performance. Earlier
 approved generations still load and retain save compatibility.
+
+Seven Undercover PC imports with source performance carry front and rear
+service brake curves in CPF5. Live brake torque scales with road speed using
+the installed MW brake layout and the source curve's gain from zero mph.
+MW applies its usual pedal and brake-lock multipliers to that torque.
+Reimport to add the curves. Set `NFS_ADDCAR_UC_BRAKES=off` at startup to
+hold each axle at its zero-speed brake torque.

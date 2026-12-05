@@ -6,7 +6,7 @@
 // D3DQUERYTYPE_OCCLUSION on Metal visibility results. The PC hides its sun this way: the sun's screen-space layers
 // (FUN_006d04e0, SunTextures) scale their alpha by a visibility at 0x93E030 (FUN_006c0160, 006C024F), which
 // FUN_006d0350 keeps from a ring of four occlusion queries (made by FUN_006c00d0): each frame a 32x32 quad at the
-// sun's screen position, z 0.999, depth-tested against the scene, and the query from three frames back read with
+// sun's screen position, z 0.999, depth-tested against the scene, and the query from the previous frame read with
 // GetData(flags 0, 4 bytes), its return ignored (not ready reads as 0 pixels), as pixels / 1024, smoothed. The X360
 // has the same object (LensFlare, 82440090). With every query answering "visible" the sun shone through tunnel and
 // underpass ceilings.
@@ -63,6 +63,9 @@ static void query_test_ab(void) { }
 // Issue (D3DISSUE_END 1, D3DISSUE_BEGIN 2) of an occlusion query.
 void render_query_issue(Obj *q, uint32_t flags) {
     if (!mtl) return;
+#if NFS_GAME == NFS_GAME_MW
+    render_tree_batch_flush();
+#endif
     if (flags & 2) query_test_ab();
     Obj *a = obj(q_active);
     if (a && (flags & 2)) render_query_issue(a, 1);      // one query counts at a time (D3D9 doesn't nest them either)
@@ -79,12 +82,68 @@ void render_query_issue(Obj *q, uint32_t flags) {
         q_active = 0;
     }
 }
-// 1 with the visible pixels once the query's frame has finished on the GPU, 0 while it is still pending.
-int render_query_result(Obj *q, uint32_t *pixels) {
+static int sun_query_result(Obj *q, uint32_t *pixels) {
+    typedef struct { uint32_t guest; uint64_t id, serial; } SunQuery;
+    static SunQuery recent[2];
+    static uint32_t last_pixels;
+    static uint64_t last_serial;
+    static int have_result;
+    if (q->q_state != 2 || q_fake || q->q_serial >= frame_serial)
+        return render_query_result(q, pixels, 0);
+    // With foliage batching, N-2 can still be in flight. Check both recent
+    // queries before following the guest's ring to N-1.
+    uint32_t completed;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!recent[i].guest) continue;
+        Obj *previous = obj(recent[i].guest);
+        if (!previous || previous->resource_id != recent[i].id) {
+            if (i == 1) {
+                recent[0] = recent[1] = (SunQuery){0};
+                have_result = 0;
+            }
+            continue;
+        }
+        if (previous->q_serial == recent[i].serial && (!have_result || previous->q_serial > last_serial) &&
+            render_query_result(previous, &completed, 0)) {
+            last_pixels = completed; last_serial = previous->q_serial; have_result = 1;
+        }
+    }
+    if (q->q_serial >= recent[1].serial) {
+        if (q->q_serial > recent[1].serial) recent[0] = recent[1];
+        recent[1] = (SunQuery){q->guest, q->resource_id, q->q_serial};
+    }
+    if (render_query_result(q, pixels, 0)) {
+        if (!have_result || q->q_serial >= last_serial) {
+            last_pixels = *pixels; last_serial = q->q_serial; have_result = 1;
+        }
+        return 1;
+    }
+    if (!have_result) return 0;
+    *pixels = last_pixels;
+    if (diag_on) {
+        static uint64_t fallback_frames, fallback_frame;
+        if (fallback_frame != frame_serial) {
+            fallback_frame = frame_serial;
+            diag_event("render: sun query fallback frames=%llu frame=%llu completed=%llu pixels=%u",
+                       (unsigned long long)++fallback_frames, (unsigned long long)frame_serial,
+                       (unsigned long long)last_serial, last_pixels);
+        }
+    }
+    return 1;
+}
+// 1 with a completed pixel count, 0 while pending without a completed sun result.
+int render_query_result(Obj *q, uint32_t *pixels, int sun) {
+    // The sun reads (next + 3) & 3: the previous frame, not three frames ago.
+    // That frame may still be running. Its caller ignores S_FALSE, so GPU load
+    // (including a different shadow fit) otherwise changes the visible glare.
+    // Reuse its last completed depth-tested count, including zero under roofs,
+    // without waiting for the GPU. Other queries keep their pending response.
+    if (sun) return sun_query_result(q, pixels);
     if (q->q_state != 2) return 0;
     if (q_fake) { *pixels = 1000; return 1; }
     if (q->q_cached) { *pixels = q->q_result; return 1; }
-    if (q->q_serial >= frame_serial || in_flight(q->q_serial)) return 0;
+    if (q->q_serial >= frame_serial) return 0;
+    if (in_flight(q->q_serial)) return 0;
     uint64_t n = 0;
     for (uint32_t i = 0; i < q->q_nseg; ++i) n += ((uint64_t *)vis_buf.contents)[q->q_slot[i]] / (q->q_samples[i] ? q->q_samples[i] : 1);
     q->q_result = n > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)n;

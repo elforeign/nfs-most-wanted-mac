@@ -22,6 +22,7 @@
 #include "pub_update_write.h"
 #include "game_select.h"
 #include "pub_update_manifest.h"
+#include "pub_update_trust.h"
 
 static const uint64_t ChecksumCap = 4096;
 #if defined(PUB_UPDATE_HELPER_TESTING)
@@ -248,9 +249,12 @@ static PUMManifest Authenticate(NSString *manifest, NSString *signature) {
     NSData *raw = ProofBytes([manifest stringByAppendingString:@".part"], PUM_MANIFEST_MAX);
     NSData *sig = ProofBytes([signature stringByAppendingString:@".part"], PUM_SIGNATURE_MAX);
     PUMManifest proof;
-    if (!pum_verify(raw.bytes, raw.length, sig.bytes, sig.length,
-                    Repository.UTF8String, Product, tag.UTF8String, &proof))
-        Fail(@"Release publisher signature or manifest is invalid.");
+    NSString *support = PUTrustSupport();
+#if defined(PUB_UPDATE_HELPER_TESTING)
+    support = jobPath.stringByDeletingLastPathComponent;
+#endif
+    const char *error = PUVerifyUpdate(raw, sig, Repository.UTF8String, Product, tag.UTF8String, &proof, support);
+    if (error) Fail([NSString stringWithUTF8String:error]);
     if (proof.dmg.bytes > AssetCap || proof.checksum.bytes > ChecksumCap)
         Fail(@"Signed release asset exceeds the download size limit.");
     return proof;

@@ -486,9 +486,9 @@ with tempfile.TemporaryDirectory(prefix='rt-native-') as directory:
         reordered = replace_once(production, '    id<MTLBlitCommandEncoder> b = nil;',
                                  '    id<MTLBlitCommandEncoder> b = nil; RTNative *delayed = nil;')
         reordered = replace_once(reordered, invoke, '            delayed = entry;')
-        reordered = replace_once(reordered, '    for (MTLCommandBufferHandler h in c->handlers)',
+        reordered = replace_once(reordered, '}\n\nstatic int replay_comparison(',
             '    if (delayed) delayed->encode(real, delayed->bytes.bytes, delayed->bytes.length, delayed->resources);\n'
-            '    for (MTLCommandBufferHandler h in c->handlers)')
+            '}\n\nstatic int replay_comparison(')
         reordered_exe = compile_test('reordered', reordered)
         report, _ = pixels(reordered_exe, 'reordered', 1, expected=1)
         assert 'bad_pixels=1536/1536' in report and 'calls=3/3' in report, report

@@ -231,6 +231,13 @@ int probe_dump_frame(void) {
     return now - race_t0 >= feat_at[cur];
 }
 
+// rt_sun.m: the shadows signature is a raster-map signature (every map lookup in shadow), so its base, signature and after
+// passes draw with the raster directional map only; Most Wanted's ray sun shadows (default On) would otherwise cover it.
+int probe_shadows_raster(void) {
+    if (nfeats <= 0 || phase == 6 || strcmp(names[feats[cur]], "shadows")) return 0;
+    return (phase >= 1 && phase <= 4) || probe_dump_frame();
+}
+
 // pacing.c, at the end of each main-loop pass: 1 = drop this pass's real time (the next pass draws the same scene).
 int probe_hold(void) {
     if (phase == 1) { phase = 2; probe_sig = 1 << feats[cur]; applied = 0; return 1; }

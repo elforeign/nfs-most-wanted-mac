@@ -89,6 +89,7 @@ static void reads_roll(RenderTex *r) {     // a new frame: this frame's read cou
 }
 void msaa_resolve(RenderTex *r) {
     if (!r || !r->ms) return;
+    if (r == &bb_rt || r == &ad_rt) render_flush_frame_clear();
     reads_roll(r); ++r->reads;
     if (!r->stale) return;
     if (enc && !(r == &bb_rt && resolve_magenta))

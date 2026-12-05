@@ -412,7 +412,7 @@ def _match(source, files, logical, release, selected, releases):
                       globalb is not None and globalb[2] in CARBON_OLD_GLOBALB_SIZES)
         raise _SharedMismatch(label + " shared files did not match: " + ", ".join(problems),
                               len(signature), old_carbon,
-                              bool(exe and exe["sha256"] == release["executable"]["sha256"]))
+                              bool(exe and exe["sha256"] == release["executable"].get("sha256")))
 
     # Keep pairs together: geometry from one known release and textures from
     # another do not establish a known conversion input pair.

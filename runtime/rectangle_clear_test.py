@@ -7,6 +7,8 @@
 
 
 
+
+
 """
 from pathlib import Path
 import os
@@ -67,10 +69,16 @@ text = mw_source(RUNTIME / 'render.m')
 helpers = text.split('// BEGIN rectangle clear helpers', 1)[1].split('// END rectangle clear helpers', 1)[0]
 helpers = helpers[helpers.index('\n'):]
 entry = 'void render_clear(' + text.split('void render_clear(', 1)[1].split('// BEGIN offline upload test:', 1)[0]
+frame_state = text[text.index('static struct {\n    uint32_t flags, color, stencil;'):]
+frame_state = frame_state.split('static void open_game_pass(', 1)[0]
+frame_state += 'void end_pass(void) {' + text.split('void end_pass(void) {', 1)[1].split('// The lamp target', 1)[0]
+frame_state += 'static void begin_pass(void) {' + text.split('static void begin_pass(void) {', 1)[1].split('static void open_game_pass(', 1)[0]
+frame_state += 'static int queue_frame_clear(' + text.split('static int queue_frame_clear(', 1)[1].split('void render_clear(', 1)[0]
 with tempfile.TemporaryDirectory(prefix='rectangle-clear-') as scratch:
     scratch = Path(scratch)
     (scratch / 'rectangle_helpers.inc').write_text(helpers)
     (scratch / 'rectangle_entry.inc').write_text(entry)
+    (scratch / 'frame_clear_state.inc').write_text(frame_state)
     exe = scratch / 'clear'
     command = ['clang', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-fobjc-arc',
                '-I', RUNTIME, '-I', ROOT / 'recomp', '-I', scratch,
@@ -78,16 +86,21 @@ with tempfile.TemporaryDirectory(prefix='rectangle-clear-') as scratch:
                '-framework', 'Metal', '-framework', 'Foundation', '-framework', 'QuartzCore', '-o', exe]
     run(command)
     run([exe, '--cpu'])
+    run([exe, '--frame-clear-gbuffer'])
+    # Force the old pass for the split-versus-folded encoder count.
+    split_control = subprocess.run([str(exe), '--frame-clear-split'], capture_output=True, text=True)
+    assert split_control.returncode == 1 and 'frame clear check 1: 1 passes, expected 0' in split_control.stderr, split_control.stderr
+    print('PASS split-clear control: old path already opened 1 encoder before the first draw (expected 0)', flush=True)
     run([exe, '--sources', scratch])
     # xcrun's downloaded-toolchain lookup uses its per-user temporary cache. Resolve with
     # the standard Darwin temp root, then keep compiler scratch/module outputs in this test's dir.
     tool_tmp = os.environ.get('OT_TOOL_TMPDIR', os.environ.get('TMPDIR', '/tmp/'))
     metal = subprocess.check_output(['xcrun', '--find', 'metal'],
                                     env={**os.environ, 'TMPDIR': tool_tmp}, text=True).strip()
-    for i in range(16):
+    for i in range(32):
         run([metal, '-fmodules-cache-path=' + str(scratch / 'modules'), '-c', scratch / f'clear{i}.metal', '-o', scratch / f'clear{i}.air'],
             env={**os.environ, 'TMPDIR': str(scratch) + '/'})
-    print('PASS offline Metal compile: 16 attachment masks', flush=True)
+    print('PASS offline Metal compile: 32 attachment masks', flush=True)
     # This CPU control is the actual extracted clip function with intersections removed.
     broken_helpers = helpers.replace('return rect ? clear_intersect(bounds, (ClearRect){rect[0], rect[1], rect[2], rect[3]}) : bounds;',
                                      '(void)rect; return bounds;')
@@ -108,7 +121,7 @@ with tempfile.TemporaryDirectory(prefix='rectangle-clear-') as scratch:
     print('PASS broken SP control: '+control.stderr.strip(),flush=True)
     (scratch / 'rectangle_entry.inc').write_text(entry)
     run(command)
-    if os.environ.get('CODEX_GPU_CHECK') == '1':
+    if os.environ.get('CODEX_GPU_CHECK') == '1' or os.environ.get('NFS_GPU_SANDBOX') == '1':
         run([exe], env={**os.environ, 'MTL_DEBUG_LAYER': '1', 'NFS_RENDER_THREAD': '1'})
         print('PASS GPU positive matrix: 48/48 configurations (24 direct, 24 replay)', flush=True)
         mutant = entry.replace('    flags &= 7;',

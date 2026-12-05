@@ -112,6 +112,7 @@ int mat_grass_enabled(void);
 // Explicit replacement interface; variant 0 always remains the original PC shader.
 enum { MAT_GRASS_VS_BUF = 20, MAT_GRASS_PS_BUF = 5 };
 char *mat_grass_shader(const SmResult *pc, int stage, int shell, uint16_t input_int, uint16_t input_uint); // 0..4 Grass, 5..9 Transition
+char *mat_headlights_shader(const char *source, int stage);
 int mat_grass_constants(const SmResult *pcvs, const SmResult *pcps, const float (*vsc)[4], const float (*psc)[4], float out[64][4]);
 uint32_t mat_grass_texture(int slot);     // queued TextureInfo -> D3D texture; opacity is slot 4, specular slot 3
 int mat_grass_shadow_slot(const SmResult *pc);
@@ -166,6 +167,10 @@ void mat_glass_frame(void);                // Present: BOOT_DIAG per-second `gla
 // R28 tree shading: X360 billboardshader standard/p0 (09BF5164/09BF6634) on PC tree (effect 6) draws whose material
 // has X360 Params (trees.h). Default PC.
 enum { MAT_VARIANT_TREES = 0x102, MAT_TREES_VS_BUF = 20, MAT_TREES_PS_BUF = 5 };
+enum {
+    MAT_TREES_EARLY = 0x1000, MAT_TREES_ZERO = 0x2000, MAT_TREES_DEPTH = 0x8000,
+    MAT_TREES_VARIANTS = MAT_TREES_EARLY | MAT_TREES_ZERO | MAT_TREES_DEPTH
+};
 enum { TREES_NO_DRAW, TREES_UNMATCHED, TREES_PC, TREES_VIEW, TREES_STATE, TREES_CONSTANTS, TREES_SHADER, TREES_PIPELINE, TREES_SKIP_COUNT };
 typedef struct MatTreesDraw { uint32_t mesh, view; int skip, emitted; float world_view[3][4], params[4], centre[3]; int alpha_ref; } MatTreesDraw;
 extern MatTreesDraw mat_trees_draw;        // next D3D draw of a 006D7660 / 006E0200 tree record; game thread only
@@ -176,6 +181,8 @@ int mat_trees_enabled(void);
 void mat_trees_emit(int blended);          // render.m: the replaced draw went out (blended: with its second pass)
 // NULL unless tokens are the PC tree t0 VS / PS.
 char *mat_trees_shader(const uint32_t *tokens, uint32_t n, const SmResult *pc, int stage, uint16_t input_int, uint16_t input_uint);
+char *mat_trees_shader_variant(const uint32_t *tokens, uint32_t n, const SmResult *pc, int stage,
+                              uint16_t input_int, uint16_t input_uint, unsigned variant);
 int mat_trees_constants(const SmResult *pcvs, const float (*vsc)[4], float out[32][4]);
 void mat_trees_failure(int pipeline);
 void mat_trees_frame(void);                // Present: BOOT_DIAG per-second `trees:` line, including zero intervals

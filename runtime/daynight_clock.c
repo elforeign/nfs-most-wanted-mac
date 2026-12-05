@@ -54,6 +54,11 @@ void daynight_clock_step(DaynightClock *clock, const DaynightClockInput *input,
 #include <stdlib.h>
 #include <strings.h>
 
+static void (*menu_policy)(DaynightMode *, double *);
+static DaynightClock clock_policy;
+DaynightClock *daynight_lighting_clock(void) { return &clock_policy; }
+void daynight_lighting_clock_setup(void (*policy)(DaynightMode *, double *)) { menu_policy = policy; }
+
 static const char *const modes[] = {"Game", "Cycle", "Fixed"};
 static Setting mode_setting = {
     .id = "gameplay.daynight_mode", .category = SET_GAMEPLAY, .label = "Day and night",
@@ -132,15 +137,15 @@ static void clock_diagnostic(const DaynightClockInput *input, const DaynightCloc
 }
 
 static void clock_driver(const DaynightClockInput *input, DaynightClockOutput *output) {
-    static DaynightClock clock;
     // settings_init exports saved preferences after constructors have run.
     const char *text = getenv("NFS_DAYNIGHT_MODE");
     DaynightMode mode = text && !strcasecmp(text, "cycle") ? DAYNIGHT_CYCLE :
                        text && !strcasecmp(text, "fixed") ? DAYNIGHT_FIXED : DAYNIGHT_GAME;
     double hour = number("NFS_DAYNIGHT_HOUR", 12, 0, 24);
+    if (menu_policy) menu_policy(&mode, &hour);
     double rate = number("NFS_TEST_DAYNIGHT_RATE", DAYNIGHT_SECONDS_PER_HOUR, .000001, 1e9);
     double start = number("NFS_TEST_DAYNIGHT_START", NAN, 0, 24);
-    daynight_clock_step(&clock, input, mode, hour, rate, start, output);
+    daynight_clock_step(&clock_policy, input, mode, hour, rate, start, output);
     if (diag_on) clock_diagnostic(input, output, mode);
 }
 

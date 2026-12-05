@@ -36,6 +36,8 @@
 #include "looppace.h"
 #include <stdint.h>
 void present_timing_wait(uint64_t deadline, uint64_t woke, uint64_t acquired);
+int render_frame_pace_deadline(uint64_t *deadline);
+void render_frame_pace_started(uint64_t acquired);
 #include "pacewait.h"
 
 #define SCHEDULER 0x009203B0u              // Scheduler::fgScheduler
@@ -71,6 +73,8 @@ int pacing_lockstep(void) {
 int pacing_lockstep_now(void) { return pacing_lockstep() && M32(0x00925E90u) == 6; }   // racing (GAMEFLOW_STATE)
 #define lockstep_now pacing_lockstep_now
 static int sim_hz;
+void simrate_tire_set_hz(int hz);
+void simrate_brake_set_hz(int hz);
 static int sim_auto;
 static uint64_t sim_refresh_at;
 static uint32_t presents, presents_adv;    // Presents so far (pacing_present), and at the last AdvanceRealTime
@@ -124,6 +128,8 @@ void f_006484E0(Cpu *c) {
             sim_refresh_at = host_ticks() + 1000000000ull;
         }
         sim_hz = hz;
+        simrate_tire_set_hz(hz);
+        simrate_brake_set_hz(hz);
         fprintf(stderr, "boot: sim at %d Hz%s\n", hz, e ? " (NFS_SIMHZ)" : pace_on() ? " (display refresh)" : "");
     }
     MF32(c->esp + 4) = 1.0f / (float)sim_hz;
@@ -216,27 +222,51 @@ void f_0057CA60(Cpu *c) {
 // same real time (the extra ticks run here, the rest and the per-frame part in the original), so a Mac that can't
 // keep up with the tick rate still keeps game time down to 10 fps, as the original did.
 uint32_t call_guest(Cpu *c, uint32_t fn, int n, const uint32_t *args);
+static void run_tick(Cpu *c, uint32_t self) {         // one tick of RunNormalSpeed's loop
+    for (uint32_t phase = 0; phase < 8; ++phase) {
+        uint32_t head = M32(M32(self + 0x10) + 4);
+        for (uint32_t node = M32(head); node != M32(M32(self + 0x10) + 4); node = M32(node)) {
+            uint32_t task = M32(node + 8), args[2] = {M32(self + 0x28), phase}, esp = c->esp;
+            c->ecx = task;
+            call_guest(c, M32(M32(task) + 4), 2, args);
+            c->esp = esp;
+        }
+    }
+    uint32_t esp = c->esp;
+    call_guest(c, 0x00633EF0u, 0, NULL);                // queued events
+    c->esp = esp;
+    M32(self + 0x28) += 1;
+}
+int user32_simclock_live(void);
+int user32_simclock_step(void);
 void f_00642DB0(Cpu *c) {
     uint32_t self = c->ecx, n = M32(c->esp + 4);
     if (n > catching_up) catching_up = n;
     uint32_t cap = (M8(0x009203ACu) == 0) * 4 + 2;
+    if (user32_simclock_live()) {
+        // NFS_SIMCLOCK=1 (replays only): the same steps the original and the scaled cap below would run, one at a
+        // time, so a recorded input stamped with step T (BOOT_KEYS seq:sim:) is applied after step T and the next
+        // step reads it: the input update (IOModule::Update, once per pass otherwise) runs again between steps
+        uint32_t total = M8(self + 0x24) && n ? 1 : n, capx = sim_hz > 60 ? cap * (uint32_t)sim_hz / 60 : cap;
+        if (M32(0x009B0FA0u) != 5 && total > capx) total = capx;
+        for (uint32_t k = 1; k < total; ++k) {
+            run_tick(c, self);
+            if (user32_simclock_step()) {
+                uint32_t esp = c->esp, io = call_guest(c, 0x00634370u, 0, NULL);   // IOModule::GetIOModule
+                c->ecx = io;
+                call_guest(c, 0x00645EC0u, 0, NULL);                              // IOModule::Update
+                c->esp = esp;
+            }
+        }
+        c->ecx = self;
+        M32(c->esp + 4) = total ? 1 : 0;
+        f_00642DB0_orig(c);
+        if (total) user32_simclock_step();
+        return;
+    }
     if (sim_hz > 60 && M32(0x009B0FA0u) != 5 && !(M8(self + 0x24) && n) && n > cap) {
         uint32_t want = n < cap * (uint32_t)sim_hz / 60 ? n : cap * (uint32_t)sim_hz / 60;
-        for (uint32_t k = cap; k < want; ++k) {                 // the ticks beyond the original limit
-            for (uint32_t phase = 0; phase < 8; ++phase) {
-                uint32_t head = M32(M32(self + 0x10) + 4);
-                for (uint32_t node = M32(head); node != M32(M32(self + 0x10) + 4); node = M32(node)) {
-                    uint32_t task = M32(node + 8), args[2] = {M32(self + 0x28), phase}, esp = c->esp;
-                    c->ecx = task;
-                    call_guest(c, M32(M32(task) + 4), 2, args);
-                    c->esp = esp;
-                }
-            }
-            uint32_t esp = c->esp;
-            call_guest(c, 0x00633EF0u, 0, NULL);                // queued events
-            c->esp = esp;
-            M32(self + 0x28) += 1;
-        }
+        for (uint32_t k = cap; k < want; ++k) run_tick(c, self);   // the ticks beyond the original limit
         c->ecx = self;
         M32(c->esp + 4) = cap;
     }
@@ -297,6 +327,8 @@ static void refresh_sim_rate(uint32_t scheduler, int lockstep) {
         if (elapsed >= 0) hud_tick0 = ticks - (uint32_t)((uint64_t)elapsed * hz / sim_hz);
     }
     sim_hz = hz;
+    simrate_tire_set_hz(hz);
+    simrate_brake_set_hz(hz);
     fprintf(stderr, "boot: sim at %d Hz (display refresh)\n", hz);
 }
 void f_0065C6D0(Cpu *c) {
@@ -313,12 +345,31 @@ void f_0065C6D0(Cpu *c) {
     int held = (diag_on && sign_diag_on && sign_diag_hold()) | (diag_on && traffic_detail_ab_hold()) | postfx_ab_hold() | probe_hold() | carpaint_ab_hold() | portmenu_hold() | detail_ab_hold() | envcube_ab_hold();   // probe.m, BOOT_DIAG_PROBE: the same (base, signature, after)
     if (held) hold_real_time(c);
     uint32_t s = M32(SCHEDULER);
-    int frame_pass = presents != presents_adv, lock = sim_hz && s && lockstep_now();
+    int frame_pass = presents != presents_adv, lock = sim_hz && s && lockstep_now(), burst = 1;
     refresh_sim_rate(s, lock);
     presents_adv = presents;
     if (lock) {                            // NFS_LOCKSTEP: this pass's real time is one tick if it was a frame, else none
         lock_tick = frame_pass && !held;   // (the pass that enters the race was timed by the wall clock before: dropped)
-        MF32(RealTimeElapsed) = lock_tick ? 1.0f / (float)sim_hz : 0.0f;
+        // BOOT_DIAG_TICKBURST=<race sim s>:<n>: one pass once the race's sim time passes s is n steps long (a dropped
+        // frame's catch-up, deterministic); the cap of RunNormalSpeed then keeps or drops steps as in a slow frame
+        static float burst_at = -2, burst_race0 = -1;
+        static int burst_n;
+        if (burst_at == -2) {
+            burst_at = -1;
+            const char *b = getenv("BOOT_DIAG_TICKBURST");
+            if (b && sscanf(b, "%f:%d", &burst_at, &burst_n) != 2) burst_at = -1;
+        }
+        if (burst_at >= 0 && lock_tick && M32(0x00925E90u) == 6) {
+            float now;
+            memcpy(&now, G + 0x009885D8u, 4);                     // Sim::GetTime
+            if (burst_race0 < 0) burst_race0 = now;
+            if (now - burst_race0 >= burst_at && burst_n > 0) {
+                fprintf(stderr, "boot: tickburst: %d steps at sim %.3f\n", burst_n, now - burst_race0);
+                burst = burst_n;
+                burst_at = -1;
+            }
+        }
+        MF32(RealTimeElapsed) = lock_tick ? (float)burst / (float)sim_hz : 0.0f;
     } else
         lock_tick = 0;
     float elapsed = MF32(RealTimeElapsed) + MF32(RealTimeErr);
@@ -330,7 +381,7 @@ void f_0065C6D0(Cpu *c) {
     if (lock && lock_tick) {               // one tick in the next pass, leaving the Scheduler's fraction at 0.5
         float step = MF32(s + 0x20), frac = MF32(s + 0x1C);
         if (!(frac >= 0.0f && frac <= 1.0f)) frac = 0.5f;
-        M32(RealTimer) += (uint32_t)(int32_t)((1.5f - frac) * step * 4000.0f + 0.5f);
+        M32(RealTimer) += (uint32_t)(int32_t)(((float)(burst - 1) + 1.5f - frac) * step * 4000.0f + 0.5f);
     } else
         M32(RealTimer) += (uint32_t)(int32_t)(MF32(RealTimeElapsed) * 4000.0f + 0.5f);
     M32(RealLoopCounter) += 1;
@@ -343,11 +394,30 @@ static uint64_t ns_to_abs(uint64_t ns) {
     return ns / tb.numer * tb.denom + ns % tb.numer * tb.denom / tb.numer;
 }
 
-static void pacing_no_slot(void) {
-    if (diag_on) {
-        uint64_t now = host_ticks();
-        present_timing_wait(0, now, now);
+static void pacing_wait(uint64_t deadline, uint64_t now, uint64_t period) {
+    uint64_t render_deadline;
+    int render_paced = render_frame_pace_deadline(&render_deadline);
+    int render_slot = render_deadline > deadline;
+    if (render_slot) deadline = render_deadline;
+    if (!now && (render_paced || diag_on)) now = host_ticks();
+    uint64_t woke = now, acquired = now;
+    if (deadline > now) {
+        gil_release();
+        // Keep the absolute deadline even if releasing the GIL runs past it.
+        // Wake early for a GPU slot to absorb timer coalescing, then finish against the clock.
+        if (render_slot) pacewait_until_precise(ns_to_abs(deadline), ns_to_abs(3000000));
+        else pacewait_until(ns_to_abs(deadline));
+        woke = host_ticks();
+        gil_acquire();
+        acquired = host_ticks();
+        diag_idle_ns[IDLE_SLEEP] += woke - now;
+        diag_idle_ns[IDLE_GIL] += acquired - woke;
+        if (period && acquired - now > 2 * period)
+            report_note("pacing wait overrun: requested %.2f ms, sleep %.2f ms, GIL %.2f ms",
+                        (deadline - now) / 1e6, (woke - now) / 1e6, (acquired - woke) / 1e6);
     }
+    if (render_paced) render_frame_pace_started(acquired);
+    if (diag_on) present_timing_wait(deadline, woke, acquired);
 }
 
 // After Present: wait for the next frame's slot, with the GIL released so other guest threads run meanwhile.
@@ -378,11 +448,11 @@ void pacing_present(void) {
             gil_release(); usleep((useconds_t)hitch_ms * 1000); gil_acquire();
         }
     }
-    if (!pace_on()) { pacing_no_slot(); return; }
+    if (!pace_on()) { pacing_wait(0, 0, 0); return; }
     uint32_t s = M32(SCHEDULER);
-    if (!s) { pacing_no_slot(); return; }
+    if (!s) { pacing_wait(0, 0, 0); return; }
     float step = MF32(s + 0x20), frac = MF32(s + 0x1C);
-    if (!(step > 0.001f && step < 0.1f) || !(frac >= 0.0f && frac <= 1.0f)) { pacing_no_slot(); return; }
+    if (!(step > 0.001f && step < 0.1f) || !(frac >= 0.0f && frac <= 1.0f)) { pacing_wait(0, 0, 0); return; }
     // The F10 frame rate limit's frame duration (render_present.m; 0 when Off or online, whose cap is in render_present).
     // Lockstep's deterministic game/real-time clocks and its one-tick frame slots keep their existing policy.
     double render_loop_limit_ms(void);
@@ -390,21 +460,5 @@ void pacing_present(void) {
     double limit_s = lock ? 0 : render_loop_limit_ms() / 1000;
     uint64_t now = host_ticks(), period = (uint64_t)(step * 1e9) * (uint64_t)looppace_ticks(step, limit_s);
     deadline = looppace_deadline(deadline, now, step, frac, limit_s, ticks_run, lock);
-    if (deadline <= now) {
-        if (diag_on) present_timing_wait(deadline, now, now);
-        return;
-    }
-    gil_release();
-    // Keep the original absolute deadline: releasing the GIL or being descheduled can already take us past it.
-    // Adding (deadline - old_now) to a fresh Mach timestamp would sleep again even though we're now behind.
-    pacewait_until(ns_to_abs(deadline));
-    uint64_t woke = host_ticks();
-    gil_acquire();
-    uint64_t acquired = host_ticks();
-    if (diag_on) present_timing_wait(deadline, woke, acquired);
-    diag_idle_ns[IDLE_SLEEP] += woke - now;
-    diag_idle_ns[IDLE_GIL] += acquired - woke;
-    if (acquired - now > 2 * period)
-        report_note("pacing wait overrun: requested %.2f ms, sleep %.2f ms, GIL %.2f ms",
-                    (deadline - now) / 1e6, (woke - now) / 1e6, (acquired - woke) / 1e6);
+    pacing_wait(deadline, now, period);
 }

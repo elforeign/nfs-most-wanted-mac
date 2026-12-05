@@ -1,4 +1,5 @@
 // Offline production-code tests; run with x360music_test.py (never starts the game).
+// Startup preparation with the retail pair: 0 failures with warming, 3 with a no-op warm (lazy first open).
 #define X360AUDIO_TEST
 #include "x360audio.c"
 
@@ -83,6 +84,11 @@ static void serving_test(const char *extract, const char *pc, const char *expect
     CHECK(!x360music_open("SOUND/PFDATA/OTHER.mpf", &map));
     CHECK(!x360music_open("NOTSOUND/PFDATA/MW_Music.mpf", &map));
     CHECK(!x360music_open("SOUND/PFDATA/MW_Music.mpf.bak", &map));
+    CHECK(!music_result[0]);
+    x360music_warm();
+    CHECK((music_result[0] != '\0') == (s_x360_music.boot_value != 0));
+    CHECK((music_mpf.data != NULL) == want);
+    CHECK((music_mus.data != NULL) == want);
     CHECK(x360music_open("sound\\PFData\\MW_Music.mpf", &map) == want);
     CHECK(x360music_open("SOUND/PFDATA/MW_MUSIC.MUS", &mus) == want);
     CHECK(x360music_open("C:\\NFSMW\\Sound\\PFdata\\MW_Music.MPF", &again) == want);

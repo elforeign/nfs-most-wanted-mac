@@ -5,12 +5,16 @@
 #include <strings.h>
 
 // The explicit startup profile wins over the saved legacy lighting controls.
+static inline int lighting_env_d65(void) {
+    const char *value = getenv("NFS_WORLD_LIGHTING");
+    return value && !strcasecmp(value, "neutral-d65");
+}
+
 static inline int lighting_mode_d65(void) {
     static int selected = -1;
     int active = __atomic_load_n(&selected, __ATOMIC_RELAXED);
     if (active < 0) {
-        const char *value = getenv("NFS_WORLD_LIGHTING");
-        active = value && !strcasecmp(value, "neutral-d65");
+        active = lighting_env_d65();
         __atomic_store_n(&selected, active, __ATOMIC_RELAXED);
     }
     return active;

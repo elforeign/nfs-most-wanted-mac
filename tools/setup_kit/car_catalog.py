@@ -28,11 +28,16 @@ MAX_JSON = 4 << 20
 MAX_FILE = 2 << 30
 # Filled by the release's approval step, together with the runtime trust root.
 # A digest supplied in a local catalog or beside a policy is never a trust root.
-PACKAGED_POLICY_SHA256 = 'cda222e5d47ff08ddf77660684f73a9e04ffd09d0bddb9ec249ba33d65c4e8a5'
+PACKAGED_POLICY_SHA256 = '1c8fd7aa27aaf9e479fa14a51e7a421c24cb41dc6c72579d08dec99fc823d11f'
+PRE_UC_BRAKE_POLICY_SHA256 = '60e2c4e98ddde754f406637816b056c1412a11273d2134c0869c04375add910b'
+PRE_UC_BRAKE_POLICY_REVISION = 26
+PRE_SOURCE_DIAGNOSTICS_POLICY_SHA256 = 'cda222e5d47ff08ddf77660684f73a9e04ffd09d0bddb9ec249ba33d65c4e8a5'
 PRE_UC_PC_AUDIO_POLICY_SHA256 = '04f9fd1087c43a11124d340a25a86f35657e066554f2bb074136e1a54d0bfeef'
 PRE_UC_SECONDARY_POLICY_SHA256 = 'bb8e675ff566ef881a5f973844283d4f45065f9722051606a4a473d9d8b1c72f'
 LEGACY_POLICY_SHA256 = 'cf1965a6ad93a2da2ea28001f29e298912c1d61c3883d6842231f98162918a9c'
 LEGACY_POLICY_REVISION = 2
+RELEASE_471_POLICY_SHA256 = '6abf1306f3b5a1f2595604df25ab1539c6a0d0ecf0469aedcd7f6aada1b299c2'
+PRE_471_RESTORE_POLICY_SHA256 = 'd2300c9bcb690e5b223bda581134ae842c97d37b4182274d7d46878c29c6d5e0'
 # Last policy before Carbon PC audio. Its original contracts remain reviewable.
 PRE_AUDIO_POLICY_SHA256 = '54d1cae330a4e6313541fdc24805849b2b2ad0f1710bbc89817a44f2eaff1f5e'
 PRE_AUDIO_POLICY_REVISION = 4
@@ -57,6 +62,10 @@ PRE_UC_TORQUE_POLICY_SHA256 = 'd2a7671118660bf0c48c67bf91499a698619134480587f7b1
 PRE_STOCK_PLAYER_AUDIO_POLICY_SHA256 = '5c52fc73694c442707aef4b023a2170d5402f609fcd0276afc1e9bfb6496ec6e'
 PRE_SNR_READER_POLICY_SHA256 = 'f679645d63b3c426eb1c72286589a781e9dbceaec52e154401cf9c7ffed813c8'
 PRE_UC_DISC_POLICY_SHA256 = '3c64d1b1d883f1ea52a9674b642ab5bfc010aefe081f9441816bb97aeb8e2be4'
+PRE_PROSTREET_SWTN_POLICY_SHA256 = '12ddd8106c17f0ca70eb6c3b11243008cf0df5e585bd2ecac3e76d80c9f83daf'
+PRE_PROSTREET_SHIFT_POLICY_SHA256 = '8adf286f849ad45ae5dd0ae2043f4d2da98c79a6bc258198f6e6b5e227b67278'
+PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256 = 'b1dfbdeb6e02fbb240ffadf1d6d49e69f8e8c9b341b1bd27a01a842923281681'
+PRE_SIBLING_DRIVETRAIN_POLICY_SHA256 = '4ce04b715bd08374278c3079a2967d87cdaf0374502acd1893b81078e2503157'
 POLICY_PATH = Path(__file__).with_name('car_approvals.json')
 _HEX = re.compile(r'[0-9a-f]{64}\Z')
 _TOKEN = re.compile(r'[A-Z0-9_]{1,31}\Z')
@@ -470,7 +479,7 @@ def _policy(policy):
         for variant in row['variants']:
             if type(variant) is dict and 'legacy' in variant:
                 _keys(variant, ('contract', 'compatibility', 'legacy'))
-                _integer(variant['legacy'], 1, 20)
+                _integer(variant['legacy'], 1, 28)
             else:
                 _keys(variant, ('contract', 'compatibility'))
             _hex(variant['contract'])
@@ -596,7 +605,8 @@ def make_catalog(rows, policy):
 def _catalog(doc, policy):
     _keys(doc, ('schema', 'policy_sha256', 'compatibility', 'cars'))
     _require(type(doc['schema']) is int and doc['schema'] == 1, 'unsupported catalog schema')
-    _require(doc['policy_sha256'] in (policy.sha256, LEGACY_POLICY_SHA256, PRE_AUDIO_POLICY_SHA256,
+    _require(doc['policy_sha256'] in (policy.sha256, LEGACY_POLICY_SHA256, RELEASE_471_POLICY_SHA256,
+                                     PRE_471_RESTORE_POLICY_SHA256, PRE_AUDIO_POLICY_SHA256,
                                      PC_AUDIO_POLICY_SHA256, X360_AUDIO_POLICY_SHA256, AUDIO_V7_POLICY_SHA256,
                                      CPF1_POLICY_SHA256, CPF2_POLICY_SHA256, CPF3_POLICY_SHA256,
                                      PRE_RETAIL_ATTRIBUTES_POLICY_SHA256, RETAIL_ATTRIBUTES_POLICY_SHA256,
@@ -605,7 +615,11 @@ def _catalog(doc, policy):
                                      PRE_PROSTREET_AUDIO_POLICY_SHA256, PRE_TORQUE_SPLINE_POLICY_SHA256,
                                      PRE_CACHE_RENAME_POLICY_SHA256, PRE_STOCK_PLAYER_AUDIO_POLICY_SHA256,
                                      PRE_UC_TORQUE_POLICY_SHA256, PRE_SNR_READER_POLICY_SHA256,
-                                     PRE_UC_DISC_POLICY_SHA256, PRE_UC_SECONDARY_POLICY_SHA256, PRE_UC_PC_AUDIO_POLICY_SHA256),
+                                     PRE_UC_DISC_POLICY_SHA256, PRE_UC_SECONDARY_POLICY_SHA256,
+                                     PRE_UC_PC_AUDIO_POLICY_SHA256, PRE_SOURCE_DIAGNOSTICS_POLICY_SHA256,
+                                     PRE_UC_BRAKE_POLICY_SHA256, PRE_PROSTREET_SWTN_POLICY_SHA256,
+                                     PRE_PROSTREET_SHIFT_POLICY_SHA256, PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256,
+                                     PRE_SIBLING_DRIVETRAIN_POLICY_SHA256),
              'catalog policy or compatibility mismatch')
     _require(dict(doc, policy_sha256=policy.sha256) == make_catalog(doc['cars'], policy),
              'catalog policy or compatibility mismatch')

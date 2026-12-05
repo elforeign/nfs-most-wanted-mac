@@ -3,6 +3,10 @@
 #include "d3d9_internal.h"
 #include "rt_scene.h"
 #include "rt_native.h"
+#ifndef RT_SCENE_TEST
+#include "rt_world.h"
+#include "rt_vehicles.h"
+#endif
 #include <float.h>
 #include <stdlib.h>
 
@@ -22,6 +26,15 @@ static int rt_scene_guest_view(RTSceneView *view) {
     return 1;
 }
 #endif
+
+int rt_scene_primary_view(RTSceneView *view) {
+#if NFS_GAME == NFS_GAME_MW
+    if (dev.rt[0]!=dev.backbuffer || dev.ds!=dev.autodepth) return 0;
+#else
+    if (M32(0x00A9FF64u)!=1) return 0;
+#endif
+    return rt_scene_guest_view(view);
+}
 
 int rt_scene_enabled(void) {
     static int enabled = -1;
@@ -144,6 +157,9 @@ void rt_scene_forget(uint64_t resource_id) {
     // Already-captured packets own their immutable geometry until completion.
 }
 void rt_scene_reset(void) {
+#ifndef RT_SCENE_TEST
+    if (rt_vehicles_enabled()) rt_vehicles_reset();
+#endif
     if (!rt_scene_enabled()) return;
     cache = nil; packets = nil; placements = nil; last_tlas = nil; last_blas = nil;
     stats.geometry_bytes = stats.as_bytes = 0;
@@ -416,6 +432,10 @@ static void encode(id<MTLCommandBuffer> command, const void *bytes, size_t size,
 }
 
 void rt_scene_flush(id<MTLCommandBuffer> command) {
+#ifndef RT_SCENE_TEST
+    if (rt_world_enabled()) rt_world_flush(command,rt_scene_guest_active());
+    if (rt_vehicles_enabled()) rt_vehicles_flush(command,rt_scene_guest_active());
+#endif
     if (!rt_scene_enabled()) return;
     uint64_t capture_ns=stats.capture_ns-last_capture_ns;
     last_capture_ns=stats.capture_ns;

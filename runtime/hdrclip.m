@@ -64,10 +64,16 @@ static NSString *hc_code(NSString *s) {
         [code replaceCharactersInRange:r.range withString:[@"" stringByPaddingToLength:r.range.length withString:@" " startingAtIndex:0]];
     return code;
 }
+static int hdrclip_float_store_active(void) {
+#if NFS_GAME == NFS_GAME_PRIVATE
+    // Drawable HDR and native world target promotion are independent.
+    if(render_hdr_output_enabled())return 1;
+#endif
+    return float_scene_on;
+}
 // Transform fragment entrypoints only. The original source object is returned verbatim when Off.
 // Balanced delimiters handle multiline signatures and nested return expressions; helpers are untouched.
-static NSString *hc_transform(NSString *source, unsigned family, int world) {
-    int sanitize=world && float_scene_on;
+static NSString *hc_transform(NSString *source, unsigned family, int sanitize) {
     if(!hdrclip_on && !sanitize)return source;
     NSMutableString *s=[source mutableCopy];
     NSRegularExpression *fn=[NSRegularExpression regularExpressionWithPattern:@"\\bfragment\\s+(\\w+)\\s+(\\w+)\\s*\\(" options:0 error:nil];
@@ -133,7 +139,8 @@ static NSString *hc_transform(NSString *source, unsigned family, int world) {
 }
 NSString *hdrclip_source(NSString *source) { return hc_transform(source,HC_FAMILIES,0); }
 NSString *hdrclip_world_source(NSString *source,uint64_t key,int material,unsigned variant) {
-    if(!hdrclip_on && !float_scene_on)return source;
+    int sanitize=hdrclip_float_store_active();
+    if(!hdrclip_on && !sanitize)return source;
     unsigned family=HC_FAMILIES;
     if(hdrclip_on) @synchronized([NSProcessInfo class]) {
         for(unsigned i=0;i<hc_nfamilies;i++)if(hc_families[i].key==key){family=i;break;}
@@ -142,7 +149,7 @@ NSString *hdrclip_world_source(NSString *source,uint64_t key,int material,unsign
             hc_families[family].material=material;hc_families[family].variant=variant;
         }
     }
-    return hc_transform(source,family,1);
+    return hc_transform(source,family,sanitize);
 }
 #if NFS_GAME == NFS_GAME_MW
 static unsigned hc_select(unsigned stage) {

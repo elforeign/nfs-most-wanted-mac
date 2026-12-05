@@ -108,7 +108,17 @@ int widescreen_display_changed(void) {
     fprintf(stderr, "boot: native resolution %ux%u -> %ux%u (slot %d), game resolution change queued\n", ow, oh, modes[native_slot][0], modes[native_slot][1], native_slot);
     return 1;
 }
-int widescreen_native_slot(void) { return wide ? native_slot : -1; }   // first run's default resolution (d3d9.m)
+int widescreen_first_run_slot(int refresh_hz) {
+    if (!wide) return -1;
+    int width, height;
+    user32_display_pixels(&width, &height);
+    if (height >= 2160 && refresh_hz >= 120) {
+        for (int i = 0; i <= native_slot; ++i) {
+            if (modes[i][1] == 1800) return i;
+        }
+    }
+    return native_slot;
+}
 void widescreen_mode(int i, uint32_t *w, uint32_t *h) { *w = modes[i][0]; *h = modes[i][1]; }   // 0x0: no mode in that slot
 
 // The selected slot, made valid: a saved or BOOT_REG index can point at a slot this display leaves empty (or one

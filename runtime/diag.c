@@ -65,6 +65,7 @@ static void dump_ring(FILE *f, int last);
 
 #include "host.h"
 #include "diag_car.h"
+#include "diag_handling.h"
 #include "underglow_render.h"
 #include "underglow_light.h"
 #include "framelate.h"
@@ -73,6 +74,7 @@ int diag_on;
 int diag_fixed_step;
 const char *diag_dir;
 static FILE *events_f, *frames_f;
+static int frames_line_buffered;
 static uint64_t frame_now, last_frame_ns;
 static int idle_now;                     // diag_idle
 static int exiting;
@@ -135,7 +137,7 @@ static void load_symbols(void) {
 // alpha D3D9 doesn't display (often 0 where draws mask it out).
 // A path ending in .jpg writes an overview: scaled down to at most 960 pixels wide, JPEG quality 0.8 (~50-100 KB
 // instead of several MB at 4K); anything else is a full-size PNG.
-void diag_png(const char *path, const void *bgra, uint32_t w, uint32_t h, uint32_t pitch, int keep_alpha) {
+int diag_png(const char *path, const void *bgra, uint32_t w, uint32_t h, uint32_t pitch, int keep_alpha) {
     diag_capture_begin();
     size_t n = strlen(path);
     int small = n > 4 && !strcmp(path + n - 4, ".jpg");
@@ -156,13 +158,14 @@ void diag_png(const char *path, const void *bgra, uint32_t w, uint32_t h, uint32
     }
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)n, false);
     CGImageDestinationRef dst = img ? CGImageDestinationCreateWithURL(url, small ? CFSTR("public.jpeg") : CFSTR("public.png"), 1, NULL) : NULL;
+    int ok = 0;
     if (dst) {
         float quality = 0.8f;
         CFNumberRef q = CFNumberCreate(NULL, kCFNumberFloatType, &quality);
         const void *k[1] = {kCGImageDestinationLossyCompressionQuality}, *v[1] = {q};
         CFDictionaryRef opt = small ? CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
         CGImageDestinationAddImage(dst, img, opt);
-        CGImageDestinationFinalize(dst);
+        ok = CGImageDestinationFinalize(dst);
         if (opt) CFRelease(opt);
         CFRelease(q);
         CFRelease(dst);
@@ -172,6 +175,7 @@ void diag_png(const char *path, const void *bgra, uint32_t w, uint32_t h, uint32
     CFRelease(url);
     CGColorSpaceRelease(cs);
     diag_capture_end();
+    return ok;
 }
 
 const char *diag_symbol(uint32_t a, uint32_t *off) {
@@ -733,12 +737,38 @@ static void gchar_watch(void) {
         last_sig = sig;
     }
 }
+static void (*race_diag_frame)(void) = gchar_watch;
+
+static uint32_t scheduler_ticks(void) {
+    uint32_t sched = M32(0x009203B0u);
+    return sched ? M32(sched + 0x28) : 0;
+}
+
+static void handling_race_diag_frame(void) {
+    gchar_watch();
+    handling_sample(frame_now, scheduler_ticks());
+}
+
+static uint64_t last_present_ns, present_over_12_5_ms, present_over_16_7_ms;
+static void count_present_hitches(uint64_t now) {
+    uint64_t interval = last_present_ns ? now - last_present_ns : 0;
+    last_present_ns = now;
+    present_over_12_5_ms += interval > 12500000ull;
+    present_over_16_7_ms += interval > 16700000ull;
+}
+void diag_take_present_hitches(uint64_t *over_12_5_ms, uint64_t *over_16_7_ms) {
+    *over_12_5_ms = present_over_12_5_ms;
+    *over_16_7_ms = present_over_16_7_ms;
+    present_over_12_5_ms = present_over_16_7_ms = 0;
+}
+
 void diag_frame(uint64_t frame, uint64_t draws) {
     if (temporal_state_requested) temporal_guest_frame(frame);
     diag_idle(0);
     uint64_t now = host_ticks(), prev = last_frame_ns;
     frame_now = frame;
     __atomic_store_n(&last_frame_ns, now, __ATOMIC_RELEASE);   // read by the hang monitor's thread (framelate.h)
+    count_present_hitches(now);   // watchdog wake/capture adjustments do not change the Present intervals
     static uint32_t state = 0xFFFFFFFFu;
     uint32_t st = M32(GAMEFLOW_STATE);
 #ifdef NFS_PUBLIC
@@ -758,14 +788,14 @@ void diag_frame(uint64_t frame, uint64_t draws) {
         float t; memcpy(&t, G + 0x009885D8u, 4);
         sim_prev = sim_cur; sim_cur = t - timeline_race0;
     }
-    if (diag_on && st == 6) gchar_watch();
+    if (diag_on && st == 6) race_diag_frame();
     void dsound_diag_tick(void);            // dsound.c: bounded buffer/refill snapshots, including during pause
     if (diag_on) dsound_diag_tick();
     void dsound_watchdog_tick(void);        // dsound.c: audio-loop watchdog, always on, one check per 250 ms
     dsound_watchdog_tick();
     // sim: the game's sim ticks so far (Scheduler::fgScheduler->ticks); frames that add none show the same world
     // state again.
-    uint32_t sched = M32(0x009203B0u), ticks = sched ? M32(sched + 0x28) : 0;
+    uint32_t ticks = scheduler_ticks();
     {
         // the always-on per-frame record (stats.log and the overlay): busy = the frame minus the game thread's waits
         static uint64_t idle_prev[IDLE_N];
@@ -831,13 +861,14 @@ void diag_frame(uint64_t frame, uint64_t draws) {
         // this frame's use so far (CurrentBufferPos 00915F84 - CurrentBufferStart 00915F80), the last swapped frame's
         // use (Eframecurrent 00915FA4), this frame's failed bytes (FrameMallocFailAmount 00915F98) and the run's worst
         // (FrameMallocMaxFailAmount 00915F9C). A failed alloc makes CarRenderInfo::Render (0074E160) skip the car.
-        fprintf(frames_f, "frame %llu draws %llu t %.4f bumpheap %u KB sim %u view %08X simtime %.4f simspeed %.3f camrate %.3f car %.4f %.4f %.4f %.4f "
+        fprintf(frames_f, "frame %llu draws %llu t %llu.%09llu bumpheap %u KB sim %u view %08X simtime %.4f simspeed %.3f camrate %.3f car %.4f %.4f %.4f %.4f "
                 "fmem %u last %u size %u fail %u maxfail %u cars1 %u ok %u fmfail %u cars4 %u tunnel %u wrefl %d\n", (unsigned long long)frame, (unsigned long long)draws,
-                now / 1e9, galloc_used() >> 10, ticks, view_hash(), simtime, simspeed, camrate, cp[0], cp[1], cp[2], diag_car_speed(),
+                (unsigned long long)(now / 1000000000ull), (unsigned long long)(now % 1000000000ull),
+                galloc_used() >> 10, ticks, view_hash(), simtime, simspeed, camrate, cp[0], cp[1], cp[2], diag_car_speed(),
                 M32(0x00915F84u) - M32(0x00915F80u), M32(0x00915FA4u), M32(0x00915F7Cu), M32(0x00915F98u), M32(0x00915F9Cu),
                 diag_car1[0], diag_car1[1], diag_car1[2], diag_car1[3], M32(0x00982BA4u), mat_water_reflection_requested());
         memset(diag_car1, 0, sizeof diag_car1);
-        fflush(frames_f);
+        if (!frames_line_buffered) fflush(frames_f);
     }
     if (!stats_f) return;
     if (prev && nft < 8192) ft[nft++] = (float)((now - prev) / 1e6);
@@ -859,12 +890,20 @@ void diag_init(void) {
     // cannot move the title/menu's starting frame in a reference capture.
     if (diag_fixed_step) M32(0x00926144u) = 1;   // SkipMovies (MoviePlayer/FEngMovieStarter)
     mkdir(diag_dir, 0755);
+#if NFS_GAME == NFS_GAME_MW
+    void g4_capture_init(void);
+    g4_capture_init();
+#endif
+    if (handling_init(diag_dir)) race_diag_frame = handling_race_diag_frame;
     char path[1024];
     snprintf(path, sizeof path, "%s/events.log", diag_dir);
     events_f = fopen(path, "w");
     if (events_f) setvbuf(events_f, NULL, _IOFBF, 1 << 20);
     snprintf(path, sizeof path, "%s/frames.log", diag_dir);
     frames_f = fopen(path, "w");
+    // Frame records end in a newline. Let stdio publish them in the same call
+    // so a live reader can still see each record as soon as it is written.
+    if (frames_f) frames_line_buffered = setvbuf(frames_f, NULL, _IOLBF, BUFSIZ) == 0;
     snprintf(path, sizeof path, "%s/stats.log", diag_dir);
     stats_f = fopen(path, "w");
     if (getenv("BOOT_DIAG_SHOT_EVERY")) shot_every = atoi(getenv("BOOT_DIAG_SHOT_EVERY"));
@@ -1715,18 +1754,27 @@ static void ring_line(uint32_t i, char *buf, size_t n) {
     for (int a = 0; a < rawrec[i].nargs && k < (int)n; ++a) k += snprintf(buf + k, n - (size_t)k, a ? ", %X" : "%X", rawrec[i].v[a]);
     if (k < (int)n) snprintf(buf + k, n - (size_t)k, ") -> %X @%08X", rawrec[i].v[6], rawrec[i].v[7]);
 }
-static void ring_put(const char *fmt, va_list ap) {
+static int ring_put(const char *fmt, va_list ap, char *file_line, uint64_t file_frame, uint32_t file_tid) {
     int i = ring_begin();
-    if (i < 0) return;
+    if (i < 0) return 0;
     rawrec[i].raw = 0;
-    int n = snprintf(ring[i], LINE, "f%llu t%u ", (unsigned long long)frame_now, diag_thread_id());
-    vsnprintf(ring[i] + n, LINE - (size_t)n, fmt, ap);
+    uint64_t frame = frame_now;
+    uint32_t tid = diag_thread_id();
+    int n = snprintf(ring[i], LINE, "f%llu t%u ", (unsigned long long)frame, tid);
+    int length = vsnprintf(ring[i] + n, LINE - (size_t)n, fmt, ap);
+    int bytes = 0;
+    if (file_line && frame == file_frame && tid == file_tid && length >= 0 && length < LINE - n) {
+        bytes = n + length;
+        memcpy(file_line, ring[i], (size_t)bytes);
+        file_line[bytes++] = '\n';
+    }
     ring_unlock(i);
+    return bytes;
 }
 void diag_event_ring(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    ring_put(fmt, ap);
+    ring_put(fmt, ap, NULL, 0, 0);
     va_end(ap);
 }
 void diag_event(const char *fmt, ...) {
@@ -1736,15 +1784,19 @@ void diag_event(const char *fmt, ...) {
     va_copy(file_ap, ap);
     uint64_t frame = frame_now;
     uint32_t tid = diag_thread_id();
-    ring_put(fmt, ap);
+    char file_line[LINE];
+    int bytes = ring_put(fmt, ap, events_f ? file_line : NULL, frame, tid);
     va_end(ap);
     if (events_f) {
         pthread_mutex_lock(&file_mu);
-        // Keep the crash ring compact, but don't truncate file events to its 192-byte slots: audiochain's byte
-        // totals grow during long runs and would otherwise lose the callback-gap/encode maxima at the end.
-        fprintf(events_f, "f%llu t%u ", (unsigned long long)frame, tid);
-        vfprintf(events_f, fmt, file_ap);
-        fputc('\n', events_f);
+        // Reuse complete ring lines. Format the original file record if the
+        // slot was busy, the message was too long or the frame advanced.
+        if (bytes) fwrite(file_line, 1, (size_t)bytes, events_f);
+        else {
+            fprintf(events_f, "f%llu t%u ", (unsigned long long)frame, tid);
+            vfprintf(events_f, fmt, file_ap);
+            fputc('\n', events_f);
+        }
         pthread_mutex_unlock(&file_mu);
     }
     va_end(file_ap);

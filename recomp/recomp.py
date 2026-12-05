@@ -786,7 +786,17 @@ class Recompiler:
                                 return [f"{push} host_import(c, 0x{slot:08X}u); /* import thunk: {self.pe.imports[slot]} */"]
                     raise Unsupported("call to unknown target")
                 self.callees.add(t)
-                return [f"{push} f_{t:08X}(c);"]
+                call = f"{push} f_{t:08X}(c);"
+                if self.mw_patches:
+                    # These MW CRT classifiers return ZF=1 for NaN/Inf. Both return the
+                    # input exponent in EAX, even on the path that reloads the mantissa.
+                    nonfinite = "(c->eax & 0x7FF00000u) == 0x7FF00000u"
+                    if t == 0x007CE405 and i.address in (0x007C4428, 0x007C44F8, 0x007C4677):
+                        return [call, f"zf = {nonfinite};"]
+                    if t == 0x007CE448 and i.address in (0x007C4416, 0x007C44E6):
+                        # __CIacos/__CIasin call the flag-reading split body next.
+                        return [call, f"c->eflags = ({nonfinite}) << 6;"]
+                return [call]
             if op.type == CS_OP_MEM and not op.mem.base and not op.mem.index and \
                     (op.mem.disp & 0xFFFFFFFF) in self.pe.imports:
                 imp = self.pe.imports[op.mem.disp & 0xFFFFFFFF]

@@ -78,6 +78,12 @@ const char *diag_dir;
 int diag_frame_wanted(uint64_t frame, const char *name) { (void)frame; (void)name; return 0; }
 uint64_t host_ticks(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 void diag_event(const char *fmt, ...) { (void)fmt; }
+static unsigned camera_updates, scheduled_mode;
+void f_006DA350_orig(Cpu *c) {
+    (void)c;
+    ++camera_updates;
+    scheduled_mode = M32(0x009017B8u);
+}
 id<MTLCommandBuffer> rt_command_buffer(void);
 extern int rt_on;
 static int sharp_fixture, ended_passes;
@@ -89,7 +95,7 @@ Obj *obj(uint32_t guest) {
     for (unsigned i=0;i<4;++i) if (fixture_objects[i].guest==guest) return &fixture_objects[i];
     return NULL;
 }
-void end_pass(void) { if (!sharp_fixture) abort(); ++ended_passes; }
+void end_encoder(void) { if (!sharp_fixture) abort(); ++ended_passes; }
 void ensure_cmd(void) { if (!sharp_fixture) abort(); }
 RenderTex *gpu_tex(Obj *o) { (void)o; if (!sharp_fixture) abort(); return &fixture_gpu; }
 
@@ -139,11 +145,35 @@ static void sharp_hooks(int native) {
     fixture_gpu.tex=nil; cmd=nil; envcube_pso=nil; sharp_fixture=0; diag_on=0;
 }
 
+static void check_camera_schedule(void) {
+    unsigned cases = 0;
+    for (int on = 0; on <= 1; ++on) {
+        if (on) unsetenv("NFS_CUBE_ONE_FACE");  /* default is on */
+        else setenv("NFS_CUBE_ONE_FACE", "0", 1);
+        envcube_configure();
+        for (unsigned flow = 3; flow <= 6; flow += 3) {
+            M32(GAMEFLOW_STATE) = flow;
+            for (unsigned mode = 0; mode <= 3; ++mode) {
+                M32(0x009017B8u) = mode;
+                camera_updates = 0;
+                envcube_update_cameras(NULL);
+                const unsigned expected = on && flow == 6 && mode >= 2 ? 1 : mode;
+                if (camera_updates != 1 || scheduled_mode != expected || M32(0x009017B8u) != mode) abort();
+                ++cases;
+            }
+        }
+    }
+    M32(GAMEFLOW_STATE) = M32(0x009017B8u) = 0;
+    unsetenv("NFS_CUBE_ONE_FACE");
+    printf("CUBE SCHEDULE PASS cases=%u\n", cases);
+}
+
 static int counter(int broken) {
     cpu_counter=1;
     // Every runtime entry hook is a byte-identical PC no-op, including the
     // guest edge and the complete device state. No GPU stub may be called.
     G=calloc(1,0xA00000); M32(0x008F8FF4u)=256;
+    check_camera_schedule();
     const char *options[]={NULL,"","sharp","garbage","pc"};
     for (unsigned i=0;i<5;++i) {
         if (options[i]) setenv("NFS_CAR_REFLECTION",options[i],1);

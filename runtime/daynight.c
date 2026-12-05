@@ -15,6 +15,12 @@
 #define DN_ENVIRONMENT 0.15f
 #endif
 
+// Night record scale over the PC retail values (Most Wanted only): light, ambient and specular; sky and haze.
+#define DN_NIGHT_LIGHT_SCALE 6.0f
+#define DN_NIGHT_SKY_SCALE 1.5f
+// Rain streaks keep the owner's 11-29 dim night rain: their light follows the night record at the earlier scale 3.
+#define DN_RAIN_LIGHT_SCALE 3.0f
+
 #define PI 3.14159265358979323846
 
 double daynight_wrap(double hour) {
@@ -54,6 +60,14 @@ void daynight_night_record(DaynightRecord *out) {
         .sky_scale = 1, .haze_scale = 0.15f, .scatter = 0.05f,
         .sun_falloff = 8, .distance_scale = 1
     };
+#if NFS_GAME != NFS_GAME_PRIVATE
+    // Night balance: the headlight pool is 15-18x the unlit road in shown light (real 6-50x).
+    for (int i = 0; i < 3; ++i) {
+        out->diffuse[i] *= DN_NIGHT_LIGHT_SCALE; out->specular[i] *= DN_NIGHT_LIGHT_SCALE;
+        out->ambient[i] *= DN_NIGHT_LIGHT_SCALE;
+        out->sky[i] *= DN_NIGHT_SKY_SCALE; out->haze[i] *= DN_NIGHT_SKY_SCALE;
+    }
+#endif
 }
 
 static float mix(float day, float night, float n) {
@@ -92,8 +106,11 @@ static int enabled, fixed, cars_enabled;
 static double fixed_hour;
 // Car rig scale from the last blend: sun light 0 by the sun's, fills 1-2 by the sky's luminance change.
 static struct { float sun, sky; int ready; } car_light = {1, 1, 0};
+// Rain streak level from the last blend: the luminance change of sky + sun together (1 at the authored record).
+static float rain_level = 1;
 static DaynightClockDriver clock_driver;
 static float clock_weight = 1;
+static int lighting_refresh;
 void daynight_register_clock(DaynightClockDriver driver) { clock_driver = driver; }
 static DaynightCarLight car_local_light;
 void daynight_register_car_light(DaynightCarLight light) { car_local_light = light; }
@@ -104,10 +121,11 @@ static struct {
     int ready;
 } clock_state;
 
-__attribute__((constructor)) static void daynight_configure(void) {
+void daynight_configure(void);
+__attribute__((constructor)) void daynight_configure(void) {
     fixed = 0;
     const char *e = getenv("NFS_DAYNIGHT");
-    int d65 = lighting_mode_d65();
+    int d65 = lighting_env_d65();
     enabled = d65 || !(e && (!strcmp(e, "0") || !strcasecmp(e, "off")));
     e = getenv("NFS_DAYNIGHT_CARS");
     cars_enabled = enabled && !(e && (!strcmp(e, "0") || !strcasecmp(e, "off")));
@@ -134,11 +152,18 @@ float daynight_lamp_level(void) {
 // Authored world radiance has no SI calibration. Map the photometric lamps to
 // its night exposure, retaining their candela, aim, inverse-square and shadows.
 // This is a renderer conversion, not an increase in the physical lamp output.
+// Rain streaks have authored (daytime) vertex colour and no lighting term in either platform's shader; they
+// follow the scene's sky + sun luminance change, never brighter than authored. 1 while the clock is off.
+float daynight_rain_level(void) {
+    if (!enabled || !clock_state.ready || M32(FLOW) != 6) return 1;
+    return isfinite(rain_level) ? fmaxf(0, fminf(1, rain_level)) : 1;
+}
+
 float daynight_headlight_scale(void) {
     if (!enabled || !clock_state.ready) return 1;
     DaynightSample s;
     daynight_sample(clock_state.hour, 0, 0, &s);
-    return 1 + 8191 * s.night;
+    return 1 + (NIGHT_LIGHT_UNIT - 1) * s.night;
 }
 
 static float read_float(uint32_t a) { float f; memcpy(&f, G + a, 4); return f; }
@@ -160,17 +185,24 @@ static void sample_object(uint32_t tod, DaynightSample *s) {
     daynight_sample(clock_state.hour, read_float(tod + 0xc), read_float(tod + 0x10), s);
 }
 
+int daynight_bounce_live(void) {
+    return enabled && M32(FLOW) == 6 && clock_state.ready && clock_state.object;
+}
+
 static void drive(uint32_t tod) {
     float phase = read_float(tod + 8);
+    int postfx_look_variant(const char *);
+    int noon = diag_on && (postfx_look_variant("rtsunnoon") || postfx_look_variant("rtsunnoonmap") ||
+        postfx_look_variant("rtsunnoonopen") || postfx_look_variant("rtsunnoonpan"));
     if (clock_driver) {
         uint32_t race = M32(0x0091E000u), sim = M32(0x009885E0u);
-        DaynightClockInput input = {.phase = phase, .dt = read_float(REAL_DT),
+        DaynightClockInput input = {.phase = phase, .dt = lighting_refresh ? 0 : read_float(REAL_DT),
             .tilt = read_float(tod + 0x10), .azimuth = read_float(tod + 0xc), .active = 1,
             .race = race && M32(race + 0x1968) != 0,
             .race_id = race ? M32(race + 0x1968) : 0,
             .career = race ? (int)M32(race + 0x1964) : 0,
-            .paused = sim && M32(sim + 0x2c) == 4,
-            .override = fixed, .override_hour = fixed_hour};
+            .paused = lighting_refresh || (sim && M32(sim + 0x2c) == 4),
+            .override = fixed || noon, .override_hour = noon ? 12 : fixed_hour};
         DaynightClockOutput output = {0};
         clock_driver(&input, &output);
         clock_state.hour = output.hour;
@@ -185,7 +217,7 @@ static void drive(uint32_t tod) {
             clock_state.ready = 1;
         }
         float dt = read_float(REAL_DT);
-        if (fixed) clock_state.hour = fixed_hour;
+        if (fixed || noon) clock_state.hour = noon ? 12 : fixed_hour;
         else if (isfinite(dt) && dt > 0)
             clock_state.hour = daynight_wrap(clock_state.hour + dt / SECONDS_PER_GAME_HOUR);
     }
@@ -218,12 +250,36 @@ void f_00769360(Cpu *c) {
     c->esp += 4; // thiscall, no stack arguments; preserve nonvolatile registers.
 }
 
+uint32_t daynight_lighting_world(void) {
+    uint32_t world = M32(TOD_POINTER);
+    return enabled && clock_state.ready && clock_state.object == world &&
+        M32(FLOW) == 6 ? world : 0;
+}
+
+void daynight_lighting_sample(uint32_t world, float phase) {
+    if (!world) return;
+    write_float(world + 8, phase);
+    lighting_refresh = 1;
+    drive(world);
+    lighting_refresh = 0;
+}
+
 // Rec. 709 luminance ratio; noon (unchanged block) gives exactly 1, a dark source keeps the rig.
 static float luma_ratio(const float *after, const float *before, float after_scale, float before_scale) {
     float a = (0.2126f * after[0] + 0.7152f * after[1] + 0.0722f * after[2]) * after_scale;
     float b = (0.2126f * before[0] + 0.7152f * before[1] + 0.0722f * before[2]) * before_scale;
     float r = a == b ? 1 : a / b;
     return b > 0 && isfinite(r) && r >= 0 ? r : 1;
+}
+
+// BOOT_DIAG_LOOK_AB `nightdim` (or `nightlookold`): the same frame with the earlier night light scale 3.0.
+static void night_look_variant(DaynightRecord *night) {
+    int postfx_look_variant(const char *);
+    if (!postfx_look_variant("nightdim") && !postfx_look_variant("nightlookold")) return;
+    for (int i = 0; i < 3; ++i) {
+        night->diffuse[i] *= 3.0f / DN_NIGHT_LIGHT_SCALE; night->specular[i] *= 3.0f / DN_NIGHT_LIGHT_SCALE;
+        night->ambient[i] *= 3.0f / DN_NIGHT_LIGHT_SCALE;
+    }
 }
 
 void f_00769580_orig(Cpu *c);
@@ -238,6 +294,7 @@ void f_00769580(Cpu *c) {
     DaynightRecord before, night, after;
     record_io(tod, &before, 0);
     daynight_night_record(&night);
+    if (diag_on) night_look_variant(&night);
     after = before;
     DaynightSample s;
     sample_object(tod, &s);
@@ -252,6 +309,31 @@ void f_00769580(Cpu *c) {
         lighting_colour_d65(after.specular);
     }
     record_io(tod, &after, 1);
+    {
+        float sa[3], sb[3];
+        for (int i = 0; i < 3; ++i) {
+            sa[i] = after.diffuse[i] + after.ambient[i] * after.ambient[3];
+            sb[i] = before.diffuse[i] + before.ambient[i] * before.ambient[3];
+        }
+        rain_level = luma_ratio(sa, sb, 1, 1);
+#if NFS_GAME != NFS_GAME_PRIVATE
+        // Light that scales with the night record is the nightward part of the mix; take it back to scale 3.
+        DaynightRecord rain_night, rain = before;
+        daynight_night_record(&rain_night);
+        for (int i = 0; i < 3; ++i) {
+            rain_night.diffuse[i] *= DN_RAIN_LIGHT_SCALE / DN_NIGHT_LIGHT_SCALE;
+            rain_night.ambient[i] *= DN_RAIN_LIGHT_SCALE / DN_NIGHT_LIGHT_SCALE;
+        }
+        daynight_mix(&rain, &rain_night, s.night);
+        for (int i = 0; i < 3; ++i) {
+            rain.diffuse[i] *= clock_weight;
+            sa[i] = rain.diffuse[i] + rain.ambient[i] * rain.ambient[3];
+        }
+        if (lighting_mode_d65()) { lighting_colour_d65(rain.diffuse); lighting_colour_d65(rain.ambient);
+            for (int i = 0; i < 3; ++i) sa[i] = rain.diffuse[i] + rain.ambient[i] * rain.ambient[3]; }
+        rain_level = luma_ratio(sa, sb, 1, 1);
+#endif
+    }
     if (cars_enabled) {
         car_light.sun = luma_ratio(after.diffuse, before.diffuse, 1, 1);
         car_light.sky = luma_ratio(after.ambient, before.ambient, after.ambient[3], before.ambient[3]);

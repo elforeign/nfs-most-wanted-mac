@@ -18,6 +18,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import build_all
+from private_hooks import registry_sha256
 import recomp
 
 
@@ -245,12 +246,17 @@ def main():
     if 'superset' in discovery:
         (out/'superset.json').write_text(json.dumps(discovery['superset'],indent=2)+'\n')
         print('private superset:',discovery['superset']['added'],'entries;',round(discovery['superset']['seconds'],3),'seconds',flush=True)
+    hook_digest = registry_sha256(args.hook_registry)
     result = measured_build(funcs, pe, out, args.prefix, jobs=args.jobs, compile=not args.translate_only,
                             hook_registry=args.hook_registry)
     result.update(audit_inline_traps(pe, out, args.prefix, discovery))
     result['superset_translation'] = audit_superset_translation(pe, out, args.prefix, discovery)
     result['image_sha256'] = pe.sha256
     if not args.translate_only and not result.get('compile_errors'):
+        if hook_digest != registry_sha256(args.hook_registry):
+            (out / (args.prefix + '.a')).unlink()
+            raise ValueError('private hook registry changed during archive generation')
+        result['hook_registry_sha256'] = hook_digest
         result['archive_sha256'] = hashlib.sha256((out / (args.prefix + '.a')).read_bytes()).hexdigest()
     errors = collections.Counter()
     for path in out.glob('*.c.log'):

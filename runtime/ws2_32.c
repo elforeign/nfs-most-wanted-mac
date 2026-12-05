@@ -56,7 +56,8 @@ typedef struct {
     int guest_nonblock;
     int connect_pending, connect_error; // pending: 1 connecting, -1 failed; retain SO_ERROR for the guest
     int listening;                    // ws2_trace only
-    LanWire wire_tx, wire_rx;          // NFS_LAN + BOOT_DIAG only
+    int lobby;                        // bound to the guest lobby TCP port
+    LanWire wire_tx, wire_rx;          // LAN enabled at boot + diagnostics on
 } Sock;
 static Sock socks[MAX_SOCK];
 typedef struct {                      // a parked overlapped receive (DirtySock posts one per socket)
@@ -477,6 +478,7 @@ int win32_ws2(Cpu *c, const char *fn) {
                 if (discovery && setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one)) RET((uint32_t)fail(errno), 3);
                 r = bind(fd, (struct sockaddr *)&a, sizeof a);
                 if (!r && (discovery || port == 9900)) {
+                    s->lobby = s->type == 1 && port == 9900;
                     if (!ws2_online) ws2_local_ip = lan_copy() ? 0x7F000002 : lan_address();
                     if (discovery && lan_copy()) {
                         int tx = socket(AF_INET, SOCK_DGRAM, 0), enabled = 0;
@@ -559,6 +561,11 @@ int win32_ws2(Cpu *c, const char *fn) {
             fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
             socks[k] = (Sock){.fd = fd + 1, .type = 1};
             sa_to_guest(&a, arg(c, 1), arg(c, 2));
+            if (s->lobby && lan_diag_on()) {
+                char peer[INET_ADDRSTRLEN];
+                if (inet_ntop(AF_INET, &a.sin_addr, peer, sizeof peer))
+                    fprintf(stderr, "lan-accept: lobby peer=%s:%u\n", peer, ntohs(a.sin_port));
+            }
             if (ws2_trace && s->listening) {
                 ws2_trace_peers[ws2_trace_accepts++ & 63] = ntohs(a.sin_port);
                 fprintf(stderr, "ws2: accept on %u from %s:%u\n", arg(c, 0), inet_ntoa(a.sin_addr), ntohs(a.sin_port));

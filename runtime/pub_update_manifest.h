@@ -1,7 +1,8 @@
 /* Signed update wire format and admission primitives. Link Security and
- * CoreFoundation. Parsing alone does not authenticate a manifest: use pum_verify
- * on the retained original bytes, then verify both assets before using them.
- * All status functions return 1 on success, 0 on refusal (including invalid input).
+ * CoreFoundation. Use PUVerifyUpdate for persistent client admission, then
+ * verify both assets before using them. pum_parse only checks the wire schema.
+ * Sequenced manifests append sequence, then optional expires (UTC Unix
+ * seconds) and retire (sorted comma-separated SHA-256 key fingerprints).
  * Wire integers are canonical decimal; sizes are positive uint64, version parts
  * are uint32. Digests are exactly 64 lowercase hex characters. */
 #ifndef PUB_UPDATE_MANIFEST_H
@@ -12,11 +13,14 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "pub_update_keys.h"
 
 #define PUM_MANIFEST_MAX 4096
 #define PUM_SIGNATURE_MAX 80
 #define PUM_VERSION_MAX 43
+#define PUM_RETIRE_MAX 32
+#define PUM_RETIRE_WIRE_MAX (65 * PUM_RETIRE_MAX)
 
 typedef struct {
     char name[128];
@@ -24,9 +28,19 @@ typedef struct {
     char sha256[65];
 } PUMAsset;
 typedef struct {
+    unsigned count;
+    char ids[PUM_RETIRE_MAX][65];
+} PUMRetired;
+typedef struct {
     char repo[128], product[16], version[PUM_VERSION_MAX + 1], tag[PUM_VERSION_MAX + 2];
     PUMAsset dmg, checksum;
+    uint64_t sequence, expires;
+    PUMRetired retired;
 } PUMManifest;
+typedef struct {
+    uint64_t sequence;
+    PUMRetired retired;
+} PUMTrust;
 
 static inline int pum_decimal(const char *s, uint64_t maximum, uint64_t *out) {
     if (!s || !*s || (s[0] == '0' && s[1])) return 0;
@@ -86,6 +100,58 @@ static inline int pum_hex(const char *s) {
     return 1;
 }
 
+/* Retirements use SHA-256 of the raw 65-byte X9.63 public point. Store
+ * fingerprints rather than slots so changing a pin slot cannot revive a key. */
+static inline void pum_key_id(const uint8_t *pin, char out[65]) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(pin, 65, digest);
+    for (unsigned i = 0; i < sizeof digest; ++i) snprintf(out + i * 2, 3, "%02x", digest[i]);
+}
+
+static inline int pum_retire_parse(char *text, PUMRetired *out) {
+    char *next;
+    do {
+        next = strchr(text, ',');
+        if (next) *next++ = 0;
+        unsigned index = out->count;
+        if (index == PUM_RETIRE_MAX || !pum_hex(text) ||
+            (index && strcmp(out->ids[index - 1], text) >= 0)) return 0;
+        memcpy(out->ids[index], text, 65);
+        ++out->count;
+        text = next;
+    } while (text);
+    return 1;
+}
+
+static inline int pum_retire_format(const PUMRetired *list, char out[PUM_RETIRE_WIRE_MAX]) {
+    if (list->count > PUM_RETIRE_MAX) return 0;
+    for (unsigned i = 0; i < list->count; ++i) {
+        if (list->ids[i][64] || !pum_hex(list->ids[i]) ||
+            (i && strcmp(list->ids[i - 1], list->ids[i]) >= 0)) return 0;
+        memcpy(out + 65 * i, list->ids[i], 64);
+        out[65 * i + 64] = ',';
+    }
+    out[list->count ? 65 * list->count - 1 : 0] = 0;
+    return 1;
+}
+
+static inline unsigned pum_lines(const void *raw, size_t length, char *buffer,
+                                 char **lines, unsigned cap) {
+    if (!raw || !length || ((const char *)raw)[length - 1] != '\n') return 0;
+    memcpy(buffer, raw, length);
+    unsigned count = 0;
+    char *start = buffer;
+    for (size_t i = 0; i < length; ++i) {
+        if (buffer[i] == '\n') {
+            if (count == cap) return 0;
+            buffer[i] = 0;
+            lines[count++] = start;
+            start = buffer + i + 1;
+        } else if ((unsigned char)buffer[i] < 32 || (unsigned char)buffer[i] > 126) return 0;
+    }
+    return count;
+}
+
 static inline int pum_parse_asset(char *s, const char *expected, PUMAsset *out) {
     char *size = strchr(s, '|');
     if (!size) return 0;
@@ -105,21 +171,10 @@ static inline int pum_parse(const void *raw, size_t length, const char *repo,
                             const char *product, const char *tag, PUMManifest *out) {
     if (!out) return 0;
     memset(out, 0, sizeof *out);
-    if (!raw || !length || length > PUM_MANIFEST_MAX || !repo || !product || !tag) return 0;
-    const unsigned char *bytes = raw;
-    if (bytes[length - 1] != '\n') return 0;
-    for (size_t i = 0; i < length; ++i)
-        if (bytes[i] != '\n' && (bytes[i] < 32 || bytes[i] > 126)) return 0;
-    char buffer[PUM_MANIFEST_MAX + 1], *lines[7];
-    memcpy(buffer, raw, length); buffer[length] = 0;
-    char *start = buffer;
-    unsigned count = 0;
-    for (size_t i = 0; i < length; ++i) {
-        if (buffer[i] != '\n') continue;
-        if (count == 7) return 0;
-        buffer[i] = 0; lines[count++] = start; start = buffer + i + 1;
-    }
-    if (count != 7 || strcmp(lines[0], "NFS-UPDATE-1")) return 0;
+    if (length > PUM_MANIFEST_MAX || !repo || !product || !tag) return 0;
+    char buffer[PUM_MANIFEST_MAX], *lines[10];
+    unsigned count = pum_lines(raw, length, buffer, lines, 10);
+    if (count < 7 || strcmp(lines[0], "NFS-UPDATE-1")) return 0;
     static const char *const prefixes[6] = {"repo=", "product=", "version=", "tag=", "dmg=", "checksum="};
     for (unsigned i = 0; i < 6; ++i) {
         size_t n = strlen(prefixes[i]);
@@ -148,6 +203,20 @@ static inline int pum_parse(const void *raw, size_t length, const char *repo,
         !pum_copy(parsed.tag, sizeof parsed.tag, lines[4]) ||
         !pum_parse_asset(lines[5], dmg, &parsed.dmg) ||
         !pum_parse_asset(lines[6], checksum, &parsed.checksum)) return 0;
+    unsigned next = 7;
+    if (next < count) {
+        if (strncmp(lines[next], "sequence=", 9) ||
+            !pum_decimal(lines[next] + 9, UINT64_MAX, &parsed.sequence) ||
+            !parsed.sequence) return 0;
+        ++next;
+    }
+    if (next < count && !strncmp(lines[next], "expires=", 8)) {
+        if (!pum_decimal(lines[next++] + 8, UINT64_MAX, &parsed.expires) || !parsed.expires) return 0;
+    }
+    if (next < count && !strncmp(lines[next], "retire=", 7)) {
+        if (!pum_retire_parse(lines[next++] + 7, &parsed.retired)) return 0;
+    }
+    if (next != count) return 0;
     *out = parsed;
     return 1;
 }
@@ -163,13 +232,23 @@ static inline int pum_serialize(const PUMManifest *m, char *out, size_t cap, siz
         !PUM_TERMINATED(tag) || !PUM_TERMINATED(dmg.name) || !PUM_TERMINATED(dmg.sha256) ||
         !PUM_TERMINATED(checksum.name) || !PUM_TERMINATED(checksum.sha256)) return 0;
 #undef PUM_TERMINATED
-    char wire[PUM_MANIFEST_MAX + 1];
+    char wire[PUM_MANIFEST_MAX + 1], retired[PUM_RETIRE_WIRE_MAX];
+    if ((!m->sequence && (m->expires || m->retired.count)) ||
+        !pum_retire_format(&m->retired, retired)) return 0;
     int n = snprintf(wire, sizeof wire,
         "NFS-UPDATE-1\nrepo=%s\nproduct=%s\nversion=%s\ntag=%s\ndmg=%s|%" PRIu64 "|%s\nchecksum=%s|%" PRIu64 "|%s\n",
         m->repo, m->product, m->version, m->tag, m->dmg.name, m->dmg.bytes, m->dmg.sha256,
         m->checksum.name, m->checksum.bytes, m->checksum.sha256);
+    if (n < 0 || (size_t)n >= sizeof wire) return 0;
+    char sequence[32] = "", expires[32] = "";
+    if (m->sequence) snprintf(sequence, sizeof sequence, "sequence=%" PRIu64 "\n", m->sequence);
+    if (m->expires) snprintf(expires, sizeof expires, "expires=%" PRIu64 "\n", m->expires);
+    int extra = snprintf(wire + n, sizeof wire - (size_t)n, "%s%s%s%s%s", sequence, expires,
+        m->retired.count ? "retire=" : "", retired, m->retired.count ? "\n" : "");
+    if (extra < 0 || (size_t)extra >= sizeof wire - (size_t)n) return 0;
+    n += extra;
     PUMManifest checked;
-    if (n < 0 || (size_t)n > PUM_MANIFEST_MAX || (size_t)n >= cap ||
+    if ((size_t)n >= cap ||
         !pum_parse(wire, (size_t)n, m->repo, m->product, m->tag, &checked)) return 0;
     memcpy(out, wire, (size_t)n + 1); *length = (size_t)n;
     return 1;
@@ -177,7 +256,7 @@ static inline int pum_serialize(const PUMManifest *m, char *out, size_t cap, siz
 
 /* X9.63 uncompressed P-256 public points. Skip unset/invalid slots; a signature
  * must verify under an actual pinned key. Test fixtures may supply scratch keys. */
-static inline int pum_verify_signature_with_pins(const void *raw, size_t length,
+static inline const uint8_t *pum_signing_pin(const void *raw, size_t length,
         const void *signature, size_t signature_length, const uint8_t *const *pins, size_t pin_count) {
     if (!raw || !length || length > PUM_MANIFEST_MAX || !signature || !signature_length ||
         signature_length > PUM_SIGNATURE_MAX || !pins || !pin_count) return 0;
@@ -192,16 +271,18 @@ static inline int pum_verify_signature_with_pins(const void *raw, size_t length,
     const void *values[] = {kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClassPublic};
     CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, values, 2,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    int valid = 0;
-    for (size_t i = 0; attrs && i < pin_count && !valid; ++i) {
+    const uint8_t *signer = NULL;
+    for (size_t i = 0; attrs && i < pin_count && !signer; ++i) {
         if (!pins[i] || pins[i][0] != 0x04) continue;  /* includes both all-zero unset pins */
         CFDataRef point = CFDataCreate(NULL, pins[i], 65);
         CFErrorRef error = NULL;
         SecKeyRef key = point ? SecKeyCreateWithData(point, attrs, &error) : NULL;
         if (error) { CFRelease(error); error = NULL; }
         if (key) {
+            int valid;
             valid = SecKeyVerifySignature(key, kSecKeyAlgorithmECDSASignatureMessageX962SHA256,
                                           message, sig, &error);
+            if (valid) signer = pins[i];
             if (error) CFRelease(error);
             CFRelease(key);
         }
@@ -209,24 +290,79 @@ static inline int pum_verify_signature_with_pins(const void *raw, size_t length,
     }
     if (attrs) CFRelease(attrs);
     CFRelease(sig); CFRelease(message);
-    return valid;
+    return signer;
 }
 
 static inline int pum_verify_signature(const void *raw, size_t length,
                                         const void *signature, size_t signature_length) {
-    return pum_verify_signature_with_pins(raw, length, signature, signature_length, PUM_PINS, 2);
+    return pum_signing_pin(raw, length, signature, signature_length, PUM_PINS, 2) != NULL;
+}
+
+static inline const char *pum_authenticate(const void *raw, size_t length, const void *signature,
+        size_t signature_length, const char *repo, const char *product, const char *tag,
+        PUMManifest *parsed, const uint8_t *const *pins, size_t pin_count, char signer[65]) {
+    const uint8_t *pin;
+    if (!pum_parse(raw, length, repo, product, tag, parsed) ||
+        !(pin = pum_signing_pin(raw, length, signature, signature_length, pins, pin_count)))
+        return "Release publisher signature or manifest is invalid.";
+    pum_key_id(pin, signer);
+    return NULL;
+}
+
+static inline int pum_retired(const PUMRetired *list, const char *signer) {
+    for (unsigned i = 0; i < list->count; ++i)
+        if (!strcmp(list->ids[i], signer)) return 1;
+    return 0;
+}
+
+/* Apply the signed policy only after authentication. Update both parts of the
+ * state together, and leave them untouched on every refusal. */
+static inline const char *pum_accept(const PUMManifest *proof, const char *signer,
+                                     PUMTrust *state, uint64_t now) {
+    if (pum_retired(&state->retired, signer)) return "The release signing key has been retired.";
+    if (proof->sequence < state->sequence) return "Update replay: the release sequence is older than one already verified.";
+    if (proof->expires && now >= proof->expires) return "The signed update manifest has expired.";
+    if (pum_retired(&proof->retired, signer)) return "A release signing key cannot retire its own key.";
+    PUMRetired combined = {0};
+    const PUMRetired *old = &state->retired, *new = &proof->retired;
+    unsigned i = 0, j = 0;
+    while (i < old->count || j < new->count) {
+        if (combined.count == PUM_RETIRE_MAX) return "Too many retired release signing keys.";
+        int order = i == old->count ? 1 : j == new->count ? -1 : strcmp(old->ids[i], new->ids[j]);
+        const char *id = order <= 0 ? old->ids[i] : new->ids[j];
+        memcpy(combined.ids[combined.count++], id, 65);
+        if (order <= 0) ++i;
+        if (order >= 0) ++j;
+    }
+    *state = (PUMTrust){.sequence = proof->sequence, .retired = combined};
+    return NULL;
+}
+
+static inline uint64_t pum_now(void) {
+    time_t now = time(NULL);
+    return now < 0 ? UINT64_MAX : (uint64_t)now;
+}
+
+static inline const char *pum_admit_with_pins(const void *raw, size_t length, const void *signature, size_t signature_length,
+        const char *repo, const char *product, const char *tag, PUMManifest *out,
+        const uint8_t *const *pins, size_t pin_count, PUMTrust *state, uint64_t now) {
+    if (!out || !state) return "Invalid update verification arguments.";
+    memset(out, 0, sizeof *out);
+    PUMManifest parsed;
+    char signer[65];
+    const char *error = pum_authenticate(raw, length, signature, signature_length, repo, product, tag,
+                                        &parsed, pins, pin_count, signer);
+    if (!error) error = pum_accept(&parsed, signer, state, now);
+    if (!error) *out = parsed;
+    return error;
 }
 
 static inline int pum_verify_with_pins(const void *raw, size_t length, const void *signature, size_t signature_length,
         const char *repo, const char *product, const char *tag, PUMManifest *out,
         const uint8_t *const *pins, size_t pin_count) {
-    if (!out) return 0;
-    memset(out, 0, sizeof *out);
-    PUMManifest parsed;
-    if (!pum_parse(raw, length, repo, product, tag, &parsed) ||
-        !pum_verify_signature_with_pins(raw, length, signature, signature_length, pins, pin_count)) return 0;
-    *out = parsed;
-    return 1;
+    PUMTrust fresh = {0};
+    return !pum_admit_with_pins(raw, length, signature, signature_length, repo, product, tag,
+                                out, pins, pin_count, &fresh, pum_now());
 }
 
 static inline int pum_verify(const void *raw, size_t length, const void *signature, size_t signature_length,

@@ -324,7 +324,9 @@ def bundle_check(root, release):
         target = runtime.parent / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT.parent / name, target)
-    for name in ('pub_update_helper.m', 'pub_update.m', 'pub_update_core.h', 'pub_update_manifest.h', 'pub_update_keys.h', 'pub_update_rehearsal.h', 'pub_update_write.h', 'bundle_roots.h', 'game_select.h'):
+    for name in ('pub_update_helper.m', 'pub_update.m', 'pub_update_core.h', 'pub_update_manifest.h',
+                 'pub_update_keys.h', 'pub_update_rehearsal.h', 'pub_update_trust.h', 'pub_update_write.h',
+                 'bundle_roots.h', 'game_select.h'):
         shutil.copy2(ROOT / name, runtime / name)
     shutil.copy2(release, runtime / 'boot')
     (runtime / 'app_icon.m').touch()

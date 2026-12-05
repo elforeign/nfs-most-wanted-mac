@@ -316,6 +316,10 @@ done:
     else music_log("PC pair kept; conversion/validation failed: %s (extract %s)", music_result, x360_dir());
 }
 
+void x360music_warm(void) {
+    if (s_x360_music.boot_value) pthread_once(&music_once, music_init);
+}
+
 int x360music_open(const char *win, X360MusicHandle *out) {
     // Match both separator styles and case, including the game's sound/PFData path.
     const char *rel = win;

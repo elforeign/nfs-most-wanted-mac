@@ -1,6 +1,6 @@
 /* Private implementation included by car_audio.c after its engine services.
  * CARSFX_Shift retains its native event decisions and clamped member buffers.
- * Only the three decoded ClassHandle creates are redirected while that car's
+ * Admitted ClassHandle creates are redirected while that car's
  * UpdateParams is on the stack. Tokens never enter the native CSIS registry.
  */
 typedef struct {
@@ -43,7 +43,9 @@ static int secondary_create(unsigned kind,uint32_t members,uint32_t out) {
     /* The source shift controller follows CSTATE +98 -> car +264 ->
      * caraudio +18 (the exhaust NG reference), then SweetBanks[0]. */
     unsigned index=kind==0?1:kind==1?2:3;
-    Resource *r=e->package->resource+e->tier->secondary[index];
+    uint32_t resource=e->tier->secondary[index];
+    if(resource>=e->package->count) return -1;
+    Resource *r=e->package->resource+resource;
     if(!r->bank.source) {
         if(plan(r) || prepare_samples(r)) { clear_bank(r); return -1; }
     }
@@ -86,7 +88,7 @@ void f_004F33B0(Cpu *c) {
     Engine *previous=secondary_owner;
     secondary_owner=NULL;
     Package *p=car_audio_enabled()?for_object(c->ecx):NULL;
-    if(p && p->version==7) for(unsigned i=0;i<MAX_ENGINES;i++) {
+    if(p && has_secondary(p->version)) for(unsigned i=0;i<MAX_ENGINES;i++) {
         Engine *e=engines+i;
         if(e->object && e->package==p && e->replaced &&
            M32(e->object+0x14)==M32(c->ecx+0x14)) { secondary_owner=e; break; }
@@ -98,7 +100,9 @@ void f_00831A8A(Cpu *c) {
     if(secondary_owner) {
         uint32_t handle=arg(c,0);
         unsigned kind=handle==0x009147ec?0:handle==0x0091488c?1:handle==0x00914874?2:3;
-        if(kind<3 && !secondary_create(kind,arg(c,1),arg(c,2))) {
+        uint32_t version=secondary_owner->package->version;
+        if((kind==0 || (kind<3 && version==7) || (kind==2 && version==PROSTREET_SHIFT_VERSION)) &&
+           !secondary_create(kind,arg(c,1),arg(c,2))) {
             c->eax=0; c->esp+=4; return;
         }
     }

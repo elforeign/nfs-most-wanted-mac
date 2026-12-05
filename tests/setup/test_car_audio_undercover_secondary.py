@@ -5,6 +5,10 @@ admits 19/19, retaining 336 live / 144 null slots and 312 rows (144 empty).
 Expectations below walk the original BE descriptors, instructions and selector
 rows independently. Null S10A slots never change the indices of later sounds.
 Private inputs are optional; their absence exits 3 after the generated checks.
+
+ProStreet stock shift coverage: legacy inventory accepts 0/3 mixed-rate banks.
+The offline adapter translates 3/3 with all 27 original slots. The Veyron's
+selector 2 resolves to 32 kHz slot 2, and the source slot mutation at 0x8cc fails.
 """
 import collections
 import hashlib
@@ -17,7 +21,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 from setup_kit import car_audio_undercover as uc, car_audio_x360 as xenon, car_audio_abi as abi
-from setup_kit import car_audio, car_audio_pack
+from setup_kit import car_audio, car_audio_pack, car_audio_prostreet as ps, car_audio_prostreet_shift as shift
+from setup_kit.input_paths import input_path
 
 
 def u32(data, at):
@@ -175,10 +180,79 @@ def private_proof(original=False):
     return True
 
 
+def prostreet_shift_proof():
+    root = input_path('Need for Speed ProStreet')
+    attributes_path = root / 'GLOBAL/ATTRIBUTES.BIN'
+    shifting = root / 'SOUND/SHIFTING'
+    if not attributes_path.is_file() or not shifting.is_dir():
+        print('SKIP ProStreet shift corpus: source attributes/banks absent')
+        return False
+
+    attrs = attributes_path.read_bytes()
+    authored = {car: ps.describe(attrs, car)['secondary']['gear'] for car in sorted(ps.CARS)}
+    assert {car for car, name in authored.items() if not name} == {'GTO65', 'MUSTANG03'}
+    assert sum(bool(name) for name in authored.values()) == 29
+    names = {name.casefold() for name in authored.values() if name}
+    assert names == {'gear_sml_base.abk', 'gear_med_base.abk', 'gear_lrg_base.abk'}
+    paths = {path.name.casefold(): path for path in shifting.iterdir() if path.name.casefold() in names}
+    assert paths.keys() == names
+
+    reports = {}
+    for name, path in sorted(paths.items()):
+        raw = path.read_bytes()
+        native, report = shift.translate(raw)
+        assert report['modules'][0]['interface'] == 'FX_SHIFTING_01'
+        assert report['modules'][0]['member_words'] == 6
+        assert report['selectors'][0]['indices'] == [0, 1, 2]
+        assert not report['sound_admissible']
+        bank, = struct.unpack_from('<I', raw, 0x20)
+        count = u32(raw, bank + 8)
+        assert count == len(report['sounds']) == 9
+        rates = []
+        for slot, sample in enumerate(report['sounds']):
+            offset = u32(raw, bank + 12 + 4 * slot)
+            header, frames = struct.unpack_from('>2I', raw, bank + offset)
+            rate = header & 0x3ffff
+            assert (sample['empty'], sample['offset'], sample['rate'], sample['frames']) == (
+                False, offset, rate, frames & 0x1fffffff)
+            rates.append(sample['rate'])
+        assert rates == [32000] * 3 + [44100] * 6
+        native_bank, = struct.unpack_from('<I', native, 0x20)
+        assert u32(native, native_bank + 8) == 0
+        reports[name] = report
+
+    veyron = authored['VEYRON'].casefold()
+    assert veyron == 'gear_med_base.abk'
+    report = reports[veyron]
+    slot = report['selectors'][0]['indices'][2]
+    assert (slot, report['sounds'][slot]['rate']) == (2, 32000)
+    raw = paths[veyron].read_bytes()
+    bank, = struct.unpack_from('<I', raw, 0x20)
+    assert bank + report['sounds'][slot]['offset'] == 0x5cf0
+    assert raw[0x8cc] == 3
+    bad = bytearray(raw)
+    bad[0x8cc] = 2
+    with unittest.TestCase().assertRaisesRegex(ValueError, 'source selector sample identity'):
+        shift.translate(bytes(bad))
+
+    player, = (call for call in report['imports'] if call['ordinal'] == 27)
+    assert player['source_site'] == 0x16e and raw[0x16d] == 0xe8
+    bad = bytearray(raw)
+    struct.pack_into('<I', bad, player['source_site'], 37)
+    with unittest.TestCase().assertRaisesRegex(ValueError, 'ordinal 37 at source call 0x16d'):
+        shift.translate(bytes(bad))
+
+    print('ProStreet shift proof: 3/3 banks, 27 preserved slots, 29/31 cars with authored banks, '
+          'Veyron selector 2 -> slot 2 at 32000 Hz, selector and import mutations rejected')
+    return True
+
+
 if __name__ == '__main__':
     original = '--original' in sys.argv
     if not original:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Secondary)
         result = unittest.TextTestRunner(verbosity=1).run(suite)
         if not result.wasSuccessful(): raise SystemExit(1)
-    if not private_proof(original): raise SystemExit(3)
+    prostreet = original or prostreet_shift_proof()
+    undercover = private_proof(original)
+    if not (prostreet and undercover): raise SystemExit(3)

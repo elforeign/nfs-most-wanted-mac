@@ -3,6 +3,7 @@
 #include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 
 namespace clip { class Sink; }
@@ -16,18 +17,28 @@ struct Profile {
 // Read once when capture is explicitly started. Never starts capture itself.
 bool enabled();
 
+struct EncoderFailure {
+    enum class Source : uint16_t { none, setup, input, pendingLimit, submit, callback, dropped, packet, sink, flush };
+    OSStatus code=0;
+    Source source=Source::none;
+    uint16_t pending=0;
+    const char *reason() const;
+};
+
 // Calls belong to the capture queue; VT callbacks may run on another thread.
 // Each session has its own CBR settings and bounded outstanding surfaces.
 class Encoder {
     VTCompressionSessionRef session=nullptr;
     Profile profile_;
     std::shared_ptr<clip::Sink> sink;
-    std::atomic<OSStatus> status_{0};
+    std::atomic<EncoderFailure> failure_{EncoderFailure{}};
     std::atomic<unsigned> pending_{0};
     std::atomic<uint64_t> frames_{0}, bytes_{0};
+    unsigned peakPending_=0;
+    uint64_t submissions_=0;
     CMTime nextIDR=kCMTimeZero, lastPTS=kCMTimeInvalid;
     static void compressed(void*,void*,OSStatus,VTEncodeInfoFlags,CMSampleBufferRef);
-    void fail(OSStatus);
+    void fail(EncoderFailure::Source,OSStatus);
 public:
     // Leave half of the recorder's eight-surface pool available to capture.
     static constexpr unsigned maxPending=4;
@@ -36,8 +47,11 @@ public:
     Encoder(const Encoder&)=delete;
     bool encode(CVPixelBufferRef,CMTime,CMTime);
     void complete();
-    OSStatus status() const { return status_.load(std::memory_order_acquire); }
+    EncoderFailure failure() const { return failure_.load(std::memory_order_acquire); }
+    OSStatus status() const { return failure().code; }
     unsigned pending() const { return pending_.load(); }
+    unsigned peakPending() const { return peakPending_; }
+    uint64_t submissions() const { return submissions_; }
     uint64_t frames() const { return frames_.load(); }
     uint64_t bytes() const { return bytes_.load(); }
     const Profile& profile() const { return profile_; }

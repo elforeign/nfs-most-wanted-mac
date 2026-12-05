@@ -97,8 +97,13 @@ lie within 10 % of the pixel's view depth, else the texel nearest in depth. Thin
 plain bilinear 97 (holes), farthest depth + bilinear 92 (halo). `BOOT_DIAG_SOFT_SMOKE_HALF_AB=1` (with
 `BOOT_DIAG_GPUPASS=1`) replays each frame's lists again at the other size and once with the depth fade off.
 
-Cost at the race 15.1.1 start burnout (3840x2160, 2x AA, the same draws in one frame): full layer 4.90 ms, full
-with the fade off 4.90 ms, half layer 1.27 ms + depth copy 0.04 ms + upsample in the AO pass 0.07 ms = 1.38 ms
-(28 %). The pass is fill-bound; the depth fade costs nothing measurable. Busiest seconds: 71-72 fps (max 15.1 ms)
-full, 96-102 fps (max 10.8 ms) half. Same held frame: [half](../../run_shots/softsmoke_lowres_on.jpg),
-[full](../../run_shots/softsmoke_lowres_off.jpg).
+The late shader skips fully transparent alpha-blended smoke before shadow taps and scattering. Compare live
+with `BOOT_DIAG_SOFT_SMOKE_HALF_AB=reference`, or use `BOOT_DIAG_LOOK_AB=smokehalf,smokeref,smokeredraw`
+with a simshot to compare the old shader against two redraws of the current one.
+
+At the race 15.1.1 sim-5 held pose (3840x2160, 2x AA), replaying the same draws took 4.90 ms at full resolution
+with or without the depth fade. The half layer took 1.27 ms, plus 0.04 ms for the depth copy and 0.07 ms for the
+AO pass upsample, for 1.38 ms total (28 %). Earlier in the start sequence, overlapping smoke covers much more
+of the screen, particularly with three opponents. The busiest seconds of the original run reached 71-72 fps
+(max 15.1 ms) with the full layer and 96-102 fps (max 10.8 ms) with the half layer.
+[Half-resolution still](../../run_shots/softsmoke_lowres_on.jpg), [full-resolution still](../../run_shots/softsmoke_lowres_off.jpg).

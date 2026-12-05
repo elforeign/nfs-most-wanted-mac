@@ -107,6 +107,7 @@ const char *diag_dir = "";
 static uint64_t fake_time = 1000000000ull;
 uint64_t host_ticks(void) { return fake_time; }
 void diag_event(const char *fmt, ...) { (void)fmt; }
+void mat_aux_route_pad(PadState *pad) { (void)pad; }
 void prompts_input(int pad) { prompts_calls += pad; }
 void prompts_pad_seen(int on) { prompts_seen = on; }
 void replay_controls_disconnect(void) {}
