@@ -36,6 +36,7 @@ void portmenu_pass(Cpu *c) { (void)c; }
 void diag_warp_pass(Cpu *c) { (void)c; }
 void lanserver_selftest_pass(Cpu *c) { (void)c; }
 int portmenu_hold(void) { return 0; }
+int rt_path_hold(void) { return 0; }
 int sign_diag_hold(void) { return 0; }
 int traffic_detail_ab_hold(void) { return 0; }
 int postfx_ab_hold(void) { return 0; }
@@ -48,6 +49,7 @@ MAIN = r'''
 int main(int argc, char **argv) {
     (void)argc;
     int override = !strcmp(argv[1], "override");
+    int preset = !strcmp(argv[1], "preset");
     int original = !strcmp(argv[1], "original");
     int fixed = !strcmp(argv[1], "fixed");
     enum { S = 0x200, SIM = 0x300, TASK = 0x400, PHYSICS = 0x500 };
@@ -55,7 +57,7 @@ int main(int argc, char **argv) {
     assert(G);
     Cpu c = {0};
     f_006484E0(&c);
-    int start = override ? 90 : 60;
+    int start = override ? 90 : preset ? 120 : 60;
     float step = 1.0f / start;
     assert(pacing_sim_hz() == start && MF32(S + 0x20) == step);
     assert(simrate_tire_hz == (start == 60 ? 0 : start));
@@ -74,7 +76,7 @@ int main(int argc, char **argv) {
     int target = pacing_sim_hz(), changed = target != start;
     printf("%s: %d -> %d Hz, scheduler step %.6f, remainder %.3f\n",
            argv[1], start, target, MF32(S + 0x20), MF32(S + 0x1C));
-    if (target != (fixed || override || original ? start : 120)) { free(G); return 1; }
+    if (target != (fixed || override || original || preset ? start : 120)) { free(G); return 1; }
     assert(simrate_tire_hz == (target == 60 ? 0 : target));
     assert(MF32(S + 0x20) == 1.0f / target && MF32(SIM + 0x18) == 1.0f / target);
     assert(MF32(SIM + 0x1C) == .5f / target);
@@ -104,9 +106,9 @@ def main():
     advance = function(pace, 'f_0065C6D0')
     dynamic = boundary in advance
     refresh = function(pace, 'refresh_sim_rate') if dynamic else ''
-    source = CLOCK + definitions + '\n' + state + hooks + setup + '\n' + refresh + '\n' + advance + MAIN
+    source = CLOCK + '#include "simrate_all.h"\n' + definitions + '\n' + state + hooks + setup + '\n' + refresh + '\n' + advance + MAIN
     env = dict(os.environ)
-    for name in ('NFS_FRAMEPACE', 'NFS_SIMHZ', 'NFS_LOCKSTEP', 'NFS_SIMRATE_TIRE'):
+    for name in ('NFS_FRAMEPACE', 'NFS_SIMHZ', 'NFS_SIMHZ_PRESET', 'NFS_LOCKSTEP', 'NFS_SIMRATE_TIRE'):
         env.pop(name, None)
     with tempfile.TemporaryDirectory() as tmp:
         c = Path(tmp) / 'test.c'
@@ -114,9 +116,11 @@ def main():
         for broken in ((False, True) if dynamic else (False,)):
             c.write_text(source.replace(boundary, '') if broken else source)
             subprocess.run(['clang', '-Werror', '-I', RT, '-I', RT.parent / 'recomp', c, RT / 'simrate_tire.c', RT / 'simrate_brake.c', '-o', binary], check=True)
-            scenarios = ['moved'] if broken else ['moved', 'fixed', 'override', 'original']
+            scenarios = ['moved'] if broken else ['moved', 'fixed', 'preset', 'override', 'original']
             for mode in scenarios:
                 settings = dict(env)
+                if mode in ('preset', 'override', 'original'):
+                    settings['NFS_SIMHZ_PRESET'] = '120'
                 if mode == 'override':
                     settings['NFS_SIMHZ'] = '90'
                 if mode == 'original':

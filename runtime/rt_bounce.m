@@ -729,9 +729,16 @@ static BOOL patch_bounce_fragment(NSMutableString *s,unsigned kind) {
              "    si.col[1].w+=c3.w*(dot(c3.rgb,float3(.2125f,.7154f,.0721f))*pi.bounce_luma.y-pi.bounce_luma.x);\n"]);
     }
 #endif
+    NSString *light = @"    si.col[0].rgb+=c3.w*(c3.rgb*pi.bounce_response-pi.bounce_fill);\n";
+#if NFS_GAME == NFS_GAME_MW
+    if (kind==RT_BOUNCE_WORLD) {
+        // The probe traces local bounce hits. Its black misses carry no sky
+        // irradiance, so retain the forward ambient wherever it is brighter.
+        light = @"    si.col[0].rgb+=c3.w*max(c3.rgb*pi.bounce_response-pi.bounce_fill,0.f);\n";
+    }
+#endif
     if (!bounce_fields(s,@"SmPSStageIn",NO)) return NO;
-    return insert_before(s,@"    sm_body(si, so,",[sample stringByAppendingString:
-        @"    si.col[0].rgb+=c3.w*(c3.rgb*pi.bounce_response-pi.bounce_fill);\n"]);
+    return insert_before(s,@"    sm_body(si, so,",[sample stringByAppendingString:light]);
 }
 
 char *rt_bounce_shader(const char *source,uint64_t hash,unsigned stage,unsigned kind) {

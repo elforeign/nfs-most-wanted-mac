@@ -70,7 +70,7 @@ analyse with `sign_diag_test.py --analyze`. Protocol: [sign_diag.h](../sign_diag
 | `present-frame` | `Present`: entry to render presentation, before its resolve/encoding; `screen_update`: that window's `NSScreen.lastDisplayUpdateTimestamp` sampled at entry |
 | `present-submit` | `nextDrawable`: return time; `presentDrawable`: time immediately before the presentation request; `commit`: time immediately before the final present command-buffer commit; `minimum`: requested minimum duration in seconds. A nil drawable instead records `drawable=missing` |
 | `present-commit` | `stage=frame observed`: real frame command-buffer commit observed via `rt_after_commit`, including render replay. This is an observation just after commit, not the proxy's earlier submit time |
-| `present-gpu` | `stage=frame` or `stage=present`, and that buffer's `GPUEndTime`; the latter is the complete ready path including the final copy |
+| `present-gpu` | `stage=frame` includes `GPUStartTime` and `GPUEndTime` for frame GPU duration. `stage=present` records `GPUEndTime` for the complete ready path including the final copy. |
 | `present-shown` | The drawable's actual `presentedTime`; zero is a drop |
 | `present-loop` | Next frame's serial, chosen absolute `deadline`, actual sleep `wake` and guest-lock `acquired`. A pass without a pacing slot has deadline zero; no-sleep passes record the same wake/acquired time |
 

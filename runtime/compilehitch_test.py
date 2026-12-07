@@ -70,6 +70,7 @@ PRELUDE = r'''
 #include "runtime/blackbox_errors.h"
 #define RT_BOUNCE_CORE_ONLY
 #include "runtime/rt_bounce.h"
+#include "runtime/rt_paint.h"
 enum { HL_RECEIVER=0x10000, HL_CASTER=0x20000, HL_RAY_RECEIVER=0x30000, HL_VARIANTS=0x30000 };
 static int rt_shadow_requested(void) { return 0; }
 int rt_bounce_enabled(void) { return 0; }

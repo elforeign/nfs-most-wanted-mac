@@ -20,6 +20,11 @@ static MTLRenderPassDescriptor *envcube_test_pass(void);
 #define ENVCUBE_PASS() envcube_test_pass()
 #include "envcube.m"
 
+// Paint is disabled in this fixture. Any paint call while off is an error.
+int rt_paint_on;
+void rt_paint_capture_face(unsigned face, uint32_t cube) { (void)face; (void)cube; abort(); }
+void rt_paint_forget_cube(uint32_t cube) { (void)cube; abort(); }
+
 // Fake encoder counts the actual production render commands without touching a GPU.
 @interface EnvAttachment : NSObject
 @property id texture;

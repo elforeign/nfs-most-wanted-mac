@@ -4,19 +4,15 @@
 // the extra ticks that keep that tail at 33.3 ms, in the chassis update only.
 // Gearbox, clutch and engine read the stock controls.
 #include <math.h>
-#include <stdlib.h>
-#include <string.h>
 #include "host.h"
+#include "simrate_all.h"
 
 static int extra_ticks;
 
 // Called when the scheduler chooses or changes its effective rate.
 void simrate_brake_set_hz(int hz) {
     static int enabled = -1;
-    if (enabled < 0) {
-        const char *value = getenv("NFS_SIMRATE_BRAKE");
-        enabled = value && (!strcmp(value, "1") || !strcmp(value, "on"));
-    }
+    if (enabled < 0) enabled = simrate_fix_enabled("NFS_SIMRATE_BRAKE");
     extra_ticks = enabled && hz > 60 ? (int)lround(2.0 * (hz / 60.0 - 1.0)) : 0;
 }
 

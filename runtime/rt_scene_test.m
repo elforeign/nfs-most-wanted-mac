@@ -26,7 +26,11 @@ id<MTLCommandQueue> queue;
 Device dev;
 uint8_t *G;
 int diag_on;
+int rt_path_requested(void) { return 0; }
+int rt_path_materials(void) { return 0; }
+RenderTex *gpu_tex(Obj *texture) { (void)texture; abort(); }
 #if NFS_GAME == NFS_GAME_MW
+int rt_gi_requested(void) { return 0; }
 int rt_shadow_requested(void) { return 0; }
 int night_lamps_fixture_name(const void *name, size_t size) { abort(); }
 #endif
@@ -467,7 +471,7 @@ static int world_fixture(int recorded, BOOL broken, unsigned local_test) {
         RTWOpacity opacity = {.width=material==RTW_OPAQUE ? 0 : 2,.height=1,.state=10,.reference=95};
         BOOL vehicle = local_test && (i==0 || i==6);  // retain a distant part in the removal control
         CHECK(rtw_append_draw(vehicle?cars:c,vehicle?car_batch:batch,vehicle?car_unit:unit,caster,(RTWTexture){0},transform,(const uint8_t *)vertices,
-            sizeof vertices[0],4,index_span,0,6,0,12,opacity,NO,NULL));
+            sizeof vertices[0],4,index_span,0,6,0,12,opacity,NO,NULL,0));
     }
     if (local_test) {
         RTWPlacement proxy = {.section=7,.ordinal=8,.name="SHD_CT_Road"};
@@ -475,22 +479,22 @@ static int world_fixture(int recorded, BOOL broken, unsigned local_test) {
             float transform[12]; memcpy(transform,rtw_identity,sizeof transform); transform[9]=2;
             RTWCaster caster = {.section=7,.ordinal=8,.material=RTW_OPAQUE};
             CHECK(rtw_append_draw(c,batch,unit,caster,(RTWTexture){0},transform,(const uint8_t *)vertices,
-                sizeof vertices[0],4,index_span,0,6,0,12,(RTWOpacity){0},NO,NULL));
+                sizeof vertices[0],4,index_span,0,6,0,12,(RTWOpacity){0},NO,NULL,0));
         }
         RTWPlacement barrier = {.section=7,.ordinal=9,.name="XO_TrackBarrierPlayer_1"};
         if (local_test==5 || !rtw_race_barrier(barrier)) {
             float transform[12]; memcpy(transform,rtw_identity,sizeof transform); transform[9]=2;
             RTWCaster caster = {.section=7,.ordinal=9,.material=RTW_OPAQUE};
             CHECK(rtw_append_draw(c,batch,unit,caster,(RTWTexture){0},transform,(const uint8_t *)vertices,
-                sizeof vertices[0],4,index_span,0,6,0,12,(RTWOpacity){0},NO,NULL));
+                sizeof vertices[0],4,index_span,0,6,0,12,(RTWOpacity){0},NO,NULL,0));
         }
         RTWUnit *fixture = rtw_unit(c,batch,UINT32_MAX);
         RTWCaster caster = {.section=7,.material=RTW_OPAQUE};
         CHECK(rtw_append_draw(c,batch,fixture,caster,(RTWTexture){0},NULL,(const uint8_t *)vertices,
-            sizeof vertices[0],4,index_span,0,6,0,12,(RTWOpacity){0},NO,NULL));
+            sizeof vertices[0],4,index_span,0,6,0,12,(RTWOpacity){0},NO,NULL,0));
         float wall[12]; memcpy(wall,rtw_identity,sizeof wall); wall[9]=40; wall[11]=.3f;
         CHECK(rtw_append_draw(c,batch,unit,caster,(RTWTexture){0},wall,(const uint8_t *)vertices,
-            sizeof vertices[0],4,index_span,0,6,0,12,(RTWOpacity){0},NO,NULL));
+            sizeof vertices[0],4,index_span,0,6,0,12,(RTWOpacity){0},NO,NULL,0));
         RTWPlacement places[3] = {{.section=7},{.section=7,.ordinal=1},{.section=7,.ordinal=2}};
         memcpy(places[0].world,rtw_identity,sizeof places[0].world);
         memcpy(places[2].world,rtw_identity,sizeof places[2].world);

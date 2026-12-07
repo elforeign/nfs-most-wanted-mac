@@ -10,6 +10,7 @@ int rt_shadow_requested(void);
 int rt_shadow_supported(void);
 int rt_shadow_link(MTLRenderPipelineDescriptor *pipeline);
 int rt_shadow_prepare(void);
+void rt_shadow_world_resources(id<MTLRenderCommandEncoder> encoder);
 uint32_t rt_shadow_layers(void);
 int rt_shadow_bind(id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipelineState> pipeline);
 void rt_shadow_beam_prewarm(void);

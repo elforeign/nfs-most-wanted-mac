@@ -63,19 +63,25 @@ RT_BOUNCE_GRID_MSL \
 " return bounce_gather(p,n,grid,k.base,k.time.x);\n" \
 "}\n"
 
+#define RT_BOUNCE_MATERIAL_MSL \
+"struct BounceInstance { float4 x,y,z; uint4 geometry; };\n" \
+"struct BounceGeometry { uint normal, albedo; };\n" \
+"static float3 bounce_unpack(uint v) { return float3(v&1023,(v>>10)&1023,(v>>20)&1023)/1023.f; }\n" \
+"static float3 bounce_transform_normal(float3 x,float3 y,float3 z,uint packed) {\n" \
+" float3 n=bounce_unpack(packed)*2.f-1.f;\n" \
+" float3 nx=cross(y,z),ny=cross(z,x),nz=cross(x,y);\n" \
+" return normalize(nx*n.x+ny*n.y+nz*n.z)*sign(dot(x,nx));\n" \
+"}\n" \
+"static float3 bounce_normal(const device BounceInstance &i,uint packed) {\n" \
+" return bounce_transform_normal(i.x.xyz,i.y.xyz,i.z.xyz,packed);\n" \
+"}\n"
+
 static const char rt_bounce_update_msl[] =
 RT_BOUNCE_GRID_MSL
+RT_BOUNCE_MATERIAL_MSL
 "struct BounceEmitter { float4 position, rgb, shape; };\n"
 "struct BounceParams { int4 base; float4 time; uint4 flags; int4 jobs[24]; BounceEmitter lights[25]; };\n"
-"struct BounceInstance { float4 x,y,z; uint4 geometry; };\n"
-"struct BounceGeometry { uint normal, albedo; };\n"
 "struct BounceRay { float3 direction,rgb; float distance; };\n"
-"static float3 bounce_unpack(uint v) { return float3(v&1023,(v>>10)&1023,(v>>20)&1023)/1023.f; }\n"
-"static float3 bounce_normal(const device BounceInstance &i,uint packed) {\n"
-" float3 n=bounce_unpack(packed)*2.f-1.f,x=i.x.xyz,y=i.y.xyz,z=i.z.xyz;\n"
-" float3 nx=cross(y,z),ny=cross(z,x),nz=cross(x,y);\n"
-" return normalize(nx*n.x+ny*n.y+nz*n.z)*sign(dot(x,nx));\n"
-"}\n"
 "static uint bounce_hash(uint x) { x^=x>>16; x*=0x7feb352du; x^=x>>15; x*=0x846ca68bu; return x^(x>>16); }\n"
 "static float bounce_random(uint x) { return float(bounce_hash(x)>>8)*0x1p-24f; }\n"
 "static ray bounce_ray(float3 p,float3 d,float maximum) { ray r; r.origin=p; r.direction=d; r.min_distance=.012f; r.max_distance=maximum; return r; }\n"

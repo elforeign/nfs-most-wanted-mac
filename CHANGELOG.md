@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.13.1
+
+- **Sun shadows:** fixed car sun shadows drawing ghost copies behind the car.
+- **Setup:** when Extras does not recognise car files, Setup says they match no known Carbon, ProStreet or Undercover copy.
+
 ## 4.13.0
 
 - **1800p on a 4K 120 Hz display:** the first run now starts at 1800p there; a setting you saved still wins.

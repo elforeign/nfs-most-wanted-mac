@@ -42,22 +42,7 @@ static id world_residency(NSArray<id<MTLAccelerationStructure>> *children) {
     if (children == world_set_children) return world_set;
     world_set = nil;
     world_set_children = children;
-    if (@available(macOS 15.0, *)) {
-        MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
-        d.label = @"ray world BLAS";
-        d.initialCapacity = children.count;
-        id<MTLResidencySet> set = [mtl newResidencySetWithDescriptor:d error:nil];
-        if (!set) return nil;
-        id<MTLAllocation> __unsafe_unretained allocations[256];
-        for (NSUInteger i = 0; i < children.count; i += 256) {
-            NSUInteger count = MIN(256,children.count-i);
-            [children getObjects:(id __unsafe_unretained *)allocations range:NSMakeRange(i,count)];
-            [set addAllocations:allocations count:count];
-        }
-        [set commit];
-        [set requestResidency];
-        world_set = set;
-    }
+    world_set = rt_world_make_residency(mtl,children);
     return world_set;
 }
 
@@ -124,6 +109,18 @@ static void use_blas(id<MTLRenderCommandEncoder> encoder, NSArray<id<MTLAccelera
         [blas getObjects:(id __unsafe_unretained *)resources range:NSMakeRange(i,count)];
         [encoder useResources:resources count:count usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
     }
+}
+
+void rt_shadow_world_resources(id<MTLRenderCommandEncoder> encoder) {
+    NSArray *children = rt_world_blas();
+    int changed = children != world_set_children;
+    id set = world_residency(children);
+    if (set) {
+        if (changed || world_set_cmd != cmd) {
+            if (@available(macOS 15.0, *)) [cmd useResidencySet:set];
+            world_set_cmd = cmd;
+        }
+    } else use_blas(encoder, children);
 }
 
 @interface RTShadowTables : NSObject {

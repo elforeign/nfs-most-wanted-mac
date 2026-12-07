@@ -58,6 +58,8 @@ typedef struct MatConsts { float k[52][4]; } MatConsts;   // car lamps use 12-51
 // the shader's bytecode is in the table and its switch is on, else NULL. *id = table index + 1 (0 = none).
 // The replacement keeps the translation's binding contract, so `refl` stays valid for binding.
 char *mat_replace(const uint32_t *tokens, uint32_t n, const SmResult *refl, int *id);
+#if NFS_GAME == NFS_GAME_MW
+#endif
 // Lamp-only cache variant: native/Off retains mat_replace's original source.
 enum { MAT_VARIANT_CARBON_LAMP = 0x107, MAT_VARIANT_HEADLAMP_CLEAR = 0x108 };
 int mat_carbon_lamp_draw(void);
@@ -89,6 +91,7 @@ void materials_ripples_prepare(void);   // freeze frames/constants before any sh
 // Car paint values the PC setter FUN_006c76e0 drops (captured by the hook in materials.m before each car draw).
 typedef struct MatCarPaint { float spec_power, metallic, hotspot; } MatCarPaint;
 extern MatCarPaint mat_car;
+unsigned mat_path_car_class(void);
 
 // R27: host-only lightmaterials contract, independent of gameplay.x360_data.
 typedef struct MatGrassParams {

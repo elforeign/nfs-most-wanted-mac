@@ -71,6 +71,10 @@ typedef struct { uint32_t eax,ecx,edi,esp; } Cpu;
 #include "temporal_state_fixture.h"
 static void temporal_materials_pose_append(uint32_t slot) { (void)slot; abort(); }
 static void temporal_materials_model_render(Cpu *c) { (void)c; abort(); }
+// Paint is disabled in this fixture, as it is by default in the game.
+static int rt_paint_on, rt_paint_player_draw, player_paint_source;
+static void rt_paint_queue_append(unsigned index, int player) { (void)index; (void)player; abort(); }
+static int rt_paint_queue_owner(uint32_t record) { (void)record; abort(); }
 static int diag_on;
 static int aux_ab_on(void) { return 0; }
 static int split_fixture;

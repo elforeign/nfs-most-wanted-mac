@@ -127,6 +127,7 @@ static BOOL AllowedRedirect(NSURL *u) {
 @property int fd;
 @property uint64_t cap, received, total, expected;
 @property NSUInteger redirects;
+@property NSInteger status;
 @property NSString *failure;
 @property NSString *label;
 @property dispatch_semaphore_t done;
@@ -148,6 +149,7 @@ static BOOL AllowedRedirect(NSURL *u) {
     (void)session; (void)task;
     if (_failure) { completion(NSURLSessionResponseCancel); return; }
     NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+    _status = http.statusCode;
     int64_t length = response.expectedContentLength;
     NSString *encoding = [http valueForHTTPHeaderField:@"Content-Encoding"];
     if (http.statusCode != 200 || (encoding && ![encoding.lowercaseString isEqualToString:@"identity"]))
@@ -182,7 +184,7 @@ static BOOL AllowedRedirect(NSURL *u) {
 }
 @end
 
-static NSDictionary *Download(NSString *name, uint64_t cap, uint64_t expected) {
+static NSDictionary *Download(NSString *name, uint64_t cap, uint64_t expected, BOOL allowMissing) {
     NSString *part = [name stringByAppendingString:@".part"];
     int fd = openat(jobFD, part.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) Fail(@"Cannot create partial download in the update job.");
@@ -209,6 +211,10 @@ static NSDictionary *Download(NSString *name, uint64_t cap, uint64_t expected) {
     [session finishTasksAndInvalidate];
     BOOL synced = fsync(fd) == 0; close(fd);
     CheckCancelled();
+    if (allowMissing && fetch.status == 404) {
+        if (unlinkat(jobFD, part.fileSystemRepresentation, 0)) Fail(@"Cannot clear the missing release asset.");
+        return nil;
+    }
     if (fetch.failure) Fail(fetch.failure);
     if (!synced) Fail(@"Cannot sync the downloaded release asset.");
     unsigned char digest[CC_SHA256_DIGEST_LENGTH]; ctx = fetch.digestContext; CC_SHA256_Final(digest, &ctx);
@@ -245,7 +251,7 @@ static NSData *ProofBytes(NSString *name, NSUInteger cap) {
     close(fd);
     return data;
 }
-static PUMManifest Authenticate(NSString *manifest, NSString *signature) {
+static PUMManifest Authenticate(NSString *manifest, NSString *signature, BOOL requireSequence) {
     NSData *raw = ProofBytes([manifest stringByAppendingString:@".part"], PUM_MANIFEST_MAX);
     NSData *sig = ProofBytes([signature stringByAppendingString:@".part"], PUM_SIGNATURE_MAX);
     PUMManifest proof;
@@ -253,7 +259,8 @@ static PUMManifest Authenticate(NSString *manifest, NSString *signature) {
 #if defined(PUB_UPDATE_HELPER_TESTING)
     support = jobPath.stringByDeletingLastPathComponent;
 #endif
-    const char *error = PUVerifyUpdate(raw, sig, Repository.UTF8String, Product, tag.UTF8String, &proof, support);
+    const char *error = PUVerifyUpdate(raw, sig, Repository.UTF8String, Product, tag.UTF8String, &proof,
+                                       support, requireSequence);
     if (error) Fail([NSString stringWithUTF8String:error]);
     if (proof.dmg.bytes > AssetCap || proof.checksum.bytes > ChecksumCap)
         Fail(@"Signed release asset exceeds the download size limit.");
@@ -330,7 +337,9 @@ static void ClearPrevious(NSString *mount) {
         if (!S_ISDIR(st.st_mode) || rmdir(mount.fileSystemRepresentation)) Fail(@"Update mount directory is not empty or safe.");
     } else if (errno != ENOENT) Fail(@"Cannot inspect the update mount directory.");
     NSString *manifest = [asset stringByAppendingString:@".manifest"];
-    for (NSString *name in @[asset, checksum, manifest, [manifest stringByAppendingString:@".sig"]]) {
+    NSString *sequenced = [asset stringByAppendingString:@".smanifest"];
+    for (NSString *name in @[asset, checksum, manifest, [manifest stringByAppendingString:@".sig"],
+                             sequenced, [sequenced stringByAppendingString:@".sig"]]) {
         for (NSString *path in @[name, [name stringByAppendingString:@".part"]])
             if (unlinkat(jobFD, path.fileSystemRepresentation, 0) && errno != ENOENT) Fail(@"Cannot clear the previous download.");
     }
@@ -412,25 +421,33 @@ int main(int argc, const char **argv) {
             Progress(@"downloading", @"Starting a fresh update download.", 0, 0, nil);
             NSString *manifest = [asset stringByAppendingString:@".manifest"];
             NSString *signature = [manifest stringByAppendingString:@".sig"];
-            Download(manifest, PUM_MANIFEST_MAX, 0);
-            Download(signature, PUM_SIGNATURE_MAX, 0);
-            PUMManifest proof = Authenticate(manifest, signature);
+            NSString *remoteManifest = [asset stringByAppendingString:@".smanifest"];
+            // A missing primary manifest can be a pre-split release. Trust state still governs admission.
+            BOOL sequenced = Download(remoteManifest, PUM_MANIFEST_MAX, 0, YES) != nil;
+            if (!sequenced) {
+                remoteManifest = manifest;
+                Download(remoteManifest, PUM_MANIFEST_MAX, 0, NO);
+            }
+            NSString *remoteSignature = [remoteManifest stringByAppendingString:@".sig"];
+            Download(remoteSignature, PUM_SIGNATURE_MAX, 0, NO);
+            PUMManifest proof = Authenticate(remoteManifest, remoteSignature, sequenced);
             uint64_t size = proof.dmg.bytes;  // feed sizes are only hints
-            NSDictionary *sumDownload = Download(checksum, ChecksumCap, proof.checksum.bytes);
+            NSDictionary *sumDownload = Download(checksum, ChecksumCap, proof.checksum.bytes, NO);
             if (!pum_asset_matches(&proof.checksum, [sumDownload[@"bytes"] unsignedLongLongValue],
                                    [sumDownload[@"sha256"] UTF8String]))
                 Fail(@"Release checksum asset differs from the signed manifest.");
             NSString *hash = ExpectedHash();
-            NSDictionary *download = Download(asset, AssetCap, size);
+            NSDictionary *download = Download(asset, AssetCap, size, NO);
             if (!pum_asset_matches(&proof.dmg, [download[@"bytes"] unsignedLongLongValue],
                                    [download[@"sha256"] UTF8String]))
                 Fail(@"Release DMG differs from the signed manifest.");
             Progress(@"verifying", @"Verifying the release checksum and Setup bundle.", [download[@"bytes"] unsignedLongLongValue], size, nil);
             if (![hash isEqualToString:download[@"sha256"]]) Fail(@"The downloaded DMG does not match the release SHA256 checksum.");
+            // Keep the selected proof at the established job paths for Setup and next launch.
             if (renameat(jobFD, [[asset stringByAppendingString:@".part"] fileSystemRepresentation], jobFD, asset.fileSystemRepresentation) ||
                 renameat(jobFD, [[checksum stringByAppendingString:@".part"] fileSystemRepresentation], jobFD, checksum.fileSystemRepresentation) ||
-                renameat(jobFD, [[manifest stringByAppendingString:@".part"] fileSystemRepresentation], jobFD, manifest.fileSystemRepresentation) ||
-                renameat(jobFD, [[signature stringByAppendingString:@".part"] fileSystemRepresentation], jobFD, signature.fileSystemRepresentation) || fsync(jobFD))
+                renameat(jobFD, [[remoteManifest stringByAppendingString:@".part"] fileSystemRepresentation], jobFD, manifest.fileSystemRepresentation) ||
+                renameat(jobFD, [[remoteSignature stringByAppendingString:@".part"] fileSystemRepresentation], jobFD, signature.fileSystemRepresentation) || fsync(jobFD))
                 Fail(@"Cannot publish the complete release download.");
             NSMutableDictionary *result = [VerifyImage(mount, version) mutableCopy];
             result[@"sha256"] = hash; result[@"dmg_bytes"] = download[@"bytes"];

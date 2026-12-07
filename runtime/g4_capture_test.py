@@ -130,7 +130,7 @@ def main():
         (work / 'g4_test_guest.inc').write_text('\n'.join(bodies))
         subprocess.run(['clang', '-O2', '-ffunction-sections', '-Wl,-dead_strip', '-Wno-parentheses-equality',
                         '-I', str(work), '-I', str(ROOT / 'recomp'), '-I', str(generated),
-                        str(ROOT / 'runtime/g4_capture_test.c'), '-o', str(work / 'test')], check=True)
+                        str(ROOT / 'runtime/g4_capture_test.c'), '-framework', 'Accelerate', '-o', str(work / 'test')], check=True)
         def replay(directory):
             result = subprocess.check_output([str(work / 'test'), str(work / 'image'), '--null',
                                               str(directory / 'g4_voices.bin'), str(work / 'native'),

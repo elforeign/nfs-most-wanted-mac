@@ -32,12 +32,14 @@
 #include <string.h>
 
 #include "x360_internal.h"
+#include "rt_path.h"
 #include "roots.h"
 #include "car_locallight.h"
 #include "night_lamps.h"
 #include "lighting_colour.h"
 #include "materials.h"
 #include "rt_world.h"
+#include "rt_paint.h"
 #include "headlights.h"
 #include "underglow_render.h"
 #include "roadfilm.h"
@@ -61,6 +63,8 @@
 // reads +0xA0 MetallicScale and +0xA4 SpecularHotSpot (x TimeOfDay+0x60), and gives the PS the raw SpecularPower +0x58.
 MatCarPaint mat_car;
 static int coat_material;
+static unsigned path_car_class;
+unsigned mat_path_car_class(void) { return path_car_class; }
 
 // The converter switch selects only its explicit material identities.
 // Native headlamp covers use the separate X360 glass selection below.
@@ -380,6 +384,12 @@ void f_006C76E0(Cpu *c) {                // (eLightMaterial *m, uint flags), cal
     mat_car.metallic = F32(m + 0xA0);
     mat_car.hotspot = F32(m + 0xA4) * g;
     coat_material = clearcoat_is_paint((const char *)G + m + 0x14, 28);
+    if (rt_path_materials()) {
+        const char *name = (const char *)G+m+0x14;
+        path_car_class = coat_material ? RT_PATH_PAINT :
+            gx || !strncasecmp(name,"GLASS",5) || !strncasecmp(name,"WINDOW",6) ||
+            !strncasecmp(name,"WINDSHIELD",10) ? RT_PATH_GLASS : RT_PATH_TRIM;
+    }
     glass_boost = gx && glass_boost_on() && !glass_ab_held();
     if (carbon_lamp) carnm_tex = 0, carnm_port = 0;
     else carnm_find(c);
@@ -1981,13 +1991,18 @@ void f_0075A520(Cpu *c) {
 }
 void mirror_scenery_render(Cpu *c);
 void materials_car_diagnostics(Cpu *c);
+static int player_paint_source;
 static void car_render_call(Cpu *c) {
-    if (!temporal_state_requested) { materials_car_diagnostics(c); return; }
+    if (!rt_paint_on && !temporal_state_requested) { materials_car_diagnostics(c); return; }
+    int paint_saved = player_paint_source;
+    if (rt_paint_on) player_paint_source = rt_paint_car(c);
     TemporalPartKey saved = temporal_part_source;
-    temporal_part_source = (TemporalPartKey){.car = temporal_car_identity(c->ecx),
-        .view = temporal_guest_view_id(M32(c->esp + 4))};
+    if (temporal_state_requested)
+        temporal_part_source = (TemporalPartKey){.car = temporal_car_identity(c->ecx),
+            .view = temporal_guest_view_id(M32(c->esp + 4))};
     materials_car_diagnostics(c);
-    temporal_part_source = saved;
+    if (temporal_state_requested) temporal_part_source = saved;
+    if (rt_paint_on) player_paint_source = paint_saved;
 }
 // NFS_ROAD_REFLECTION_CAR_GROUND (default On, =0 retail): the road reflection pass (view 4) mirrors the car about the collision ground under
 // it instead of its own body plane. CarRenderConn::OnRender negates the body matrix's local-z row, a mirror about the
@@ -2167,6 +2182,7 @@ void f_006E0AB0(Cpu *c) {
     uint32_t old = M32(0x00982CDCu);
     if (!old) ++aux_queue_generation; // invalidate old slots without clearing megabytes in PC mode
     f_006E0AB0_orig(c);
+    if (rt_paint_on && M32(0x00982CDCu) == old + 1) rt_paint_queue_append(old, player_paint_source);
     if (temporal_state_requested) temporal_materials_pose_append(old);
     if (old < 4096 && M32(0x00982CDCu) == old+1) {
         aux_queue[old] = aux_source; // including a fresh empty descriptor for every unlit append
@@ -2221,7 +2237,10 @@ void f_006D7660_orig(Cpu *c);
 void materials_glass_clear(void);
 static void materials_queue_record(Cpu *c) {
     materials_aux_record(c->ecx);
+    int paint_saved = rt_paint_player_draw;
+    if (rt_paint_on) rt_paint_player_draw = rt_paint_queue_owner(c->ecx);
     f_006D7660_orig(c);
+    if (rt_paint_on) rt_paint_player_draw = paint_saved;
     if (diag_on) underglow_render_receiver_clear();
     materials_aux_clear();
     materials_glass_clear();              // R19: a record that skipped its draw must not mark the next unrelated draw
@@ -2328,6 +2347,7 @@ void materials_grass_record(uint32_t q) {
     // 006E0200's inline sorted draw: ESI = 0093E878 + sorted_index * 0x44.
     // Retire even a record that skipped its D3D draw before inspecting the next.
     materials_grass_clear();
+    if (rt_paint_on) rt_paint_player_draw = rt_paint_queue_owner(q);
     headlights_record_receiver(q);
     if (!diag_on && !mat_grass_enabled() && !mat_water_enabled()) return;
     uint32_t mesh = q ? M32(q) : 0, view = M32(CUR_VIEW), effect = q ? M32(q + 16) : 0;
@@ -2377,16 +2397,21 @@ void materials_grass_record(uint32_t q) {
 }
 void f_006E0200_orig(Cpu *c);
 static void materials_queue_flush(Cpu *c) {
+    if (rt_paint_on) rt_paint_player_draw = 0;
     materials_grass_clear();
     materials_aux_clear();
     f_006E0200_orig(c);
+    if (rt_paint_on) rt_paint_player_draw = 0;
     // Missing geometry / zero passes can bypass render_draw, including on the
     // last record. Clear on every exit, including the empty-queue early return.
     materials_grass_clear();
     materials_aux_clear();
     // Other PC append routines (e.g. particle strips) bypass 006E0AB0. Retire
     // the whole host queue when the guest flush retires its generation.
-    if (!M32(0x00982CDCu)) ++aux_queue_generation;
+    if (!M32(0x00982CDCu)) {
+        ++aux_queue_generation;
+        if (rt_paint_on) rt_paint_queue_reset();
+    }
 }
 void f_006E0200(Cpu *c) {
     if (!temporal_state_requested) { materials_queue_flush(c); return; }

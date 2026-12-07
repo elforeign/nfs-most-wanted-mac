@@ -7,9 +7,8 @@
 // steps past it in one tick, so k comes out about 5 % lower and the launch is
 // slower. At rates other than 60 Hz, take k at the threshold itself. The
 // burnout count keeps the stock sample.
-#include <stdlib.h>
-#include <string.h>
 #include "host.h"
+#include "simrate_all.h"
 
 int pacing_sim_hz(void);
 
@@ -31,10 +30,7 @@ static float graph_value(uint32_t graph, float x) {
 
 static int launch_enabled(void) {
     static int enabled = -1;
-    if (enabled < 0) {
-        const char *value = getenv("NFS_SIMRATE_LAUNCH");
-        enabled = value && strcmp(value, "0") && strcmp(value, "off");
-    }
+    if (enabled < 0) enabled = simrate_launch_enabled();
     return enabled;
 }
 

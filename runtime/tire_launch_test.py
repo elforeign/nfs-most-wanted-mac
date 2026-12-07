@@ -58,7 +58,7 @@ uint64_t host_ticks(void) { return 0; }
 static void f_006484E0_orig(Cpu *c) { (void)c; }
 static void simrate_brake_set_hz(int hz) { (void)hz; }
 '''
-    return ('#define TIRE_LAUNCH_REPLAY\n' + HARNESS + support +
+    return ('#define TIRE_LAUNCH_REPLAY\n#include "simrate_all.h"\n' + HARNESS + support +
             '\n'.join(function(pacing, name) for name in
                       ('pace_on', 'display_sim_hz', 'f_006484E0')))
 

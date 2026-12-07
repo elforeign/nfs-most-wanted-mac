@@ -241,7 +241,9 @@ TRANSPORT = r'''
         fixtureCommands.append(arguments)
         if fixtureFailMode == mode {
             fixtureFailMode = nil
-            finish(.failed(FailureInfo(stage: "cars", message: "Car source not recognised: ProStreet shared files did not match: GLOBALB.LZC",
+            let message = "Car source not recognised: these files match no known Carbon, ProStreet or "
+                + "Undercover copy. Closest: ProStreet shared files did not match: GLOBALB.LZC"
+            finish(.failed(FailureInfo(stage: "cars", message: message,
                                        fix: "approved deadbeef", log: "/fixture.log")), state)
             return
         }

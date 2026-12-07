@@ -34,8 +34,8 @@ def main():
     for name in ('materials_car_diagnostics', 'materials_car_part_diagnostics'):
         body = function(diag, name)
         assert ('f_0074E160_orig(c)' if name == 'materials_car_diagnostics' else 'f_007387E0_orig(c)') in body
-    for name, delegate in [('car_render_call', 'materials_car_diagnostics'),
-                           ('f_007387E0', 'materials_car_part_diagnostics'),
+    assert 'if (!rt_paint_on && !temporal_state_requested) { materials_car_diagnostics(c); return; }' in function(materials, 'car_render_call')
+    for name, delegate in [('f_007387E0', 'materials_car_part_diagnostics'),
                            ('f_006D7660', 'materials_queue_record'),
                            ('f_006E0200', 'materials_queue_flush')]:
         assert f'if (!temporal_state_requested) {{ {delegate}(c); return; }}' in function(materials, name)

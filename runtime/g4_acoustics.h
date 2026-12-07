@@ -1,6 +1,14 @@
-// Offline MW world queries. Mesh records use the same XYZ axes as G4NULL01.
+// MW world queries for the measured renderer. Mesh records use G4NULL01 axes.
+#ifndef G4_ACOUSTICS_H
+#define G4_ACOUSTICS_H
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 enum { COLLISION_FACE = 1, COLLISION_BARRIER = 2, COLLISION_ALL = 3 };
-enum { ACOUSTIC_PERIOD = 1024, WET_RING = 8192 };
+enum { ACOUSTIC_PERIOD = 1024, WET_RING = 8192, ACOUSTIC_RATE = 44100, ACOUSTIC_CHUNK = 256 };
 typedef struct { double x, y, z; } Vector;
 typedef struct { uint32_t kind; float vertex[3][3]; } MeshRecord;
 _Static_assert(sizeof(MeshRecord) == 40, "G4MESH01 record layout");
@@ -97,31 +105,38 @@ static unsigned collision_node(CollisionMesh *mesh, unsigned first, unsigned cou
     return index;
 }
 
+static void collision_free(CollisionMesh *mesh) {
+    if (mesh->zones)
+        for (unsigned i = 0; i < mesh->zone_count; ++i) free(mesh->zones[i].points);
+    free(mesh->zones);
+    free(mesh->triangles);
+    free(mesh->nodes);
+    *mesh = (CollisionMesh){0};
+}
+
 static CollisionMesh collision_load(const char *path) {
+    CollisionMesh mesh = {0};
     FILE *file = fopen(path, "rb");
-    require(file != NULL, "could not open collision mesh");
+    if (!file) return mesh;
     char magic[8];
-    require(fread(magic, sizeof magic, 1, file) == 1 && !memcmp(magic, "G4MESH01", sizeof magic),
-            "expected a G4MESH01 collision mesh");
+    if (!(fread(magic, sizeof magic, 1, file) == 1 && !memcmp(magic, "G4MESH01", sizeof magic))) goto invalid;
     uint32_t zone_count;
-    require(fread(&zone_count, sizeof zone_count, 1, file) == 1 && zone_count <= 512, "invalid acoustic zones");
-    CollisionMesh mesh = {.zone_count = zone_count};
+    if (!(fread(&zone_count, sizeof zone_count, 1, file) == 1 && zone_count <= 512)) goto invalid;
+    mesh.zone_count = zone_count;
     if (zone_count) mesh.zones = calloc(zone_count, sizeof(Zone));
-    require(!zone_count || mesh.zones, "could not allocate acoustic zones");
+    if (!(!zone_count || mesh.zones)) goto invalid;
     for (unsigned i = 0; i < zone_count; ++i) {
         Zone *zone = &mesh.zones[i];
-        require(fread(&zone->kind, sizeof zone->kind, 1, file) == 1 && (zone->kind == 3 || zone->kind == 4) &&
+        if (!(fread(&zone->kind, sizeof zone->kind, 1, file) == 1 && (zone->kind == 3 || zone->kind == 4) &&
                 fread(&zone->height, sizeof zone->height, 1, file) == 1 && isfinite(zone->height) &&
-                fread(&zone->count, sizeof zone->count, 1, file) == 1 && zone->count >= 3 && zone->count <= 1024,
-                "invalid acoustic zone");
+                fread(&zone->count, sizeof zone->count, 1, file) == 1 && zone->count >= 3 && zone->count <= 1024)) goto invalid;
         zone->points = calloc(zone->count, sizeof(Point));
-        require(zone->points && fread(zone->points, sizeof(Point), zone->count, file) == zone->count,
-                "could not read acoustic zone vertices");
+        if (!(zone->points && fread(zone->points, sizeof(Point), zone->count, file) == zone->count)) goto invalid;
         zone->min_x = zone->max_x = zone->points[0].x;
         zone->min_y = zone->max_y = zone->points[0].y;
         for (unsigned j = 0; j < zone->count; ++j) {
             Point p = zone->points[j];
-            require(isfinite(p.x) && isfinite(p.y), "invalid acoustic zone vertex");
+            if (!(isfinite(p.x) && isfinite(p.y))) goto invalid;
             zone->min_x = fminf(zone->min_x, p.x);
             zone->max_x = fmaxf(zone->max_x, p.x);
             zone->min_y = fminf(zone->min_y, p.y);
@@ -129,26 +144,25 @@ static CollisionMesh collision_load(const char *path) {
         }
     }
     long start = ftell(file);
-    require(start >= 0, "could not locate collision triangles");
-    require(!fseek(file, 0, SEEK_END), "could not size collision mesh");
+    if (!(start >= 0)) goto invalid;
+    if (!(!fseek(file, 0, SEEK_END))) goto invalid;
     long bytes = ftell(file) - start;
     long record_size = sizeof(MeshRecord);
-    require(bytes > 0 && bytes % record_size == 0 && bytes / record_size <= 1000000,
-            "invalid collision mesh extent");
-    require(!fseek(file, start, SEEK_SET), "could not seek collision mesh");
+    if (!(bytes > 0 && bytes % record_size == 0 && bytes / record_size <= 1000000)) goto invalid;
+    if (!(!fseek(file, start, SEEK_SET))) goto invalid;
     unsigned capacity = (unsigned)(bytes / record_size);
     mesh.triangles = calloc(capacity, sizeof(Triangle));
     mesh.nodes = calloc(2 * capacity, sizeof(CollisionNode));
-    require(mesh.triangles && mesh.nodes, "could not allocate collision mesh");
+    if (!(mesh.triangles && mesh.nodes)) goto invalid;
     unsigned count = 0;
     for (unsigned i = 0; i < capacity; ++i) {
         MeshRecord record;
-        require(fread(&record, sizeof record, 1, file) == 1, "truncated collision mesh");
-        require(record.kind == COLLISION_FACE || record.kind == COLLISION_BARRIER, "unknown collision surface");
+        if (!(fread(&record, sizeof record, 1, file) == 1)) goto invalid;
+        if (!(record.kind == COLLISION_FACE || record.kind == COLLISION_BARRIER)) goto invalid;
         Triangle tri = {.kind = record.kind};
         for (unsigned axis = 0; axis < 3; ++axis) {
             float a = record.vertex[0][axis], b = record.vertex[1][axis], c = record.vertex[2][axis];
-            require(isfinite(a) && isfinite(b) && isfinite(c), "invalid collision vertex");
+            if (!(isfinite(a) && isfinite(b) && isfinite(c))) goto invalid;
             tri.lower[axis] = fminf(a, fminf(b, c));
             tri.upper[axis] = fmaxf(a, fmaxf(b, c));
             tri.center[axis] = a / 3 + b / 3 + c / 3;
@@ -162,8 +176,18 @@ static CollisionMesh collision_load(const char *path) {
         tri.normal = times(normal, 1 / area);
         mesh.triangles[count++] = tri;
     }
-    require(!fclose(file) && count, "empty or unreadable collision mesh");
+
+    if (!count) goto invalid;
+    if (fclose(file)) {
+        collision_free(&mesh);
+        return mesh;
+    }
     collision_node(&mesh, 0, count);
+    return mesh;
+
+invalid:
+    fclose(file);
+    collision_free(&mesh);
     return mesh;
 }
 
@@ -320,8 +344,8 @@ static Reflection first_reflection(const CollisionMesh *mesh, const AcousticScen
         Vector arrival = minus(image, listener);
         double path = sqrt(dot(arrival, arrival));
         double excess = path - direct;
-        double delay = excess * (CAPTURE_RATE / 343.0);
-        if (delay < 6 || delay >= WET_RING - CHUNK - 2 || path > 150) continue;
+        double delay = excess * (ACOUSTIC_RATE / 343.0);
+        if (delay < 6 || delay >= WET_RING - ACOUSTIC_CHUNK - 2 || path > 150) continue;
         Vector direction = times(arrival, 1 / path);
         double surface_distance = path * listener_height / (listener_height + source_height);
         double outgoing = path - surface_distance;
@@ -342,3 +366,92 @@ static Reflection first_reflection(const CollisionMesh *mesh, const AcousticScen
     }
     return strongest;
 }
+
+
+static bool world_position(Vector v) {
+    return fabs(v.x) < 1e5 && fabs(v.y) < 1e5 && fabs(v.z) < 1e5 && dot(v, v) > 1;
+}
+
+static bool update_acoustic_scene(const CollisionMesh *mesh, AcousticScene *scene, Vector listener,
+                                  Vector player, bool have_player, unsigned *player_zone) {
+    Vector look = minus(player, listener);
+    look.z = 0;
+    double horizontal = sqrt(dot(look, look));
+    // Early captures and some camera updates carry no height. Use the
+    // contemporaneous car position only when it can supply that height.
+    if (!listener.z) {
+        if (!have_player || horizontal > 15) {
+            scene->valid = false;
+            return false;
+        }
+        listener.z = player.z + 1.0;
+    }
+    Vector movement = minus(listener, scene->listener);
+    bool cut = scene->valid && dot(movement, movement) > 20 * 20;
+    Vector forward = scene->forward;
+    if (have_player && horizontal >= .25 && horizontal <= 15) forward = times(look, 1 / horizontal);
+    *scene = acoustic_scene(mesh, listener, forward);
+    *player_zone = have_player ? track_zone(mesh, player) : scene->zone;
+    return cut;
+}
+
+typedef struct {
+    bool obstruction, previous_hit;
+    uint64_t ea_portal_until;
+} AcousticPath;
+
+typedef struct {
+    Reflection reflection;
+    unsigned zone;
+    bool hit, ea_portal;
+} AcousticArrival;
+
+static AcousticArrival acoustic_arrival(const CollisionMesh *mesh, const AcousticScene *scene,
+                                         AcousticPath *path, Vector source, unsigned player_zone,
+                                         bool ea_barrier, uint64_t frame) {
+    AcousticArrival result = {0};
+    if (scene->valid && world_position(source)) {
+        Vector offset = minus(source, scene->listener);
+        double distance = sqrt(dot(offset, offset));
+        result.zone = track_zone(mesh, source);
+        // SFXCTL_Tunnel owns the direct path across a type-3 boundary.
+        if (ea_barrier && (player_zone == 3) != (result.zone == 3))
+            path->ea_portal_until = frame + ACOUSTIC_RATE / 2;
+        result.ea_portal = frame < path->ea_portal_until;
+        result.hit = !result.ea_portal && direct_occluded(mesh, scene->listener, source, distance, ea_barrier);
+        result.reflection = first_reflection(mesh, scene, source, distance);
+    }
+    if (result.hit == path->previous_hit) path->obstruction = result.hit;
+    path->previous_hit = result.hit;
+    return result;
+}
+
+static void reflection_angles(const AcousticScene *scene, Vector source, Vector arrival,
+                              double direct_bearing, double *bearing, double *elevation) {
+    Vector forward = scene->forward;
+    const double degrees = 180.0 / 3.141592653589793;
+    if (dot(forward, forward) > .5) {
+        *bearing = atan2(forward.y * arrival.x - forward.x * arrival.y, dot(forward, arrival)) * degrees;
+    } else {
+        Vector direct = minus(source, scene->listener);
+        *bearing = direct_bearing + atan2(direct.y * arrival.x - direct.x * arrival.y,
+                                          direct.x * arrival.x + direct.y * arrival.y) * degrees;
+    }
+    *elevation = atan2(arrival.z, hypot(arrival.x, arrival.y));
+}
+
+typedef struct {
+    double amount, lowpass;
+    bool ready;
+} AcousticShadow;
+
+static double acoustic_shadow(AcousticShadow *shadow, bool obstruction, double dry, bool audible) {
+    // Smooth the gain shadow and 1.25 kHz pole together over 1024 source frames.
+    shadow->amount = obstruction ? fmin(1, shadow->amount + 1.0 / 1024) :
+                                   fmax(0, shadow->amount - 1.0 / 1024);
+    if (!shadow->ready || !audible) shadow->lowpass = dry;
+    shadow->ready = audible;
+    shadow->lowpass += .16316 * (dry - shadow->lowpass);
+    return dry + shadow->amount * (.42 * shadow->lowpass - dry);
+}
+#endif

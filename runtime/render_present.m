@@ -13,6 +13,8 @@
 #include "framecap.h"
 #include "cliprec.h"
 #include "rt_native.h"
+#include "rt_quality.h"
+#include "rt_sun.h"
 #include <stdatomic.h>
 #include <errno.h>
 #include <time.h>
@@ -62,6 +64,21 @@ static pthread_mutex_t presentation_mu = PTHREAD_MUTEX_INITIALIZER;
 static RenderPresentation presentation;
 static double last_presented;
 static double gpu_average;              // seconds; completion-thread EMA, only used by opt-in adaptive scheduling
+#if NFS_GAME == NFS_GAME_PRIVATE
+static id<MTLSharedEvent> upload_fence;
+
+void render_wait_uploads(uint64_t serial) {
+    if (upload_fence && in_flight(serial)) {
+        // GPU reads of the upload ring end at this signal. Other consumers of
+        // wait_serial still see the completion handlers finish in their usual order.
+        if (@available(macOS 12.0, *))
+            if ([upload_fence waitUntilSignaledValue:serial timeoutMS:50]) return;
+    }
+    // Command-buffer errors can skip the signal. The completion handler still
+    // advances the ordinary fence and reports the error.
+    wait_serial(serial);
+}
+#endif
 #if NFS_GAME == NFS_GAME_MW
 // The loop starts recording against an estimate of when the last submitted frame will finish.
 // The upload fence still bounds the number of live frames independently of this estimate.
@@ -766,6 +783,7 @@ void render_present(void) {
         }];
     } else if (shot) png_after(cmd, shot, shot_path, (uint32_t)backbuffer_tex.width, (uint32_t)backbuffer_tex.height, 1);
     uint64_t serial = frame_serial;
+    int trace_fence = diag_on && rt_quality_requested();
 #if NFS_GAME == NFS_GAME_MW
     int batched = render_tree_depth_batched(serial);
     int pace = batched && tree_pace_enabled();
@@ -776,10 +794,18 @@ void render_present(void) {
 #endif
     gpt_frame(cmd, serial);
     gpt_phase = "game";
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (serial == 1 && rt_quality_requested() && rt_sun_requested() && mtl.supportsRaytracingFromRender) {
+        if (@available(macOS 12.0, *)) upload_fence = [mtl newSharedEvent];
+        if (upload_fence && diag_on) diag_event("present-fence mode=gpu-event");
+    }
+    if (upload_fence) rt_signal_frame_end(cmd, upload_fence, serial);
+#endif
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        uint64_t callback = trace_fence ? host_ticks() : 0;
         blackbox_render_complete(serial, BB_RENDER_GPU, (uint32_t)b.status, b.GPUStartTime, b.GPUEndTime, b.error.code);
-        if (diag_on) diag_event("present-gpu frame=%llu stage=frame GPUEndTime=%.9f",
-                               (unsigned long long)serial, b.GPUEndTime);
+        if (diag_on) diag_event("present-gpu frame=%llu stage=frame GPUEndTime=%.9f GPUStartTime=%.9f",
+                               (unsigned long long)serial, b.GPUEndTime, b.GPUStartTime);
         pthread_mutex_lock(&presentation_mu);
         double gpu_time = b.GPUEndTime - b.GPUStartTime;
         if (gpu_time > 0) gpu_average = gpu_average > 0 ? 0.25 * gpu_time + 0.75 * gpu_average : gpu_time;
@@ -808,6 +834,13 @@ void render_present(void) {
         if (serial > done_serial) __atomic_store_n(&done_serial, serial, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&done_cv);
         pthread_mutex_unlock(&done_mu);
+        if (callback) {
+            uint64_t published = host_ticks();
+            double delivery = callback / 1e9 - b.GPUEndTime;
+            if ((b.GPUEndTime > 0 && delivery > .005) || published - callback > 1000000)
+                diag_event("present-fence complete frame=%llu gpu_end=%.9f callback=%.9f published=%.9f",
+                           (unsigned long long)serial, b.GPUEndTime, callback / 1e9, published / 1e9);
+        }
     }];
     [cmd commit];
 #if NFS_GAME == NFS_GAME_MW
@@ -849,10 +882,17 @@ void render_present(void) {
     ring_idx = (ring_idx + 1) % UPLOAD_RING_COUNT;
     ring_off = 0;
     gil_release();
+#if NFS_GAME == NFS_GAME_PRIVATE
+    render_wait_uploads(fence);
+#else
     wait_serial(fence);
+#endif
     uint64_t woke = host_ticks();
     gil_acquire();
     uint64_t acquired = host_ticks();
+    if (trace_fence && acquired - w0 > 10000000)
+        diag_event("present-fence wait frame=%llu fence=%llu begin=%.9f wake=%.9f acquired=%.9f",
+                   (unsigned long long)serial, (unsigned long long)fence, w0 / 1e9, woke / 1e9, acquired / 1e9);
     wait_ns += woke - w0;
     diag_idle_ns[IDLE_GPU] += woke - w0;
     diag_idle_ns[IDLE_GIL] += acquired - woke;

@@ -37,8 +37,9 @@ pair): old prewarm 0/4, derived 4/4, without the night grass derivation 0/4 (exi
 Original fixed-night races: 31 builds / 7 after 30 seconds each, exit 1.
 Final matched repeats: 0 gameplay / 0 race-late builds each, exit 0;
 >50 ms frames with a build before 11/10, after 0/0.
-Carbon street circuit: 166 catalogue rows, including 9 race and 21 opening descriptors.
-Removing a race or opening row gives 165 total and fails the catalogue check.
+Carbon catalogue: 174 rows, including 9 circuit, 21 opening and 8 arrest descriptors.
+The pre-arrest catalogue has 0/8 arrest descriptors; removing one gives 7/8 (both fail).
+Removing a circuit or opening row gives 173 total and fails the catalogue check.
 At 4K/120 the saved noon traces had 7 and 9 race builds and midnight had 6 and 7
 (exit 1). Fresh runs with the recipes have 0 at both hours (exit 0).
 Omitting the nine recipes on the same binary restores 6 noon builds (exit 1).
@@ -99,6 +100,7 @@ def tree_catalogue_check(source):
 
 def carbon_catalogue_check(source, remove_one=None):
     tables = dict(re.findall(r'static const PipelineRecipe (\w+)\[\] = \{\n(.*?)\n\};', source, re.S))
+    tables['recipes'], _, tables['arrest'] = tables['recipes'].partition('    // Arrest cutscene and return to the front end.\n')
     rows = {name: [row.strip() for row in table.splitlines() if '.vertex=' in row]
             for name, table in tables.items()}
     if remove_one:
@@ -107,14 +109,17 @@ def carbon_catalogue_check(source, remove_one=None):
     expected = {
         'street_circuit_recipes': (9, '7e92f960b73f951d8ddec2c9e1e6bbc515d7470ccda27276fbded05f694c4f6d'),
         'race_opening_recipes': (21, 'cdde6ac0d2403bfd6084ae00bbdef3648c98eb18e1b444c4d2bf652417b54d86'),
+        'arrest': (8, 'c90e48d582c37692413edf2eba96cfb2594432446f83ba045b3ee0bc3ebf22a7'),
     }
-    failures = int(total != 166)
+    failures = int(total != 174)
     for name, (count, digest) in expected.items():
         captured = rows.get(name, [])
         failures += int(len(captured) != count or hashlib.sha256('\n'.join(sorted(captured)).encode()).hexdigest() != digest)
     circuit = len(rows.get('street_circuit_recipes', []))
     opening = len(rows.get('race_opening_recipes', []))
-    print(f'Carbon pipeline catalogue: recipes={total}/166 circuit={circuit}/9 opening={opening}/21 failures={failures}')
+    arrest = len(rows['arrest'])
+    print(f'Carbon pipeline catalogue: recipes={total}/174 circuit={circuit}/9 opening={opening}/21 '
+          f'arrest={arrest}/8 failures={failures}')
     return failures
 
 
@@ -782,6 +787,7 @@ def main():
         assert carbon_catalogue_check(carbon) == 0
         assert carbon_catalogue_check(carbon, remove_one='street_circuit_recipes') > 0
         assert carbon_catalogue_check(carbon, remove_one='race_opening_recipes') > 0
+        assert carbon_catalogue_check(carbon, remove_one='arrest') > 0
     source = mw_source(ROOT / 'pipeline_cache.m')
     assert catalogue_check(source) == 0
     # Removing a newly added recipe must fail independently of GPU support.

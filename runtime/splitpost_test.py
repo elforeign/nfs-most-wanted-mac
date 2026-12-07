@@ -79,6 +79,13 @@ static X360PostView contexts[2];
 void render_mw_lamp_pools(uint32_t texture,uint32_t platform,const X360PostView *view) {
     (void)texture;(void)platform;(void)view;
 }
+void rt_raycost_post(uint32_t platform,int mode) {
+    (void)platform;(void)mode;abort();
+}
+int rt_gi_requested(void) { return 0; }
+void rt_gi_post(uint32_t scene,uint32_t platform) {
+    (void)scene;(void)platform;abort();
+}
 static uint32_t update_vt[2],update_records[2][6];
 static RainDrop lists[2][64];
 static float readings[2]={.1f,.8f};

@@ -77,10 +77,10 @@ FFMPEG_SHA = "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
 PUBLIC_NAME = "NFS Most Wanted Native"
 PUBLIC_ID = PUBLIC_BUNDLE_ID  # also the 3.x id: the Dock icon carries over. Never local.nfsmw-port.
 PUBLIC_EXEC = "NFSMostWanted"  # never NFSMW: a distinct name, so this app is never mistaken for another build
-PUBLIC_VERSION = "4.13.0"
+PUBLIC_VERSION = "4.13.1"
 # Carbon's app: its names (install.CARBON), its data, Setup state and update folder name, and its own version.
 CARBON_PRODUCT = dict(CARBON, data="Carbon")
-CARBON_VERSION = "1.6.0"
+CARBON_VERSION = "1.6.1"
 CARBON_EXE_SHA256 = "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3"  # NFSC.exe (car_sources.json pin)
 CARBON_RUNNING = re.compile(re.escape(CARBON_PRODUCT["name"]) + r"\.app/Contents/MacOS/")
 CARBON_X360_BYTES = 40_000_000  # the two Xbox archives (38.4 MB), kept whole
@@ -2758,11 +2758,18 @@ def cars_command(args):
                         events.emit('warn', id='cars', msg=f'Source choices could not be saved: {exc}')
             return 0
         except (Exception, KeyboardInterrupt) as exc:
+            message = str(exc)
+            # Qualify the closest release here so wording changes keep converter fingerprints valid.
+            prefix = 'Car source not recognised: '
+            if message.startswith(prefix) and (isinstance(exc, car_sources.SourceError) or
+                                               isinstance(exc.__cause__, car_sources.SourceError)):
+                message = (prefix + 'these files match no known Carbon, ProStreet or Undercover copy. Closest: '
+                           + message[len(prefix):])
             try:
                 log.write(traceback.format_exc().encode())
             except OSError:
                 pass
-            events.emit('error', id='cars', msg=str(exc) or 'Extras were cancelled.',
+            events.emit('error', id='cars', msg=message or 'Extras were cancelled.',
                         fix='Retry the extras operation or skip it. Your previous catalog is retained.', log=str(log_path))
             return 130 if isinstance(exc, (Cancelled, car_import.Cancelled, KeyboardInterrupt)) else getattr(exc, 'exit_code', 1)
 

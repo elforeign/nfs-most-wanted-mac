@@ -39,6 +39,7 @@ PRE = r'''
 #include <unistd.h>
 #include "d3d9_internal.h"
 #include "post_cuts.h"
+#include "rt_path.h"
 
 id<MTLDevice> mtl;
 id<MTLCommandQueue> queue;
@@ -74,8 +75,11 @@ static void float_scene_ramp(void){}
 // The routed surfaces are retail ones with the near-shadow experiment Off.
 RENDER_TEX
 static RenderTex bb_rt,ad_rt,fs_world_rt,fs_display_rt,fs_composite_rt;
-
-
+static RenderTex pt_world,pt_display;
+static uint64_t pt_serial;
+static int pt_scaled,pt_depth_bound;
+static int pt_begin_world(void){return 0;}
+static void pt_finish_depth(void){if(pt_depth_bound)abort();}
 static int fs_active,fs_composing,fs_hud,fs_toned,pass_dirty;
 static float fs_headroom=1;
 static uint64_t fs_serial,frame_serial=1;

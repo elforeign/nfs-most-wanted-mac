@@ -7,16 +7,12 @@
 // NFS_SIMRATE_BUSTED the rate-1 add is scaled by step dt / (1/60); at 60 Hz the
 // scale is 1 and nothing changes.
 #include <math.h>
-#include <stdlib.h>
-#include <string.h>
 #include "host.h"
+#include "simrate_all.h"
 
 static int busted_enabled(void) {
     static int enabled = -1;
-    if (enabled < 0) {
-        const char *value = getenv("NFS_SIMRATE_BUSTED");
-        enabled = value && (!strcmp(value, "1") || !strcmp(value, "on"));
-    }
+    if (enabled < 0) enabled = simrate_fix_enabled("NFS_SIMRATE_BUSTED");
     return enabled;
 }
 

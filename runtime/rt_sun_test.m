@@ -3,6 +3,9 @@
 // term) and 1.00000 under a vehicle caster; without the receiver test it
 // reads .23529 and .32157.
 // Motion-frame contact change .007207 with history, .035149 without it.
+// The foliage checkerboard dark cell reads .57129 after reconstruction or
+// .00000 through the original raw grid. The adjacent hard shadow, receiver
+// depth step and contact channel retain their values.
 // Coverage leaves the sky at 1.00000; depth alone shades it to .23922.
 // Side-buffer car receivers keep the world shadow (.32157) and reject the
 // vehicle caster (1.00000). Disabling car classification restores the
@@ -65,6 +68,7 @@ int rt_vehicles_prepare_shadows(id<MTLCommandBuffer> command) { return 1; }
 void car_shadow_prepare_sun(void) { abort(); }
 int daynight_bounce_live(void) { return 0; }
 float daynight_lamp_level(void) { return 0; }
+void lighting_particle_scene(float ambient[3], float sun[3], float direction[3]) { abort(); }
 void end_pass(void) {}
 void msaa_resolve(RenderTex *r) { if (r->ms) abort(); }
 void ensure_cmd(void) { if (!cmd) abort(); }
@@ -177,6 +181,41 @@ static float pixel(id<MTLBuffer> result, unsigned x, unsigned y) {
     return ((const uint8_t *)result.contents)[(y*WIDTH+x)*4]/255.f;
 }
 
+static void foliage_fixture(int raw) {
+    enum { columns=32, rows=16 };
+    typedef struct { _Float16 direct, contact, depth, normal; } Sample;
+    Sample input[rows][columns];
+    for (unsigned y=0; y<rows; ++y) for (unsigned x=0; x<columns; ++x) {
+        float z=x<16?4.f:8.f;
+        float hard=x>=24?1024.f:0.f;
+        float direct=x>=24?0.f:x>=16?1.f:(float)((x+y)&1u);
+        input[y][x]=(Sample){direct,.375f,z,528.f+hard};
+    }
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+        width:columns height:rows mipmapped:NO];
+    d.storageMode=MTLStorageModeShared;
+    d.usage=MTLTextureUsageShaderRead;
+    id<MTLTexture> source=[mtl newTextureWithDescriptor:d];
+    [source replaceRegion:MTLRegionMake2D(0,0,columns,rows) mipmapLevel:0 withBytes:input bytesPerRow:sizeof input[0]];
+    id<MTLBuffer> result=[mtl newBufferWithLength:sizeof(input) options:MTLResourceStorageModeShared];
+    foliage_mask=nil;
+    cmd=[queue commandBuffer];
+    id<MTLTexture> filtered=raw?source:sun_foliage_mask(source);
+    id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
+    [blit copyFromTexture:filtered sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+        sourceSize:MTLSizeMake(columns,rows,1) toBuffer:result destinationOffset:0
+        destinationBytesPerRow:sizeof input[0] destinationBytesPerImage:sizeof input];
+    [blit endEncoding];
+    finish();
+    const Sample (*output)[columns]=result.contents;
+    Sample foliage=output[4][4], step=output[4][16], hard=output[4][24];
+    printf("foliage grid: direct %.5f contact %.5f depth step %.5f hard shadow %.5f\n",
+        (double)foliage.direct,(double)foliage.contact,(double)step.direct,(double)hard.direct);
+    CHECK(foliage.direct>.55f && foliage.direct<.59f);
+    CHECK(foliage.contact==.375f && step.direct==1.f && hard.direct==0.f);
+    foliage_mask=nil;
+}
+
 static void car_contact_fixture(int mode, int beam) {
     static const char source[] =
         "struct In { float4 pos [[position]]; };\n"
@@ -255,9 +294,16 @@ static float movement(RenderTex *scene, RenderTex *depth, id<MTLBuffer> result, 
 
 int main(int argc, char **argv) { @autoreleasepool {
     mtl = MTLCreateSystemDefaultDevice();
-    if (!mtl.supportsRaytracingFromRender) return 3;
+    if (!mtl.supportsRaytracingFromRender) {
+        puts("SKIP: GPU proof requires the offline GPU runner");
+        return 3;
+    }
     CHECK(rt_sun_requested());                 // Most Wanted default On (owner 12-05); the fixture builds MW
     queue = [mtl newCommandQueue];
+    if (argc > 1 && atoi(argv[1]) == 4) {
+        foliage_fixture(1);
+        return failures != 0;
+    }
     car_contact_fixture(argc > 1 ? atoi(argv[1]) : 1,0);
     if (argc > 1) return failures != 0;
     car_contact_fixture(1,1);
@@ -277,9 +323,19 @@ int main(int argc, char **argv) { @autoreleasepool {
            world,vehicle,clear,broken_world,broken_vehicle);
     CHECK(clear>.99f && world<.28f && vehicle<.4f);
     CHECK(broken_world>.99f && broken_vehicle>.99f);
+    // Fill the static history while the vehicle shadows the road, then move
+    // the vehicle clear. The vacated road must be lit on the very next frame.
+    NSArray *casters = vehicle_scene;
+    variant = NULL;
+    for (unsigned i=0; i<16; ++i) frame(&scene,&depth,result,0);
+    vehicle_scene = blocker(100,1,3,0xff);
+    frame(&scene,&depth,result,0);
+    float vacated = pixel(result,53,32);
+    printf("road after moving caster: %.5f\n",vacated);
+    CHECK(vacated>.95f);
+
     // The receiver under both shadows is itself a vehicle surface. Its contact
     // term and vehicle casters have no usable history once the vehicle moves.
-    NSArray *casters = vehicle_scene;
     const float body[2][3] = {{2,1,3},{-.75f,4.5f,5}};
     vehicle_scene = planes(body,2,0xff);
     rt_sun_reset();
@@ -295,6 +351,7 @@ int main(int argc, char **argv) { @autoreleasepool {
 
     sun_make_shaders(1);
     sun_make_shaders(2);
+    foliage_fixture(0);
     CHECK(trace_pipelines[1] && trace_pipelines[2]);
     MTLTextureDescriptor *coverage = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:GBUFFER_FORMAT
         width:WIDTH height:HEIGHT mipmapped:NO];

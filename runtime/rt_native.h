@@ -20,6 +20,9 @@ typedef void (*RTNativeEncode)(id<MTLCommandBuffer> buffer, const void *bytes,
 void rt_native_encode(id<MTLCommandBuffer> buffer, RTNativeEncode encode,
                       const void *bytes, size_t size, NSArray *resources);
 
+// End-of-frame signal after every draw, including diagnostic replays.
+void rt_signal_frame_end(id<MTLCommandBuffer> buffer, id<MTLEvent> event, uint64_t serial);
+
 // Replays a recorded render list into a target 1/div the size of the one it was recorded for: viewports and
 // scissors are divided (scissors clamped to width x height), fragment texture `from` is bound as `to`, and when
 // bytes_length is non-zero the fragment-bytes block of that index and length gets bytes_value at bytes_offset.

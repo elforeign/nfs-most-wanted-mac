@@ -131,6 +131,7 @@ static int envcube_sharp, envcube_broken, envcube_blitmips;
 static float envcube_test_phase=-1;
 #if NFS_GAME == NFS_GAME_MW
 #include "x360_internal.h"
+#include "rt_paint.h"
 static int envcube_one_face;
 
 void f_006DA350_orig(Cpu *c);
@@ -205,6 +206,7 @@ int envcube_ab_hold(void) {
 }
 static void envcube_forget(Obj *o) {
     if (o->kind != K_CUBE) return;
+    if (rt_paint_on) rt_paint_forget_cube(o->guest);
     EnvCubeState *d = envcube_find(o->guest);
     if (d) *d = (EnvCubeState){0};
 }
@@ -308,9 +310,10 @@ static void envcube_target_change(uint32_t old, uint32_t next) {
     if (a && a->parent && (!b || b->parent != a->parent)) envcube_flush(envcube_find(a->parent));
 }
 static void envcube_draw(void) {
-    if (!envcube_sharp && !diag_on) return;
+    if (!envcube_sharp && !diag_on && !rt_paint_on) return;
     Obj *rt = obj(dev.rt[0]);
     if (rt && rt->parent && rt->face < 6) {
+        if (rt_paint_on && rt->parent == M32(0x00982A30u)) rt_paint_capture_face(rt->face, rt->parent);
         EnvCubeState *d = envcube_find(rt->parent);
         if (d) {
             d->pending = 1;

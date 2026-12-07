@@ -53,6 +53,7 @@
 // Antialiasing option; none when that is off), render.m draws the mirror into a multisampled texture and resolves it
 // into the mirror texture at the end of each pass (render_target_msaa).
 #include "headlights.h"
+#include "rt_road.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -178,6 +179,7 @@ static int mirror_stuffed;              // the mirror's scenery is queued and no
 void f_00723FA0_orig(Cpu *c);
 void f_00723FA0(Cpu *c) {               // GrandSceneryCullInfo::StuffScenery (this, view, flags)
     headlights_prepare(c,arg(c,0),arg(c,1));
+    rt_road_prepare(arg(c,0),arg(c,1));
     if (arg(c, 0) == VIEW_MIRROR) mirror_stuffed = 1;
     if (detail_full && arg(c, 0) == VIEW_MIRROR && arg(c, 1) == 1) M32(c->esp + 8) = 0;
     f_00723FA0_orig(c);

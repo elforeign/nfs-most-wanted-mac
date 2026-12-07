@@ -14,6 +14,8 @@
 #include "post_cuts.h"
 #include "sign_diag.h"
 #include "render_internal.h"
+#include "rt_path.h"
+#include "hdr_output.h"
 #include "blackbox_errors.h"
 #include "decal_depth.h"
 #include "night_barrier.h"
@@ -29,10 +31,12 @@
 #include "rt_world.h"
 #include "rt_bounce.h"
 #include "rt_sun.h"
+#include "rt_road.h"
 #include "render_gbuffer.h"
 #include "realworld_materials.h"
 #include "clearcoat.h"
 #if NFS_GAME == NFS_GAME_MW
+#include "rt_paint.h"
 #include "car_shadow.h"
 #include "car_shadow_defer.h"
 #include "car_shadow_msl.h"
@@ -212,6 +216,69 @@ static RenderTex fs_world_rt, fs_display_rt, fs_composite_rt;
 static int fs_active, fs_composing, fs_hud, fs_toned;
 static float fs_headroom = 1;
 static uint64_t fs_serial;
+#if NFS_GAME == NFS_GAME_MW
+extern int x360_post_chain_on(void);
+static RenderTex pt_world, pt_depth, pt_display, pt_display_depth;
+static uint64_t pt_serial;
+static int pt_scaled, pt_depth_bound;
+
+int rt_path_scaled(void) { return pt_scaled; }
+
+static void pt_finish_depth(void) {
+    if (!pt_depth_bound) return;
+    end_pass();
+    pt_depth = ad_rt;
+    ad_rt = pt_display_depth;
+    autodepth_tex = ad_rt.tex;
+    pt_depth_bound = 0;
+    pass_dirty = 1;
+}
+
+static int pt_begin_world(void) {
+    if (pt_serial == frame_serial || !rt_path_requested() || !x360_post_chain_on() ||
+        M32(0x00925E90u) != 6 || M32(0x008EF998u) != 1 || render_hdr_output_enabled() ||
+        bb_rt.tex.width != 2*RT_PATH_WIDTH || bb_rt.tex.height != 2*RT_PATH_HEIGHT ||
+        !ad_rt.tex || !rt_path_ready()) return 0;
+    if (!pt_world.tex) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:RT_PATH_WIDTH height:RT_PATH_HEIGHT mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModePrivate;
+        pt_world.tex = [mtl newTextureWithDescriptor:d];
+        d.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        pt_depth.tex = [mtl newTextureWithDescriptor:d];
+        if (!pt_world.tex || !pt_depth.tex) {
+            pt_world = (RenderTex){0};
+            pt_depth = (RenderTex){0};
+            return 0;
+        }
+    }
+    end_pass();
+    msaa_resolve(&bb_rt);
+    MTLRegion display = MTLRegionMake2D(0,0,bb_rt.tex.width,bb_rt.tex.height);
+    MTLRegion world = MTLRegionMake2D(0,0,RT_PATH_WIDTH,RT_PATH_HEIGHT);
+    blit_quad(bb_rt.tex,display,pt_world.tex,0,0,world,1);
+    MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
+    clear.depthAttachment.texture = pt_depth.tex;
+    clear.depthAttachment.loadAction = MTLLoadActionClear;
+    clear.depthAttachment.storeAction = MTLStoreActionStore;
+    clear.depthAttachment.clearDepth = 1;
+    clear.stencilAttachment.texture = pt_depth.tex;
+    clear.stencilAttachment.loadAction = MTLLoadActionClear;
+    clear.stencilAttachment.storeAction = MTLStoreActionStore;
+    [[cmd renderCommandEncoderWithDescriptor:clear] endEncoding];
+    pt_display = bb_rt;
+    pt_display_depth = ad_rt;
+    bb_rt = pt_world;
+    ad_rt = pt_depth;
+    backbuffer_tex = bb_rt.tex;
+    autodepth_tex = ad_rt.tex;
+    pt_serial = frame_serial;
+    pt_scaled = pt_depth_bound = 1;
+    pass_dirty = 1;
+    return 1;
+}
+#endif
 static void float_scene_copy(uint32_t dst,MTLPixelFormat format);
 // Exact flare replay needs the scene's depth dimensions and sample count. This
 // full-resolution scratch attachment is reduced to quarter-res before blur;
@@ -809,6 +876,7 @@ void render_init(void) {
     uint64_t pipeline_load_start = diag_on ? host_ticks() : 0;
 #if NFS_GAME == NFS_GAME_MW
     car_shadow_init();
+    rt_paint_init();
     materials_ripples_prepare();
     if (mat_water_port()) {                // the authored water's wave kernel and maps, before any frame
         NSError *err = nil;
@@ -905,6 +973,10 @@ void f_00662950(Cpu *c) { // BeginWorldLoad initializes the simulation.
 
 void render_resize(void) {
     if (!mtl) return;
+#if NFS_GAME == NFS_GAME_MW
+    if (pt_scaled || pt_depth_bound) render_float_scene_final(1);
+    pt_serial = 0;
+#endif
     if (frame_clear.flags) end_pass();
     if (rt_scene_enabled() || rt_vehicles_enabled()) rt_scene_reset();
     if (rt_bounce_enabled()) rt_bounce_reset();
@@ -982,6 +1054,9 @@ static void render_float_backbuffer_begin(float headroom) {
 #include "game_hdr_compose.h"
 #endif
 void render_float_scene_begin(void) {
+#if NFS_GAME == NFS_GAME_MW
+    if (pt_scaled || pt_begin_world()) return;
+#endif
 #if NFS_GAME == NFS_GAME_PRIVATE
 #include "game_hdr_begin.h"
 #endif
@@ -991,6 +1066,23 @@ void render_float_scene_begin(void) {
     render_float_backbuffer_begin(render_hdr_headroom());
 }
 void render_float_scene_final(int preserve) {
+#if NFS_GAME == NFS_GAME_MW
+    if (pt_scaled) {
+        end_pass();
+        pt_world = bb_rt;
+        bb_rt = pt_display;
+        backbuffer_tex = bb_rt.tex;
+        pt_scaled = 0;
+        pass_dirty = 1;
+        if (preserve) {
+            id<MTLTexture> output = bb_rt.ms ?: bb_rt.tex;
+            blit_quad(pt_world.tex,MTLRegionMake2D(0,0,RT_PATH_WIDTH,RT_PATH_HEIGHT),output,0,0,
+                      MTLRegionMake2D(0,0,output.width,output.height),1);
+            if (bb_rt.ms) bb_rt.stale = 1;
+        }
+    }
+    if (preserve) pt_finish_depth();
+#endif
     if(preserve && fs_composing) {
         if(!fs_toned) {
             // A guest/untreated fallback also finishes its world tone before
@@ -1047,6 +1139,9 @@ void render_float_scene_present_end(void) {
     fs_composing=fs_hud=0;pass_dirty=1;
 }
 id<MTLTexture> render_primary_world_attachment(void) {
+#if NFS_GAME == NFS_GAME_MW
+    if (pt_serial == frame_serial && pt_world.tex) return pt_world.tex;
+#endif
     // Post-processing may already have restored the display backbuffer.
     RenderTex *world = fs_serial == frame_serial && fs_world_rt.tex && !fs_active ? &fs_world_rt : &bb_rt;
     return world->ms ?: world->tex;
@@ -1622,7 +1717,13 @@ id<MTLTexture> render_soft_smoke_half_depth(void){return soft_late_merge_ready==
 void render_soft_smoke_layer_applied(void){soft_late_merge_ready=0;}
 void render_soft_smoke_late_finish(id<MTLTexture> scene){
     if(!render_soft_smoke_layer())return;
-    if(soft_late_merge_ready==2)soft_smoke_half_composite(scene,soft_late_layer);else soft_late_composite(scene);
+    int half = soft_late_merge_ready==2;
+#if NFS_GAME == NFS_GAME_MW
+    // PT has already scaled the lit colour. The layer still has its own depth
+    // fade from the 1080p source and is blended in normalized coordinates.
+    if (pt_depth_bound && scene.width != ad_rt.tex.width) half = 0;
+#endif
+    if(half)soft_smoke_half_composite(scene,soft_late_layer);else soft_late_composite(scene);
     soft_late_merge_ready=0;
 }
 static int soft_late_prepare(NSUInteger w,NSUInteger h) {
@@ -2028,7 +2129,11 @@ static void *ring_alloc(NSUInteger n, uint32_t *off, id<MTLBuffer> __unsafe_unre
         return spill.contents;
     }
     // Another guest thread can start encoding while Present waits with the GIL released.
+#if defined(NFS_GAME) && NFS_GAME == NFS_GAME_PRIVATE
+    if (!ring_off && frame_serial > UPLOAD_RING_COUNT) render_wait_uploads(frame_serial - UPLOAD_RING_COUNT);
+#else
     if (!ring_off && frame_serial > UPLOAD_RING_COUNT) wait_serial(frame_serial - UPLOAD_RING_COUNT);
+#endif
     *off = ring_off;
     ring_off += (uint32_t)n;
     *buffer = ring[ring_idx];
@@ -2229,8 +2334,12 @@ static char *shader_replacement(ShaderEntry *e) {
     pthread_mutex_lock(&shader_source_mu);
     ShaderEntry *owner=e, base=*e;
     unsigned headlight=e->variant & HL_VARIANTS;
-    if (e->variant & (HL_VARIANTS|RT_BOUNCE_VARIANTS)) {
-        base.variant &= ~(HL_VARIANTS|RT_BOUNCE_VARIANTS);
+    unsigned forward_variants = HL_VARIANTS|RT_BOUNCE_VARIANTS;
+#if NFS_GAME == NFS_GAME_MW
+    forward_variants |= RT_PAINT_VARIANT;
+#endif
+    if (e->variant & forward_variants) {
+        base.variant &= ~forward_variants;
         e=&base;
     }
     char *source =
@@ -2314,6 +2423,13 @@ static void compile_entry(ShaderEntry *e) {
                 }
             } else e->bounce_kind=rt_bounce_stage_kind(hash,e->refl.shader_type,source);
         }
+#if NFS_GAME == NFS_GAME_MW
+        if (e->variant & RT_PAINT_VARIANT) {
+            char *paint = rt_paint_shader(rep);
+            free(rep);
+            rep = paint;
+        }
+#endif
         id<MTLLibrary> lib = nil;
         if (rep) {
             lib = shader_library(hdrclip_world_source([NSString stringWithUTF8String:rep],e->key,e->mat,e->variant), co, &err, e->key);
@@ -2430,6 +2546,9 @@ static int shader_cache_variant_valid(uint32_t variant) {
     return !(variant > 10 && variant != MAT_VARIANT_WATER && variant != MAT_VARIANT_GLASS && variant != MAT_VARIANT_TREES && variant != MAT_VARIANT_BONE && variant != MAT_VARIANT_CARBON_LAMP && variant != MAT_VARIANT_HEADLAMP_CLEAR && variant != MAT_VARIANT_AUX && variant != MAT_VARIANT_SOFT_SMOKE && variant != MAT_VARIANT_SOFT_SMOKE_RESOLVED && variant != MAT_VARIANT_SOFT_SMOKE_LATE && variant != MAT_VARIANT_ROAD_FILM && variant != MAT_VARIANT_REAL_GLASS && variant != MAT_VARIANT_REAL_CHROME && variant != MAT_VARIANT_CLEARCOAT && variant != MAT_VARIANT_RAIN_COVER && variant != MAT_VARIANT_RAIN_COVER_FILM);
 }
 static void cache_append(const ShaderEntry *e) {
+#if NFS_GAME == NFS_GAME_MW
+    if (e->variant & RT_PAINT_VARIANT) return;
+#endif
     if (e->variant&RT_BOUNCE_VARIANTS) return;
     char path[1024];
     cache_path(path, sizeof path);
@@ -4583,6 +4702,69 @@ static MTLRenderPipelineDescriptor *draw_pipeline_descriptor(id<MTLFunction> ver
     return pd;
 }
 
+@interface ForwardPipelineBuild : NSObject {
+@public
+    id<MTLRenderPipelineState> pipeline;
+    int finished;
+}
+@end
+@implementation ForwardPipelineBuild
+@end
+
+// Keep the base draw, including its G-buffer exports, while an optional forward
+// shader or PSO is pending. A failed export can still use the next valid mode.
+static int forward_pipeline_mode(ShaderEntry *v, ShaderEntry *p, int mode) {
+    if (mode == GBUFFER_SURFACE) {
+        unsigned vs = gbuffer_stage(v, mode, NO), ps = gbuffer_stage(p, mode, NO);
+        if (vs == GBUFFER_STAGE_READY && ps == GBUFFER_STAGE_READY) return mode;
+        if (vs != GBUFFER_STAGE_FAILED && ps != GBUFFER_STAGE_FAILED) return -1;
+        mode = GBUFFER_INVALIDATE;
+    }
+    if (mode == GBUFFER_INVALIDATE) {
+        unsigned ps = gbuffer_stage(p, mode, NO);
+        if (ps == GBUFFER_STAGE_FAILED) return GBUFFER_PRESERVE;
+        if (ps != GBUFFER_STAGE_READY) return -1;
+    }
+    return mode;
+}
+
+static id<MTLRenderPipelineState> forward_draw_pipeline(ShaderEntry *v, ShaderEntry *p, int mode,
+    const DrawAttr *attr, int nattr, const uint32_t *strides, uint32_t streams, int need_zero,
+    uint64_t vkey, id<MTLTexture> rt, id<MTLTexture> ds, const uint32_t *rs, int a2c) {
+    // These variants only patch unblended draws. Use the effective descriptor state
+    // so unused blend factors don't schedule duplicate compiles.
+    const struct { uint64_t vertex, fragment; uint32_t color, depth, samples, mask, mode, a2c; } state = {
+        v->key, p->key, (uint32_t)rt.pixelFormat, (uint32_t)ds.pixelFormat,
+        (uint32_t)rt.sampleCount, rs[168] & 15u, (uint32_t)mode, (uint32_t)a2c,
+    };
+    _Static_assert(sizeof state == 40, "forward pipeline key must have no padding");
+    uint64_t key = fnv(&state, sizeof state, vkey);
+    static Map jobs;  // Lookups and insertions belong to the draw thread.
+    ForwardPipelineBuild *job = (__bridge ForwardPipelineBuild *)map_get(&jobs, key);
+    if (job) return __atomic_load_n(&job->finished, __ATOMIC_ACQUIRE) ? job->pipeline : nil;
+
+    job = [ForwardPipelineBuild new];
+    map_put(&jobs, key, job);
+    MTLRenderPipelineDescriptor *pd = draw_pipeline_descriptor(v->fn, p->fn, attr, nattr,
+        strides, streams, need_zero, rt, ds, rs, 0, a2c);
+    gbuffer_pipeline(pd, v, p, mode);
+    const char *label = "ray bounce";
+#if NFS_GAME == NFS_GAME_MW
+    if (p->variant & RT_PAINT_VARIANT) label = "ray paint";
+#endif
+    dispatch_async(shader_q, ^{ @autoreleasepool {
+        NSError *error = nil;
+        uint64_t start = diag_on ? host_ticks() : 0;
+        id<MTLRenderPipelineState> pso = pipeline_build(pd, label, &error);
+        job->pipeline = pso;
+        __atomic_store_n(&job->finished, 1, __ATOMIC_RELEASE);
+        if (diag_on) diag_event("%s pipeline: key=%016llx gbuffer=%d samples=%u build_ms=%.3f ready=%d%s%s",
+            label, (unsigned long long)key, mode, (unsigned)pd.rasterSampleCount, (host_ticks()-start)/1e6,
+            pso != nil, pso ? "" : " error=", pso ? "" : error.localizedDescription.UTF8String ?: "unknown");
+    }});
+    return nil;
+}
+
 #if NFS_GAME == NFS_GAME_PRIVATE
 #include "carbon_post_replay.h"
 #endif
@@ -4778,7 +4960,7 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     float bounce_fill[10][4];
     extern int carbon_bounce_fill(const float full[10][4],float fill[10][4]);
 #endif
-    ShaderEntry *bounce_base_v=vse, *bounce_base_p=pse;
+    ShaderEntry *bounce_v = NULL, *bounce_p = NULL;
     if (vse->bounce_kind && pse->bounce_kind && real_material!=MAT_VARIANT_REAL_GLASS &&
         !blend && type>=4 && rs[7] && (rs[14] || rs[23]==3) && !ssao_replay && !lamp_replay && !late_draw &&
         !headlights_casting() && !q_active && rt_bounce_receiver_ready()) {
@@ -4793,9 +4975,8 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
             ShaderEntry *bp=get_shader_variant(ps,&po,pse->variant|(kind<<RT_BOUNCE_VARIANT_SHIFT));
             if (!__atomic_load_n(&bv->pending,__ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&bp->pending,__ATOMIC_ACQUIRE) && bv->ok && bp->ok) {
-                vse=bv;
-                pse=bp;
-                if (diag_on) rt_bounce_note_draw(kind);
+                bounce_v = bv;
+                bounce_p = bp;
             }
         }
     }
@@ -4813,7 +4994,37 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         if (enc && gbuffer != gbuffer_encoder_texture) pass_dirty = 1;
     }
     int requested_side = gbuffer ? (sign_direct ? GBUFFER_PRESERVE : render_gbuffer_draw_mode(rs, type)) : 0;
-    int side = gbuffer_ready(vse,pse,gbuffer,requested_side);
+    int side = -1;
+    ShaderEntry *forward_v = bounce_v, *forward_p = bounce_p;
+    id<MTLRenderPipelineState> forward_pso = nil;
+#if NFS_GAME == NFS_GAME_MW
+    if (rt_paint_on && rt_paint_player_draw && pse->mat && rt_paint_shader_hash(ps->tokens_hash) &&
+        !sign_direct && !blend && rs[7] && rs[14] && type >= 4 &&
+        !ssao_replay && !lamp_replay && !late_draw && !headlights_casting() && rt_paint_ready()) {
+        ShaderEntry *pv = bounce_v ?: vse;
+        ShaderEntry *base = bounce_p ?: pse;
+        ShaderEntry *pp = get_shader_variant(ps, &po, base->variant | RT_PAINT_VARIANT);
+        if (!__atomic_load_n(&pp->pending, __ATOMIC_ACQUIRE) && pp->ok) {
+            side = forward_pipeline_mode(pv, pp, requested_side);
+            if (side >= 0) {
+                int paint_a2c = alpha_to_coverage_draw(rs, (unsigned)rt0.sampleCount, 0);
+                forward_pso = forward_draw_pipeline(pv, pp, side, attr, nattr, strides,
+                    used_streams, need_zero, vkey, rt0, dst, rs, paint_a2c);
+                if (forward_pso) { forward_v = pv; forward_p = pp; }
+            }
+        }
+    }
+#endif
+    if (!forward_pso && bounce_v && !sign_direct) {
+        side = forward_pipeline_mode(bounce_v, bounce_p, requested_side);
+        if (side >= 0) {
+            int bounce_a2c = alpha_to_coverage_draw(rs, (unsigned)rt0.sampleCount, 0);
+            forward_pso = forward_draw_pipeline(bounce_v, bounce_p, side, attr, nattr, strides,
+                used_streams, need_zero, vkey, rt0, dst, rs, bounce_a2c);
+        }
+    }
+    if (!forward_pso) side = gbuffer_ready(vse,pse,gbuffer,requested_side);
+    else if (side != requested_side) render_gbuffer_incomplete(gbuffer);
     id<MTLFunction> car_fragment = nil;
 #if NFS_GAME == NFS_GAME_MW
     CarShadowParams car_params;
@@ -4841,8 +5052,8 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     uint64_t pkey;
     if (have_pk && last_pk_vkey == vkey && !memcmp(&pk, &last_pk, sizeof pk)) pkey = last_pkey;
     else { pkey = fnv(&pk, sizeof pk, vkey); last_pk = pk; last_pk_vkey = vkey; last_pkey = pkey; have_pk = 1; }
-    id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)map_get(&pipelines, pkey);
-    if (side >= GBUFFER_INVALIDATE && map_get(&gbuffer_fallbacks,pkey))
+    id<MTLRenderPipelineState> pso = forward_pso ?: (__bridge id<MTLRenderPipelineState>)map_get(&pipelines, pkey);
+    if (!forward_pso && side >= GBUFFER_INVALIDATE && map_get(&gbuffer_fallbacks,pkey))
         render_gbuffer_incomplete(gbuffer);
     if (!pso) {
         MTLRenderPipelineDescriptor *pd = draw_pipeline_descriptor(vse->fn, car_fragment ?: sign_direct ?: pse->fn,
@@ -4874,15 +5085,6 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
             pd.vertexFunction = vse->fn; pd.fragmentFunction = pse->fn;
             render_gbuffer_formats(pd, GBUFFER_PRESERVE);
             pso = pipeline_cached_gbuffer(pd, vse->key, pse->key, GBUFFER_PRESERVE, "gbuffer fallback", &err);
-        }
-        if (!pso && (pse->variant&RT_BOUNCE_VARIANTS)) {
-            pd.vertexFunction=bounce_base_v->fn;
-            pd.fragmentFunction=bounce_base_p->fn;
-            if (side) {
-                render_gbuffer_incomplete(gbuffer);
-                render_gbuffer_formats(pd,GBUFFER_PRESERVE);
-            }
-            pso=pipeline_build(pd,"diffuse probe fallback",&err);
         }
         uint64_t dt = host_ticks() - t0;
 
@@ -4938,6 +5140,15 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     if (proof_reference && soft_proof_begin(rt0, dst))
         proof_original = host_material_pipeline(vse, smoke_original, attr, nattr, strides, used_streams, need_zero, pkey, rt0, dst,
             &soft_proof_errors, soft_proof_failure, "soft smoke proof original", 0, 0, nil, 0);
+    // Auxiliary and motion passes keep the original shader identity. The
+    // completed forward PSO and its matching bindings apply to the scene draw.
+    ShaderEntry *motion_v = vse, *motion_p = pse;
+    if (forward_pso) {
+        vse = forward_v;
+        pse = forward_p;
+        if (diag_on && (pse->variant & RT_BOUNCE_VARIANTS))
+            rt_bounce_note_draw((pse->variant & RT_BOUNCE_VARIANTS) >> RT_BOUNCE_VARIANT_SHIFT);
+    }
     if (gpt_on == 2 && gpt_split_due()) pass_dirty = 1;     // BOOT_DIAG_GPUPASS=2: a sampled frame splits passes every N draws
 #if NFS_GAME == NFS_GAME_PRIVATE
     CarbonPostEncoder *post_capture = nil;
@@ -5021,7 +5232,7 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         for(int k=0;k<vse->refl.n_inputs;++k)
             if(vse->refl.inputs[k].usage==SM_USAGE_BLENDWEIGHT || vse->refl.inputs[k].usage==SM_USAGE_BLENDINDICES)rigid=0;
         if(rigid && temporal_render_moved(temporal_view_state(temporal_draw_view),pose,dev.viewport)){
-            id<MTLRenderPipelineState> motion=motion_object_pipeline(vse,pse,attr,nattr,strides,used_streams,need_zero,pkey,(unsigned)rt0.sampleCount);
+            id<MTLRenderPipelineState> motion=motion_object_pipeline(motion_v,motion_p,attr,nattr,strides,used_streams,need_zero,pkey,(unsigned)rt0.sampleCount);
             SmTemporalAux aux;float raster[2]={1.f/dev.viewport[2],-1.f/dev.viewport[3]};
             temporal_render_constants(temporal_view_state(temporal_draw_view),pose,1,raster,&aux);
             aux.viewport[0]=dev.viewport[2];aux.viewport[1]=dev.viewport[3];aux.viewport[2]=dev.viewport[0];aux.viewport[3]=dev.viewport[1];
@@ -5075,6 +5286,10 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     vp = mirror_composite_viewport(vp, vs->tokens_hash);
 #endif
     if(headlights_casting())vp=(MTLViewport){0,0,rt0.width,rt0.height,0,1};
+#if NFS_GAME == NFS_GAME_MW
+    BOOL pt_view = pt_scaled && (rt0 == pt_world.tex || late_draw);
+    if (pt_view) { vp.originX *= .5; vp.originY *= .5; vp.width *= .5; vp.height *= .5; }
+#endif
     if(ssao_replay&&!ssao_reference_record){vp.originX*=.5;vp.originY*=.5;vp.width*=.5;vp.height*=.5;}
     if (!(eb.have & EB_VIEWPORT) || memcmp(&eb.vp, &vp, sizeof vp)) { [enc setViewport:vp]; eb.vp = vp; eb.have |= EB_VIEWPORT; }
     NSUInteger scw = late_draw ? late_w : rt0.width, sch = late_draw ? late_h : rt0.height;
@@ -5082,6 +5297,9 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     if (rs[174]) {
         int32_t x0 = (int32_t)dev.scissor[0], y0 = (int32_t)dev.scissor[1], x1 = (int32_t)dev.scissor[2], y1 = (int32_t)dev.scissor[3];
         if(ssao_replay&&!ssao_reference_record){x0=(int32_t)floor(x0*.5);y0=(int32_t)floor(y0*.5);x1=(int32_t)ceil(x1*.5);y1=(int32_t)ceil(y1*.5);}
+#if NFS_GAME == NFS_GAME_MW
+        if (pt_view) { x0=(int32_t)floor(x0*.5); y0=(int32_t)floor(y0*.5); x1=(int32_t)ceil(x1*.5); y1=(int32_t)ceil(y1*.5); }
+#endif
         if (x0 < 0) x0 = 0;
         if (y0 < 0) y0 = 0;
         if (x1 > (int32_t)scw) x1 = (int32_t)scw;
@@ -5152,6 +5370,9 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     if (enc_ms[0] && enc_ms[0]->resolve_pass) va.pos_fixup[0] = va.pos_fixup[1] = 0;
     memcpy(&va.point_size, &rs[154], 4);
     if (!(eb.have & EB_VSAUX) || memcmp(&eb.va, &va, sizeof va)) { [enc setVertexBytes:&va length:sizeof va atIndex:19]; eb.va = va; eb.have |= EB_VSAUX; }
+#if NFS_GAME == NFS_GAME_MW
+    if (pse->variant & RT_PAINT_VARIANT) rt_paint_bind(enc, va.pos_fixup);
+#endif
     if ((pse->variant&RT_BOUNCE_VARIANTS) && !sign_direct) {
         if (!(eb.have&EB_BOUNCE) || memcmp(eb.bounce_rect,dev.viewport,sizeof eb.bounce_rect) ||
             memcmp(eb.bounce_raster,va.pos_fixup,sizeof eb.bounce_raster)) {
@@ -5226,7 +5447,7 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
             t = NULL;
         }
         RenderTex *g = t ? gpu_tex(t) : NULL;
-        id<MTLTexture> tx = g ? g->tex : nil;
+        id<MTLTexture> tx = g ? g->tex : nil, substitute = nil; (void)substitute;
 #if NFS_GAME == NFS_GAME_MW
         if (diag_on && s == 0) {                // test only: NFS_TEST_CARDRAW_MISS=1 drops sampler 0 of car draws, to show the cardraw missing-texture counter fires
             static int force = -1;
@@ -5247,6 +5468,10 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         else if ((probe_sig & PROBE_ROADREFL) && tx && x360_reflection_target(t->guest, t->w, t->h)) {
             tx = probe_magenta; probe_applied(PROBE_ROADREFL, 1);    // the X360-size road reflection reads magenta
         }
+#if NFS_GAME == NFS_GAME_MW
+        else if (s == 3 && tx && t && rt_road_requested() && dev.psc[1][3] > 0.0f &&
+                 roadfilm_shader_hash(ps->tokens_hash) && (substitute = rt_road_substitute(t->guest))) tx = substitute;
+#endif
         else if (!tx || (ty == SM_TEX_CUBE) != (tx.textureType == MTLTextureTypeCube) || (ty == SM_TEX_3D) != (tx.textureType == MTLTextureType3D)) {
             if (diag_on) { extern void mat_cardraw_missing(int kind, int sampler, uint32_t guest, uint32_t fmt); mat_cardraw_missing(!t ? 1 : !g ? 2 : 3, s, dev.tex[s], t ? t->fmt : 0); }
             tx = ty == SM_TEX_CUBE ? zero_texcube : ty == SM_TEX_3D ? zero_tex3d : zero_tex2d;

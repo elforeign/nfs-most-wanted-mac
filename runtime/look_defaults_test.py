@@ -175,6 +175,8 @@ def local_shadow_defaults(tmp, registry):
 #import <Metal/Metal.h>
 #include <math.h>
 #include "rt_shadow.h"
+#include "rt_paint.h"
+#include "rt_quality.h"
 static int capabilities, render_gbuffer_on;
 static int render_gbuffer_compact, detach_after_post;
 static int diag_on;
@@ -199,15 +201,22 @@ static int rt_sun_requested(void) { return 0; }
 static int car_lamp_reflections_on;
 '''
     shadow = function('rt_shadow.m', 'rt_shadow_requested')
+    path_trace = function('rt_path.m', 'rt_path_requested')
+    gi = function('rt_gi.m', 'rt_gi_requested')
     gbuffer = function('render_gbuffer.m', 'render_gbuffer_init')
+    scene_options = '\n'.join((
+        function('rt_bounce.m', 'rt_bounce_enabled'),
+        function('rt_world.m', 'rt_world_enabled'),
+        function('rt_vehicles.m', 'rt_vehicles_enabled'),
+        gbuffer,
+    ))
     source = prelude + function('rt_scene.m', 'rt_scene_supported') + '\n' + '''
 #if NFS_GAME == NFS_GAME_MW
 ''' + shadow + '''
 #else
 static id<MTLDevice> mtl;
 #endif
-''' + '\n'.join((function('rt_world.m', 'rt_world_enabled'),
-                   function('rt_vehicles.m', 'rt_vehicles_enabled'), gbuffer)) + r'''
+''' + path_trace + '\n#if NFS_GAME == NFS_GAME_MW\n' + gi + '\n#endif\n' + scene_options + r'''
 int main(int argc, char **argv) {
     @autoreleasepool {
         capabilities = atoi(argv[1]);
@@ -223,7 +232,9 @@ int main(int argc, char **argv) {
 }
 '''
     env = {name: value for name, value in os.environ.items()
-           if name not in (*switches, *side_buffer_modes, 'NFS_LAMP_REFLECTIONS')}
+           if name not in (*switches, *side_buffer_modes, 'NFS_LAMP_REFLECTIONS',
+                           'NFS_RT_QUALITY', 'NFS_RT_BOUNCE', 'NFS_RT_PAINT_REFLECTIONS',
+                           'NFS_PATH_TRACE', 'NFS_RT_GI')}
 
     def build(label, game, body):
         path = tmp / f'{label}.m'
@@ -255,6 +266,8 @@ int main(int argc, char **argv) {
     check_mw(6, 0, NFS_LAMP_REFLECTIONS='off')
     check_mw(5, 0, NFS_LAMP_REFLECTIONS='off')
     check_mw(7, surface_motion, NFS_RT_SHADOWS='off')
+    check_mw(7, world | vehicles | surface_motion, modes=detach, NFS_RT_SHADOWS='off',
+             NFS_LAMP_REFLECTIONS='off', NFS_GBUFFER='off', NFS_PATH_TRACE='on')
     check_mw(3, surface_motion, NFS_RT_SHADOWS='on')
     check_mw(7, shadows | world | vehicles, NFS_RT_SHADOWS='1', NFS_GBUFFER='0', NFS_LAMP_REFLECTIONS='off')
     check_mw(7, all_on ^ world, NFS_RT_WORLD='off')
@@ -266,9 +279,20 @@ int main(int argc, char **argv) {
     check_mw(7, all_on, modes=0, NFS_GBUFFER_COMPACT='0', NFS_GBUFFER_DETACH_AFTER_POST='off')
     check_mw(7, all_on, NFS_GBUFFER_COMPACT='', NFS_GBUFFER_DETACH_AFTER_POST='')
     check(carbon, 7, 0)
+    check(carbon, 7, world | vehicles | surface, NFS_PATH_TRACE='on')
     check(carbon, 7, 0, NFS_LAMP_REFLECTIONS='on')
     check(carbon, 7, surface, NFS_GBUFFER='1')
     check(carbon, 7, surface, NFS_GBUFFER='1', NFS_GBUFFER_COMPACT='on', NFS_GBUFFER_DETACH_AFTER_POST='on')
+    check(carbon, 7, 0, NFS_RT_QUALITY='on')
+    check(carbon, 7, world | vehicles, NFS_RT_QUALITY='on', NFS_RT_BOUNCE='on')
+    check_mw(7, 0, NFS_RT_QUALITY='on', NFS_RT_BOUNCE='off',
+             NFS_RT_SHADOWS='off', NFS_LAMP_REFLECTIONS='off')
+    check_mw(7, world, NFS_RT_PAINT_REFLECTIONS='on',
+             NFS_RT_SHADOWS='off', NFS_LAMP_REFLECTIONS='off')
+    check_mw(7, world | vehicles, NFS_RT_GI='on', NFS_RT_SHADOWS='off', NFS_LAMP_REFLECTIONS='off')
+    check_mw(7, vehicles, NFS_RT_GI='on', NFS_RT_WORLD='0',
+             NFS_RT_SHADOWS='off', NFS_LAMP_REFLECTIONS='off')
+    check(carbon, 7, 0, NFS_RT_GI='on')
     old = source.replace(shadow, '''int rt_shadow_requested(void) {
         const char *option = getenv("NFS_RT_SHADOWS");
         return option && (!strcmp(option, "1") || !strcmp(option, "on"));
@@ -279,7 +303,7 @@ int main(int argc, char **argv) {
     if registry is not None:
         for name in side_buffer_modes:
             assert tsv_default(name, registry) == 'on', name
-    print('Local shadows and side-buffer defaults passed 20 cases. Old shadow control 0/4.')
+    print('Local shadows, quality dependencies and side-buffer defaults passed 27 cases. Old shadow control 0/4.')
 
 
 def main():

@@ -53,7 +53,7 @@ static inline BOOL PUTrustWrite(int directory, NSString *name, const char *produ
 // can read an atomic snapshot without creating trust state.
 static inline const char *PUVerifyUpdateWithPins(NSData *raw, NSData *sig, const char *repo,
         const char *product, const char *tag, PUMManifest *out, NSString *support,
-        const uint8_t *const *pins, size_t pinCount) {
+        const uint8_t *const *pins, size_t pinCount, BOOL requireSequence) {
     static const char *const stateError =
         "Cannot access the saved update trust state. Check Application Support permissions.";
     memset(out, 0, sizeof *out);
@@ -62,6 +62,7 @@ static inline const char *PUVerifyUpdateWithPins(NSData *raw, NSData *sig, const
     const char *error = pum_authenticate(raw.bytes, raw.length, sig.bytes, sig.length,
         repo, product, tag, &proof, pins, pinCount, signer);
     if (error) return error;
+    if (requireSequence && !proof.sequence) return "The sequenced update manifest has no release sequence.";
 
     NSString *folder = [support stringByAppendingPathComponent:@"update-trust"];
     if (proof.sequence && ![NSFileManager.defaultManager createDirectoryAtPath:folder
@@ -100,7 +101,7 @@ done:
 }
 
 static inline const char *PUVerifyUpdate(NSData *raw, NSData *sig, const char *repo,
-        const char *product, const char *tag, PUMManifest *out, NSString *support) {
-    return PUVerifyUpdateWithPins(raw, sig, repo, product, tag, out, support, PUM_PINS, 2);
+        const char *product, const char *tag, PUMManifest *out, NSString *support, BOOL requireSequence) {
+    return PUVerifyUpdateWithPins(raw, sig, repo, product, tag, out, support, PUM_PINS, 2, requireSequence);
 }
 #endif

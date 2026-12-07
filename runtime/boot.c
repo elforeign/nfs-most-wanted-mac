@@ -2040,6 +2040,8 @@ int main(int argc, char **argv) {
     threads_init();
     threads_set_main_cpu(c);
 #if NFS_GAME == NFS_GAME_MW
+    void g4_headphone_prepare(void);
+    g4_headphone_prepare();               // prepare filters before the guest starts refilling the audio buffer
     x360copspeech_warm();                  // host-only CRC/conversion, before the loading screen needs speech
     x360music_warm();                      // validate the music pair before the guest starts presenting frames
     daynight_lamps_wait();                 // scenery streaming can use the complete lamp catalog on its first load

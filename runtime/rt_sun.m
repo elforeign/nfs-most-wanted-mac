@@ -2,16 +2,19 @@
 #include "render_gbuffer.h"
 #include "render_internal.h"
 #include "rt_native.h"
+#include "rt_quality.h"
 #include "rt_scene.h"
 #include "rt_shadow_msl.h"
 #include "rt_sun.h"
 #include "rt_sun_msl.h"
 #include "rt_vehicles.h"
 #include "rt_world.h"
+
 #include "daynight.h"
 #include <simd/simd.h>
 #if NFS_GAME == NFS_GAME_MW
 #include "car_shadow.h"
+#include "particles_physical.h"
 #endif
 
 extern int postfx_look_variant(const char *);
@@ -29,11 +32,11 @@ typedef struct {
 typedef struct { simd_float3 direct, ambient; } SunLighting;
 
 static id<MTLFunction> triangles[3], alphas[3], apply[3];
-static id<MTLRenderPipelineState> trace_pipelines[3];
+static id<MTLRenderPipelineState> trace_pipelines[3], foliage_pipeline;
 static NSMutableDictionary<NSNumber *, id> *apply_pipelines;
 static id<MTLBuffer> empty_atlas, bound_atlas[2];
 static id<MTLIntersectionFunctionTable> filters[2];
-static id<MTLTexture> masks[2], previous_depth;
+static id<MTLTexture> masks[2], previous_depth, foliage_mask;
 static id<MTLAccelerationStructure> previous_world;
 static simd_float4x4 previous_vp;
 static simd_float3 previous_light;
@@ -41,15 +44,15 @@ static unsigned history_index, previous_control, filter_mode;
 static uint64_t ready_frame, active_frame, applied_frame, last_frame, retired_frame;
 static uint32_t blank_map;
 static int gpu_failed;
+static int mw_reconstruction = NFS_GAME == NFS_GAME_MW;
 
 int rt_sun_requested(void) {
     static int requested = -1;
     int value = __atomic_load_n(&requested,__ATOMIC_ACQUIRE);
     if (value < 0) {
         const char *option = getenv("NFS_RT_SUN_SHADOWS");
-        /* Most Wanted defaults On (owner 12-05); Carbon defaults Off. "0"/"off" turns it off. */
         if (option && *option) value = !strcmp(option,"1") || !strcmp(option,"on");
-        else value = NFS_GAME == NFS_GAME_MW;
+        else value = NFS_GAME == NFS_GAME_MW || rt_quality_requested();
         __atomic_store_n(&requested,value,__ATOMIC_RELEASE);
     }
     return value;
@@ -60,8 +63,8 @@ int rt_sun_applied(void) { return applied_frame && applied_frame == frame_serial
 
 static void sun_make_shaders(unsigned mode) {
     NSError *error = nil;
-    NSString *source = [NSString stringWithFormat:@"#define SUN_SURFACE_MODE %u\n#define SUN_GLASS_MASK %uu\n%s%s%s%s%s",
-        mode,(unsigned)RT_VEHICLES_GLASS_MASK,
+    NSString *source = [NSString stringWithFormat:@"#define SUN_SURFACE_MODE %u\n#define SUN_MW %d\n#define SUN_GLASS_MASK %uu\n#define SUN_FOLIAGE_STATE %uu\n%s%s%s%s%s",
+        mode,mw_reconstruction && !mode,(unsigned)RT_VEHICLES_GLASS_MASK,(unsigned)RT_OPACITY_FOLIAGE,
         rt_shadow_msl,RT_OPACITY_INTERSECTION_MSL,mode ? GBUFFER_READ_MSL : "",
         mode == 2 ? GBUFFER_SAMPLE_MSL : "",rt_sun_msl];
     id<MTLLibrary> library = pipeline_library_source(source,"directional ray shadows",&error);
@@ -78,12 +81,25 @@ static void sun_make_shaders(unsigned mode) {
         d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
         trace_pipelines[mode] = [mtl newRenderPipelineStateWithDescriptor:d error:&error];
     }
+    if ((mode || mw_reconstruction) && !foliage_pipeline && triangles[mode]) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = triangles[mode];
+        d.fragmentFunction = [library newFunctionWithName:@"sun_foliage"];
+        if (d.fragmentFunction) {
+            d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            foliage_pipeline = [mtl newRenderPipelineStateWithDescriptor:d error:nil];
+        }
+    }
     if (!trace_pipelines[mode])
         fprintf(stderr,"directional ray shadows mode %u unavailable: %s\n",mode,error.localizedDescription.UTF8String ?: "missing resource");
 }
 
 void rt_sun_warm(void) {
     if (!rt_scene_supported(mtl) || !mtl.supportsRaytracingFromRender) return;
+#if NFS_GAME == NFS_GAME_MW
+    const char *baseline = getenv("NFS_TEST_RT_SUN_BASELINE");
+    mw_reconstruction = !baseline || strcmp(baseline,"1");
+#endif
     empty_atlas = [mtl newBufferWithLength:1 options:MTLResourceStorageModeShared];
     sun_make_shaders(0);
 #if NFS_GAME == NFS_GAME_PRIVATE
@@ -95,7 +111,7 @@ void rt_sun_warm(void) {
 void rt_sun_reset(void) {
     ready_frame = active_frame = applied_frame = last_frame = retired_frame = 0;
     blank_map = 0;
-    masks[0] = masks[1] = previous_depth = nil;
+    masks[0] = masks[1] = previous_depth = foliage_mask = nil;
     previous_world = nil;
     filters[0] = filters[1] = nil;
     bound_atlas[0] = bound_atlas[1] = nil;
@@ -136,6 +152,7 @@ static int sun_grid(NSUInteger width, NSUInteger height, unsigned stride) {
     first.label = second.label = @"Directional shadow history";
     masks[0] = first;
     masks[1] = second;
+    foliage_mask = nil;
     last_frame = 0;
     return 1;
 }
@@ -176,6 +193,25 @@ static id<MTLRenderCommandEncoder> sun_pass(id<MTLTexture> target, MTLLoadAction
     return e;
 }
 
+static id<MTLTexture> sun_foliage_mask(id<MTLTexture> raw) {
+    if (!foliage_pipeline) return raw;
+    if (!foliage_mask) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:raw.pixelFormat
+            width:raw.width height:raw.height mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        foliage_mask = [mtl newTextureWithDescriptor:d];
+    }
+    if (!foliage_mask) return raw;
+    id<MTLRenderCommandEncoder> e = sun_pass(foliage_mask,MTLLoadActionDontCare,"ray sun foliage");
+    if (!e) return raw;
+    [e setRenderPipelineState:foliage_pipeline];
+    [e setFragmentTexture:raw atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    return foliage_mask;
+}
+
 static void sun_bind_receiver(id<MTLRenderCommandEncoder> e, RenderTex *depth, id<MTLTexture> surface, id<MTLTexture> mask) {
     [e setFragmentTexture:depth->tex atIndex:0];
     [e setFragmentTexture:mask atIndex:1];
@@ -187,7 +223,7 @@ static void sun_bind_receiver(id<MTLRenderCommandEncoder> e, RenderTex *depth, i
 
 enum {
     SUN_OPEN=1, SUN_NO_HISTORY=2, SUN_STACK=4, SUN_WITNESS=8, SUN_PROXIES=16,
-    SUN_LEGACY=32, SUN_CONTACT=64, SUN_WORLD=128, SUN_CARS=256, SUN_NO_BODY=512
+    SUN_LEGACY=32, SUN_CONTACT=64, SUN_WORLD=128, SUN_CARS=256, SUN_NO_BODY=512, SUN_NO_FOLIAGE=1024
 };
 
 static int sun_stack_control(void) {
@@ -237,9 +273,11 @@ static int sun_post(RenderTex *scene, RenderTex *depth, id<MTLTexture> surface, 
     id<MTLTexture> target = scene->ms ?: scene->tex, z = depth->tex;
     if (!target || !z || z.width != target.width || z.height != target.height) return 0;
     id<MTLRenderPipelineState> composite = sun_apply_pipeline(target,mode);
-    // Bound the ray count at output resolutions above 1080p.
-    unsigned stride = MAX(SUN_MIN_STRIDE,MAX((z.width+SUN_MAX_GRID_WIDTH-1)/SUN_MAX_GRID_WIDTH,
-                                            (z.height+SUN_MAX_GRID_HEIGHT-1)/SUN_MAX_GRID_HEIGHT));
+    // Increase the stride above the grid's ray budget.
+    unsigned grid_scale = mw_reconstruction ? 2 : 1;
+    unsigned max_width = SUN_MAX_GRID_WIDTH*grid_scale, max_height = SUN_MAX_GRID_HEIGHT*grid_scale;
+    unsigned stride = MAX(SUN_MIN_STRIDE/grid_scale,MAX((z.width+max_width-1)/max_width,
+                                                       (z.height+max_height-1)/max_height));
     if (!composite || !sun_grid(z.width,z.height,stride)) return 0;
     simd_float4x4 vp;
     memcpy(&vp,G+platform+0x80,sizeof vp);
@@ -277,6 +315,7 @@ static int sun_post(RenderTex *scene, RenderTex *depth, id<MTLTexture> surface, 
 #endif
         if (postfx_look_variant("rtsuncars")) control |= SUN_CARS;
         if (postfx_look_variant("rtsunnobody")) control |= SUN_NO_BODY;
+        if (postfx_look_variant("rtsunleafraw") || postfx_look_listed("rtsunleafbase")) control |= SUN_NO_FOLIAGE;
     }
     int history = last_frame && last_frame+1 == frame_serial && previous_world == world && previous_depth == z &&
         simd_dot(light,previous_light) > .999f && previous_control == control && !(control&SUN_NO_HISTORY);
@@ -286,7 +325,7 @@ static int sun_post(RenderTex *scene, RenderTex *depth, id<MTLTexture> surface, 
     if (control&SUN_CONTACT) strength = 0;
     SunParams k = {.inverse=simd_inverse(vp), .previous=previous_vp,
         .light=(simd_float4){light.x,light.y,light.z,strength},
-        .tune=(simd_float4){split_light?.12f:.38f,frame_serial&15,history?.78f:0,(control&SUN_WITNESS)!=0},
+        .tune=(simd_float4){split_light?.12f:.38f,frame_serial&15,history?.78f:0,control&SUN_WITNESS ? 1.f : control&SUN_NO_FOLIAGE ? -1.f : 0.f},
         .size=(simd_uint4){(unsigned)z.width,(unsigned)z.height,stride,control&SUN_PROXIES ? 0xff : RT_WORLD_DIRECTIONAL_MASK}};
     if (split_light) {
         simd_float3 direct = control&SUN_CONTACT ? (simd_float3){0} : lighting->direct;
@@ -299,6 +338,20 @@ static int sun_post(RenderTex *scene, RenderTex *depth, id<MTLTexture> surface, 
     // The intersection table refers to atlas storage indirectly. Keep each
     // generation alive through execution, including on the recorded renderer.
     NSArray *resources = @[world,vehicles,world_children,vehicles_children,filters[0],filters[1],bound_atlas[0],bound_atlas[1]];
+    id world_residency = nil;
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (layers&1) {
+        if (@available(macOS 15.0, *)) {
+            world_residency = rt_world_sun_residency();
+            if (world_residency) {
+                [cmd useResidencySet:world_residency];
+                resources = [resources arrayByAddingObject:world_residency];
+                if (diag_on && world != previous_world)
+                    diag_event("ray_sun: frame=%llu world_residency=1",(unsigned long long)frame_serial);
+            }
+        }
+    }
+#endif
     id<MTLRenderCommandEncoder> e = sun_pass(masks[next],MTLLoadActionDontCare,"ray sun trace");
     if (!e) return 0;
     [e setRenderPipelineState:trace_pipelines[mode]];
@@ -309,7 +362,7 @@ static int sun_post(RenderTex *scene, RenderTex *depth, id<MTLTexture> surface, 
     [e setFragmentAccelerationStructure:vehicles atBufferIndex:11];
     [e setFragmentIntersectionFunctionTable:filters[0] atBufferIndex:12];
     [e setFragmentIntersectionFunctionTable:filters[1] atBufferIndex:13];
-    if (layers&1) sun_use(e,world_children);
+    if ((layers&1) && !world_residency) sun_use(e,world_children);
     if (layers&2) sun_use(e,vehicles_children);
     id<MTLResource> __unsafe_unretained atlases[] = {bound_atlas[0],bound_atlas[1]};
     [e useResources:atlases count:2 usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
@@ -327,11 +380,14 @@ static int sun_post(RenderTex *scene, RenderTex *depth, id<MTLTexture> surface, 
         last_frame = 0;
         return 0;
     }
+    id<MTLTexture> mask = masks[next];
+    if ((mode || mw_reconstruction) && (layers&5u)==1u && !(control&SUN_NO_FOLIAGE))
+        mask = sun_foliage_mask(mask);
     e = sun_pass(target,MTLLoadActionLoad,"ray sun composite");
     if (!e) return 0;
     [e setRenderPipelineState:composite];
     [e setFragmentBytes:&k length:sizeof k atIndex:0];
-    sun_bind_receiver(e,depth,surface,masks[next]);
+    sun_bind_receiver(e,depth,surface,mask);
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
     scene->stale = scene->ms != nil;
@@ -388,12 +444,27 @@ void rt_sun_mw_post(uint32_t scene, uint32_t platform) {
     Obj *source = obj(scene);
     uint32_t tod = M32(0x009B392Cu);
     if (!source || !tod) return;
-    simd_float3 direction;
-    memcpy(&direction,G+tod+0x180,3*sizeof(float));
+    float direction[3];
+    SunLighting lighting;
+    const SunLighting *terms = NULL;
+    if (mw_reconstruction) {
+        float ambient[3], direct[3];
+        lighting_particle_scene(ambient,direct,direction);
+        lighting = (SunLighting){
+            .direct={direct[0],direct[1],direct[2]},
+            .ambient={ambient[0],ambient[1],ambient[2]}
+        };
+        // Match the baked vertex prelight multiplier in the forward world effects.
+        lighting.ambient *= .27f;
+        terms = &lighting;
+    } else {
+        memcpy(direction,G+tod+0x180,sizeof direction);
+    }
     float strength = fminf(.72f,fmaxf(0,MF32(0x008FAE64u)));
     if (daynight_bounce_live()) strength *= 1.f-.66f*daynight_lamp_level();
     int stack = sun_stack_control();
-    sun_post(gpu_tex(source),&ad_rt,nil,platform,direction,strength,NULL,!rt_sun_active() && !stack);
+    sun_post(gpu_tex(source),&ad_rt,nil,platform,(simd_float3){direction[0],direction[1],direction[2]},
+             strength,terms,!rt_sun_active() && !stack);
 }
 #else
 extern int carbon_shadow_light(float position[4], float direct[4], float ambient[3]);

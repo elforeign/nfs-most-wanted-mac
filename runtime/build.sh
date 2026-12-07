@@ -179,6 +179,11 @@ exec "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-build "${BOOT_OUT:-boot}
     clearcoat.c \
     decal_depth.m \
     car_shadow.m \
+    rt_road.m \
+    rt_paint.m \
+    rt_raycost.m \
+    rt_gi.m \
+    rt_path.m \
     night_barrier.m \
     lampbatch.m \
     detail.c \
@@ -258,6 +263,7 @@ exec "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-build "${BOOT_OUT:-boot}
     $FF/libavutil.a \
     -lc++ \
     -lz \
+    -framework Accelerate \
     -framework AudioToolbox \
     -framework CoreAudio \
     -framework CoreFoundation \
@@ -268,6 +274,7 @@ exec "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-build "${BOOT_OUT:-boot}
     -framework Cocoa \
     -framework QuartzCore \
     -framework Metal \
+    -weak_framework MetalFX \
     -framework ImageIO \
     -framework CoreGraphics \
     -framework CoreText \

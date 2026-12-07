@@ -54,6 +54,8 @@ static void native_hold_until_completed(id<MTLCommandBuffer> buffer, RTNative *o
     id<MTLTexture> world_compare_original;
     int compact;
     id<MTLCommandBuffer> real;
+    id<MTLEvent> end_event;
+    uint64_t end_value;
     uint64_t t_commit;                   // host_ticks at the recorder's commit (latency stat)
     int state;                           // 0 recording, 1 committed (queued), 2 replayed and really committed
     RTCmd *next;
@@ -190,6 +192,16 @@ void rt_native_encode(id<MTLCommandBuffer> buffer, RTNativeEncode encode,
     } else {
         native_hold_until_completed(buffer, entry);
         entry->encode(buffer, entry->bytes.bytes, entry->bytes.length, entry->resources);
+    }
+}
+
+void rt_signal_frame_end(id<MTLCommandBuffer> buffer, id<MTLEvent> event, uint64_t serial) {
+    if ([(id)buffer isKindOfClass:[RTCmd class]]) {
+        RTCmd *c = (RTCmd *)buffer;
+        c->end_event = event;
+        c->end_value = serial;
+    } else {
+        [buffer encodeSignalEvent:event value:serial];
     }
 }
 
@@ -614,6 +626,7 @@ static void replay(RTCmd *c) {
     id<MTLCommandBuffer> real = [queue commandBuffer];
     if (@available(macOS 15.0, *)) for (id<MTLResidencySet> s in c->residency) [real useResidencySet:s];
     if (!c->comparison_image || !replay_comparison(c, real)) replay_commands(c, real, 1);
+    if (c->end_event) [real encodeSignalEvent:c->end_event value:c->end_value];
     for (MTLCommandBufferHandler h in c->handlers) [real addCompletedHandler:h];
     [real commit];
     uint64_t t1 = host_ticks();

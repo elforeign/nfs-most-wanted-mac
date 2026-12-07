@@ -475,7 +475,8 @@ class AppTests(unittest.TestCase):
             self.assertFalse(got['busy'])
             return got['message']
         generic = 'The car operation could not finish. See the log for details, then try again.'
-        mismatch = ('Car source not recognised: ProStreet shared files did not match: '
+        mismatch = ('Car source not recognised: these files match no known Carbon, ProStreet or '
+                    'Undercover copy. Closest: ProStreet shared files did not match: '
                     '$HOME/Source/GLOBAL/GLOBALB.LZC (does not match a known file)')
         old, current = build(old_source), build(source)
         def explains(message):

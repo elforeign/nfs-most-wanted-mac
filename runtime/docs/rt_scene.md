@@ -261,6 +261,29 @@ visibility. Set `NFS_RT_SHADOWS=off` and restart to restore raster visibility
 on supported Macs. Explicit `NFS_RT_WORLD`, `NFS_RT_VEHICLES` and `NFS_GBUFFER`
 values override their local-shadow defaults.
 
+### Diffuse ray cost diagnostic
+
+`BOOT_DIAG_RAYCOST=1 BOOT_DIAG_GPUPASS=1` measures a 1920×1080 compute
+dispatch in the primary Most Wanted race view. Use the live day/night
+clock, the ray scenes, and the G-buffer (`NFS_DAYNIGHT=1 NFS_GBUFFER=1`).
+The switch defaults Off. The dispatch writes only diagnostic storage.
+
+Each pixel sends one cosine-distributed ray up to 100 m. Valid depth
+samples start from the visible surface using the G-buffer normal, with a
+depth-derived normal where the surface record is missing. Sky pixels
+start on the near plane and sample the upper hemisphere. At the nearest
+hit the shader fetches average texture colour and the triangle normal,
+then traces one sun or moon shadow ray up to 200 m. Vehicle triangle
+normals use the source mesh and the current instance transform.
+
+`gpupass.log` labels the trace as `ray cost trace`. The `rt-raycost` rows
+in `events.log` give raw trace nanoseconds, the number of primary and shadow
+rays, and the hit counts with simulation time and car position. Divide
+trace nanoseconds by primary plus shadow rays and divide hits by primary
+rays. The hit-count reduction runs in a separate encoder. Use
+`BOOT_DIAG_RAYCOST=cars` for the cars-only control, where the probe omits
+the static scene and moving scenery. Use guarded solo runs for timing.
+
 The beam uses its raster depth maps and the street lamps use their original
 pools while the world or vehicle scene is unavailable. With both scenes
 ready, the two beams trace blocker depth in light space. The material
@@ -322,6 +345,89 @@ Street lamps share one ray pass. The tile census in
 generation builds and vehicle builds/refits have GPU timings in their own
 logs. The world builds run on a separate queue and can overlap raster work.
 
+### Ray-traced quality mode
+
+`NFS_RT_QUALITY=1` (or `on`) selects wet-road ray reflections in Most Wanted
+and directional and contact ray shadows in Carbon. The mode defaults to Off and
+requires a restart. Most Wanted ships with ray shadows enabled on supported hardware.
+The quality mode caps the road trace grid at 1280×720 while preserving the
+planar capture and output resolutions. Carbon keeps raster shadows through
+the first vehicle scene's acceleration builds, at up to 12 new parts per frame.
+Use `NFS_RT_ROAD_REFLECTIONS=0` or `NFS_RT_SUN_SHADOWS=0` to override members.
+Diffuse probe bounce and player paint reflections have separate opt-in switches.
+The effects require supported hardware and ready scenes in the primary race view.
+For a dry Most Wanted test, `NFS_TEST_RAIN=dry` selects the game's exact zero
+rain path and lets road wetness decay to zero.
+
+### Most Wanted player paint reflections
+
+`NFS_RT_PAINT_REFLECTIONS=1` enables reflection parallax on the local player's
+opaque body paint in the primary single-player race view with the X360 paint shader
+and shadowed car techniques. The paint shader traces
+from the paint surface into the static world and samples the existing cube at
+the hit's projection. A second ray from the stored cube-face camera must see
+the same instance at the same distance within 15 cm. Misses and uncertain hits
+retain the original cube sample. The correction fades near face boundaries and
+is limited to 0.125 per RGB channel before the paint material weight. The draw's
+queued light material and diffuse texture identify eligible body paint.
+`BOOT_DIAG_LOOK_AB=rtpaintoff,rtpaintmask` captures a held native-cube redraw
+and highlights paint samples whose computed RGB correction exceeds half an
+8-bit step before the paint material weight.
+
+### Path tracing
+
+`NFS_PATH_TRACE=1` or `on` enables the experimental 4K SDR mode in the primary
+single-player race view of Most Wanted and Carbon. Disable MSAA. The mode
+defaults to Off and requires a restart, macOS 26, Metal ray tracing, and the
+MetalFX temporal denoised scaler. The games use raster rendering while the ray
+scenes load or when the view or output is unsupported.
+
+The ray grid uses 1920×1080 samples from depth, diffuse colour, normals and
+motion. Most Wanted renders the primary raster at that size. Carbon samples
+the 4K primary raster and supplies the reconstructed scene to its native post
+chain. Each pixel samples the clock light and the nearest facing street lamp,
+then traces two diffuse paths against world and vehicle
+geometry. Hits interpolate the triangles' UVs and sample their diffuse textures
+through Metal argument buffers. The renderer lifts baked shadows on prelit
+materials and takes local emission from the streamed street flares and auxiliary
+lights. In Most Wanted, an additional ray reflects the scene in paint, glass
+and wet roads using a roughness and Fresnel response for each class. Glass
+keeps its own depth in the surface record and traces transmitted light through
+the pane. Carbon keeps the forward vehicle colour because its primary car
+diffuse maps omit body paint.
+Opaque fragments whose primary shader exposes no diffuse sample keep their
+forward colour and receive shadow-tested street lights through the forward
+receiver response. Their geometry still participates in shadow, bounce and
+reflection rays from other pixels.
+
+MetalFX denoises and reconstructs indirect lighting at 3840×2160. The
+compositor blends in history where motion reprojection agrees with the previous
+depth, normal and colour. It adds direct light before the existing post and HUD
+passes.
+
+With `BOOT_DIAG`, `BOOT_DIAG_PT_HOLD=<sim second>` holds the race for matched
+captures. The diagnostic output names the Off, denoised and 256-sample reference
+frames in one run at the same pose and exposure.
+The score uses a fresh live frame 96 frames after the reference stops
+accumulating.
+The error check compares 4K Rec. 709 luminance before post and HUD, using RMS
+error relative to the reference RMS luminance. The bypass bilinearly resizes the
+current frame's two raw paths and uses the same reference.
+
+`BOOT_DIAG_PT_CONTROL=pt2` selects the average-colour diffuse estimator for
+matched captures. `hits` dumps the live held frame's primary car and glossy hit
+IDs. `omit-cars` dumps the same record with vehicle geometry omitted from glossy
+rays. Compare the two files with `runtime/rt_path_hits.py`.
+`lighting` exports the live held frame's separate lighting terms to
+`pt4_lighting_<frame>.bin`. The file starts with four little-endian uint32s
+(magic `0x34305450`, width, height, frame), followed by seven RGBA half-float
+records per pixel in row-major order. In order, the records hold albedo and
+path material, primary raster RGB and surface class, world normal and height,
+sun contribution and trace validity, lamp contribution and wetness, emission,
+and accumulated indirect RGB and history length.
+`runtime/rt_path_stills.py noon|lamp <frame.png>` checks the 4K Rosewood proof
+crops.
+
 ### Directional ray shadows
 
 `NFS_RT_SUN_SHADOWS=1` enables directional shadows and short-range
@@ -340,18 +446,33 @@ raster paths.
 In Most Wanted a receiver that belongs to the vehicle scene (a vehicle triangle
 at the visible surface, or vehicle glass between the surface and the eye) takes
 the fixed light direction and the static casters only, with no contact term.
-The history is reprojected in world space, so it cannot average a one-sample
-term on a surface that moves. Vehicle glass alone carries instance mask bit
-0x40 (`RT_VEHICLES_GLASS_MASK`); other vehicle parts carry 0xbf.
+Most Wanted reprojects only static caster visibility. Moving casters use the
+current frame's directional and contact tests, which prevents a vehicle's
+previous poses from leaving shadows on the road. The directional vehicle ray
+uses the fixed light direction. Vehicle glass alone carries instance mask bit
+0x40 (`RT_VEHICLES_GLASS_MASK`), and other vehicle parts carry 0xbf.
 A vehicle receiver is traced even where its depth-derived normal faces away
 from the light: it cannot hit itself, and the composite blends it into nearby
 pixels that still face the light. The composite weights each grid cell by depth
-and normal agreement; a pixel on a crease that agrees in normal with no cell
-takes the cells at its depth instead of the open value.
+and normal agreement. A pixel on a crease that agrees in normal with no cell
+takes the cells at its depth. Most Wanted traces on a 960×540 grid at 1080p
+and 4K, checks each tap against the receiver plane, and uses the live direct
+and ambient terms with the directional strength when compositing the result.
+Both games reconstruct alpha-tested foliage visibility from nearby trace cells
+with matching receiver depth and normals. Opaque and vehicle shadow hits stay
+sharp even when foliage overlaps the ray. The filter runs at trace resolution
+before the full-resolution composite. For diagnostics, `rtsunleafraw` uses the
+raw grid for a held redraw and `rtsunleafbase` uses it for the full run.
 The receiver normal is built from the clip-space step to each neighbouring
 pixel, so it stays exact on near surfaces far from the world origin.
 `BOOT_DIAG_LOOK_AB=rtsunraster,rtsunnobody` redraws a shot with the raster path
 and with the receiver test disabled.
+The Rosewood motion regression uses `runtime/rt_sun_test.py` against
+lossless diagnostic frames. Its `--capture-settings` output supplies the
+guarded-run arguments. The original build shows two bands at both poses
+against one in each held, cars-only redraw.
+`NFS_TEST_RT_SUN_BASELINE=1` restores the original Most Wanted ray-sun pass
+for guarded timing comparisons.
 
 ### Vehicle contact shadows (Most Wanted)
 
@@ -382,7 +503,7 @@ same-pose comparison; with `BOOT_DIAG`, `events.log` has a
 ### Diffuse probe bounce
 
 Set `NFS_RT_BOUNCE=1` with `NFS_RT_WORLD=1` and `NFS_RT_VEHICLES=1` for diffuse
-bounce in the primary single-player view. It starts Off and uses the live clock,
+bounce in the primary single-player view. Bounce uses the live clock,
 street lamps and tunnel lamps. Metal ray tracing support and complete scene
 generations are required. The optional G-buffer supplies depth-matched
 diagnostic samples.
@@ -393,7 +514,9 @@ Each updated cell traces 16 directions. When the set has four emitters or
 fewer, it tests each contributing emitter against the world and vehicle
 scenes. Larger sets use importance sampling. It stores diffuse radiance in six lobes
 with directional blocker depths. The next frame blends the covered receivers
-from their ambient or fixed car fill into the gathered light. Coverage uses the
+from their ambient or fixed car fill into the gathered light. Most Wanted
+world surfaces retain the forward ambient floor because probe rays model
+local bounce and contribute zero when they miss the scene. Coverage uses the
 corners on the visible side of the receiver, with further rejection for
 occlusion and stale probes. A covered probe can contribute black. The grid
 keeps the overlap as the car moves, refreshes the nearest cells first, and
@@ -403,7 +526,10 @@ Carbon's car shaders carry the replacement through the RGB lighting input and
 the separate luminance input for paint and vinyl.
 
 `BOOT_DIAG_LOOK_AB=rtbounceoff` holds a scene with the forward replacement
-bypassed. `rtbouncenolamp` mutes the nearest emitter in the probe update for
+bypassed. `runtime/rt_sun_test.py --probe-bounce --capture-settings` selects
+the Rosewood pose where the old probe replacement drew three dark road
+bands. Run the same test with `--probe-bounce` and the captured diagnostic
+directory to count the bands. `rtbouncenolamp` mutes the nearest emitter in the probe update for
 the run. `rtbounceproof` writes a GBF2 scene-luma capture on requested full-size
 shots where a lamp pass can read the G-buffer for the forward colour and depth
 attachments. Each pixel contains two packed surface words, raw depth and
@@ -414,3 +540,52 @@ Space the remaining captures at least 350 ms apart to let the grid refresh,
 and schedule visual Off/On shots at distinct simulation times from GBF2 shots.
 The offline fixture checks the white box, sealed room and muted emitter through
 the direct and recorded Metal command paths.
+
+### Raster ray GI (Most Wanted)
+
+`NFS_RT_GI=1` enables diffuse bounce and sky occlusion in the primary
+single-player race view. It defaults to Off, requires a restart, and can run
+with `NFS_RT_QUALITY=1`. It defaults both ray scenes to enabled and needs the
+live clock. Use `NFS_RT_BOUNCE=0` to compare against the probe-grid feature.
+The separate path-tracing mode takes precedence.
+
+The raster output stays at its configured resolution. The GI pass samples
+depth and available G-buffer normals on a 960 × 540 grid at 4K. Each sample
+traces one diffuse ray up to 100 m through the world and vehicle scenes.
+At a hit it evaluates the material average and one shadow-tested light.
+Misses retain the raster sky contribution. Near upward hits reduce the
+raster fill according to their sky occlusion. Temporal reprojection and
+depth- and normal-aware filtering smooth the estimate before a depth-aware
+composite into the raster scene ahead of visual treatment.
+
+`BOOT_DIAG_LOOK_AB=rtgioff` takes a held redraw with the GI pass bypassed.
+`rtginolamp` in the look list mutes the street lamp nearest the player in GI.
+`BOOT_DIAG_RT_GI_MUTE=x,y,z` selects the one nearest a world receiver instead.
+Direct lamp rendering is unaffected by this control. Set
+`BOOT_DIAG_RT_GI_PROOF=10,16` to capture full-size stills and `gi_*.bin` at
+those simulation seconds. Use `@x,y,z,radius` in place of the time list to
+capture `gi_pose.bin` when the player enters that world-space sphere. The
+binary has a 32-byte little-endian header
+(`GIP1`, width, height, frame, player XYZ, simulation time), followed by
+48 bytes per sample (four floats for world XYZ and view depth, four floats
+for Off/On Rec.709 Y, ray distance and sky direction Z, and four integers for
+one-based hit instance, geometry and two reserved words). Append
+`:x,y,width,height` to resolve nearby overhead hits in that full-size
+screen rectangle to authored caster IDs in the event log.
+`BOOT_DIAG_RT_GI_OMIT=<section>:<placement>[,...]` removes those authored
+casters from GI diffuse rays. The ordinary ray scene remains available to
+quality-mode shadows and reflections.
+
+### Wet-road ray reflection (Most Wanted)
+`NFS_RT_ROAD_REFLECTIONS=on` enables the wet-road effect. It defaults to Off and requires ray shadows.
+`nocars` drops the vehicle scene from reflection rays as a diagnostic control.
+`rt_road.m` runs at the main view's StuffScenery (00723FA0), after view 4's planar capture: one primary and
+at most one reflection ray per planar-target texel (half the back buffer), opaque world and vehicle scenes, surface
+normal from neighbouring hit distances, reflection only on up-facing world hits. The radiance proxy reads
+the same planar image the native shader samples where view 4's camera sees the ray's hit. A 3x3 depth- and
+normal-weighted filter writes the replacement for the main view's wet worldreflect sampler. Wetness, ripples
+and Fresnel stay the road shader's own. The planar pass keeps running.
+Diagnostic runs log `ray_road:` events and write up to eight `rt_road_ids_<frame>.bin` files on
+`BOOT_DIAG_SHOTS` frames, or every 240 frames without a shot list. The header has the magic, width, height
+and frame. The RG32Uint texels carry the reflection hit ID, primary ID and packed normal, followed by a
+table of the vehicle instances' guest owners.

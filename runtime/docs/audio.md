@@ -69,6 +69,68 @@ max_drift_frames residuals`. `G4_REPLAY_LIVE=1 runtime/g4_capture_test.py`'s har
 `runtime/g4_live_test.py` checks Off = unrouted, LFE unchanged and the routed change against a model, with an
 omission-broken control. Not yet: 7.1 (the guest mix is six channels), per-voice distance and occlusion.
 
+### Live camera-relative headphones
+
+`NFS_G4_BINAURAL=on` enables the live headphone mix in Most Wanted. It defaults to Off. Set
+`NFS_G4_HRTF` to the generated `sadie-d2-48k.hrir` and select Stereo output for listening. The
+switch uses the camera-relative bearings from Snd and takes precedence over
+`NFS_G4_OBJECTS=on` when the subset loads. `NFS_G4_BINAURAL=unrouted` exercises the mixer hooks
+with retail PCM. A missing or invalid subset leaves the original route in use.
+
+The renderer ranks bound voices by post-DSP audible energy and Snd allocation priority. It
+holds at most twelve object lanes. A displaced object crossfades into the EA stereo fold over
+128 frames before an incoming object can occupy its lane. Unbound voices and EA's late reverb
+use the same fold, with the LFE omitted. The 48 kHz render uses precomputed SADIE filters and
+vectorized convolution. It returns stereo to the existing 44.1 kHz buffer and Snd peak limiter.
+The source and output clocks share one rational sample index, and the resamplers use causal
+history inside the existing buffer. Set `NFS_G4_MESH` to a local `G4MESH01` mesh for the stage-4
+direct blockage and stage-2b directional early reflections. Those taps use the same twelve
+admitted objects and arrive through the acoustic air-delay ring.
+
+A null-sink run with `BOOT_DIAG_G4_CAPTURE=null` records the original mixer input and reference
+interleave in `g4_voices.bin`, the 48 kHz stereo mix before Snd limiting in
+`g4_headphones.f32le` (interleaved float32), and the actual DirectSound writes in
+`g4_pcm.s16le`. The stereo write occupies FL and FR in the six-channel buffer.
+The `g4 binaural` diagnostic reports the source and render frame counts, discontinuities,
+lane admissions, overflow, acoustic activity, and p99 for full 128-frame render quanta.
+With `BOOT_DIAG`, set `BOOT_DIAG_G4_CAPTURE=timing` for these counters without writing PCM.
+Use `g4_dry --binaural-raw` with the same subset and optional mesh to compare energy
+before Snd limiting. Use the null replay identity check with binaural Off.
+
+### Offline headphone export
+
+`NFS_G4_BINAURAL=on` also enables headphone export from the offline `g4_dry` replay of a
+`G4NULL01` capture. With the bundled FFmpeg built, compile and run from the checkout root.
+
+```sh
+mkdir -p .metal-cache
+python3 -I runtime/g4_sadie.py PATH_TO_D2_SOFA .metal-cache/sadie-d2
+clang -O3 -std=c11 -ffp-contract=off -Ithird_party/ffmpeg/include runtime/g4_dry.c \
+  third_party/ffmpeg/lib/libswresample.a third_party/ffmpeg/lib/libavutil.a -lm -o .metal-cache/g4_dry
+NFS_G4_BINAURAL=on .metal-cache/g4_dry TRACE START_FRAME FRAMES OUT_51.wav OUT_71.wav \
+  --binaural headphones.wav --hrtf .metal-cache/sadie-d2/sadie-d2-48k.hrir
+```
+
+The two-channel 48 kHz/24-bit WAV uses the measured SADIE II D2 KEMAR responses. The replay uses Snd's direct
+bearing and each reflection's bearing and elevation to interpolate the aligned FIR and fractional delay for
+each ear. It resamples each path from 44.1 to 48 kHz with a 32-tap Lanczos filter and uses a 16-tap Lanczos fractional delay.
+At a bearing change, the delays slew and the old and new FIR outputs crossfade over 128 frames at 48 kHz.
+[Source, subset recipe, and licence](sadie-d2.md)
+
+Append `--yaw-sweep 90` to simulate a turn from 90° left to 90° right over the middle 75% of the export.
+The direct path keeps EA's distance gain, Doppler and source low-pass. Near-field ear gains use the source-to-ear
+distances relative to the 1.2 m measurement radius and the D2 receiver positions 9 cm to each side.
+The pair preserves the measured broadband gain norm,
+with a 0.25 m ear-distance floor and a smooth fade from 0.8 to 1.2 m. Captures without usable source and listener
+positions use the far-field response. With `--acoustics MESH`, direct blockage and portal ownership use the stage-4
+rules, and first reflections keep that stage's gains and air delays. EA's diffuse reverb, unbound voices and
+stereo bed fold down once. A whole-file gain matches the 5.1 Lo/Ro RMS. Where needed, a linked stereo
+limiter with a 1 ms lookahead attack constant and 20 ms release constant enforces the −1 dBFS sample peak ceiling.
+The exporter calculates the RMS trim after accounting for the limiter and reports any remaining level difference.
+The multichannel exports run on the same path in either setting. Use `--binaural-raw STEREO.f32le`
+in place of `--binaural headphones.wav` to write the 48 kHz stereo float mix before the
+whole-file gain and limiter.
+
 `runtime/g4_capture_trace.py --coverage <diag>/g4_voices.bin` counts gameplay render frames and render-slot lifetimes
 with and without a position. A voice with both types of frames appears in both counts. Unclassified slots include the
 diffuse bed. Each bound voice logs up to one control observation per 1,024 rendered frames, including source and

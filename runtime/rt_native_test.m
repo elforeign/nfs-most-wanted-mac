@@ -49,6 +49,8 @@ static atomic_int destroyed;
 @interface NativeBuffer : NSObject
 @property NSMutableArray *completions;
 @property BOOL committed;
+@property id<MTLEvent> signalEvent;
+@property uint64_t signalValue;
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler;
 - (void)commit;
 - (void)finish;
@@ -57,6 +59,10 @@ static atomic_int destroyed;
 - (instancetype)init { if ((self = [super init])) _completions = [NSMutableArray new]; return self; }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler { [_completions addObject:[handler copy]]; }
 - (void)commit { _committed = YES; }
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    _signalEvent = event;
+    _signalValue = value;
+}
 - (void)finish {
     for (MTLCommandBufferHandler handler in _completions) handler((id)self);
     [_completions removeAllObjects];
@@ -115,6 +121,21 @@ static int cpu_test(void) {
     replay(empty);
     CPU_CHECK(fake.last.completions.count == 0);
     CPU_CHECK(atomic_load(&destroyed) == 2);
+    // An upload fence must reach the actual GPU command buffer at commit,
+    // even if the completion handler has not run. Before recording the signal,
+    // the fixture logged 1 failure. Replay and direct encoding now give 0.
+    for (int recorded = 0; recorded < 2; ++recorded) {
+        rt_on = recorded;
+        id<MTLCommandBuffer> fence = rt_command_buffer();
+        id<MTLEvent> event = (id)[NSObject new];
+        rt_signal_frame_end(fence, event, 7);
+        __block BOOL completed = NO;
+        [fence addCompletedHandler:^(id<MTLCommandBuffer> real) { (void)real; completed = YES; }];
+        if (recorded) replay((RTCmd *)fence); else [fence commit];
+        CPU_CHECK(fake.last.committed && fake.last.signalEvent == event && fake.last.signalValue == 7 && !completed);
+        [fake.last finish];
+        CPU_CHECK(completed);
+    }
     printf("CPU failures=%d calls=6 unused_handlers=%lu destroyed=%d/2\n",
            cpu_failures, (unsigned long)fake.last.completions.count, atomic_load(&destroyed));
     return cpu_failures != 0;

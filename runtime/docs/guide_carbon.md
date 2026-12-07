@@ -49,8 +49,9 @@ immediately and list only the members still needing a restart. Unlimited nitrous
 Unlimited Speedbreaker and Crew always ready turn On and Off live; Off restores
 normal consumption and readiness rules without removing charge already gained. **Reset** on a row restores
 its shipped default. A switch supplied by a launcher takes priority and locks its row.
-Native Video and Audio settings keep their own controls and saved values. The simulation
-rate is unchanged.
+Native Video and Audio settings keep their own controls and saved values. To drive at 120 Hz, set
+`NFS_SIMHZ_PRESET=120` when launching the game. Carbon and Combined use the 120 Hz player and rival vehicle
+cadence and rolling-start hand-over. The normal launch keeps native 60 Hz.
 
 ## Recording and replay
 

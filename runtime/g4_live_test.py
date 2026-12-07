@@ -34,7 +34,7 @@ def build(work, extra):
     exe = work / ('test' + ''.join(extra).replace('-D', '_'))
     subprocess.run(['clang', '-O2', '-ffunction-sections', '-Wl,-dead_strip', '-Wno-parentheses-equality', *extra,
                     '-I', str(work), '-I', str(ROOT / 'recomp'), '-I', str(ROOT / 'recomp/out'),
-                    str(ROOT / 'runtime/g4_capture_test.c'), '-o', str(exe)], check=True)
+                    str(ROOT / 'runtime/g4_capture_test.c'), '-framework', 'Accelerate', '-o', str(exe)], check=True)
     return exe
 
 

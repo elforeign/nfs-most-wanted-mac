@@ -83,13 +83,13 @@ STORE_HARNESS = r'''
 #include "pub_update_trust.h"
 const char *admit(const void *data, size_t length, const void *sig, size_t sig_length,
                   const char *repo, const char *product, const char *tag,
-                  const unsigned char *a, const unsigned char *b, const char *support) {
+                  const unsigned char *a, const unsigned char *b, const char *support, int sequenced) {
     @autoreleasepool {
         const uint8_t *pins[2] = {a, b};
         PUMManifest proof;
         return PUVerifyUpdateWithPins([NSData dataWithBytes:data length:length],
             [NSData dataWithBytes:sig length:sig_length], repo, product, tag, &proof,
-            [NSString stringWithUTF8String:support], pins, 2);
+            [NSString stringWithUTF8String:support], pins, 2, sequenced != 0);
     }
 }
 '''
@@ -405,7 +405,7 @@ def trust_store_checks(root, module):
              "-framework", "Security", "-o", library])
     native = ctypes.CDLL(str(library))
     string, size = ctypes.c_char_p, ctypes.c_size_t
-    native.admit.argtypes = [string, size, string, size, string, string, string, string, string, string]
+    native.admit.argtypes = [string, size, string, size, string, string, string, string, string, string, ctypes.c_int]
     native.admit.restype = string
     a, pin_a = keypair(root, "persist-primary")
     b, pin_b = keypair(root, "persist-backup")
@@ -416,11 +416,11 @@ def trust_store_checks(root, module):
     def policy(signing_key, body, identity):
         return body, sign(root, signing_key, body), identity
 
-    def admit(impl, case, support, pins=(pin_a, pin_b)):
+    def admit(impl, case, support, pins=(pin_a, pin_b), *, sequenced=False):
         body, signature, identity = case
         if impl == "native":
             error = native.admit(body, len(body), signature, len(signature),
-                *(identity[k].encode() for k in ("repo", "product", "tag")), *pins, str(support).encode())
+                *(identity[k].encode() for k in ("repo", "product", "tag")), *pins, str(support).encode(), sequenced)
             return error.decode().lower() if error else ""
         try:
             module.verify_for_update(body, signature, **identity, pins=pins, support=support)
@@ -436,6 +436,12 @@ def trust_store_checks(root, module):
     retired = policy(a, wire + b"sequence=9\n", mw)
     next_b = policy(b, wire + b"sequence=9\n", mw)
     carbon_first = policy(a, carbon_wire + b"sequence=1\n", carbon)
+
+    support = root / "sequenced"
+    assert "no release sequence" in admit("native", legacy, support, sequenced=True) and not support.exists()
+    assert not admit("native", policy(a, wire + b"sequence=1\n", mw), support, sequenced=True)
+    assert "replay" in admit("native", legacy, support)
+    assert (support / "update-trust/mw.state").read_bytes().endswith(b"sequence=1\n")
 
     for writer, reader in (("native", "python"), ("python", "native")):
         support = root / writer

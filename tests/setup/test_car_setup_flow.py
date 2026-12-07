@@ -165,9 +165,11 @@ class CarSetupLifecycle(unittest.TestCase):
         return ['--cars-import', '--carbon', str(source or self.f.carbon), '--cars-spec', str(self.selection)]
 
     def test_mismatch_error_is_in_setup_log(self):
-        message = ('Car source not recognised: ProStreet shared files did not match: '
-                   'GLOBALB.LZC (does not match a known file)')
-        with mock.patch.object(b.car_sources, 'recognise', side_effect=b.car_sources.SourceError(message)):
+        detail = 'ProStreet shared files did not match: GLOBALB.LZC (does not match a known file)'
+        message = ('Car source not recognised: these files match no known Carbon, ProStreet or '
+                   'Undercover copy. Closest: ' + detail)
+        failure = b.car_sources.SourceError('Car source not recognised: ' + detail)
+        with mock.patch.object(b.car_sources, 'recognise', side_effect=failure):
             _, events = self.call('--cars-check', '--carbon', str(self.f.carbon), success=False)
         error = events[-1]
         self.assertEqual(error['msg'], message)
@@ -175,6 +177,27 @@ class CarSetupLifecycle(unittest.TestCase):
         self.assertEqual(log.parent, self.base / 'state/car-work')
         self.assertIn(message, log.read_text())
         self.assertFalse(self.pointer.exists())
+
+    def test_unknown_undercover_pc_source_reports_carbon_only_as_closest(self):
+        """Issue 24 message in Setup: old wording 0/1, qualified wording 1/1."""
+        import test_car_sources as sf
+        pc = self.root / 'undercover-pc'
+        shared = ('GLOBAL/GLOBALB.LZC', 'GLOBAL/ATTRIBUTES.BIN')
+        assets = {name: b'Undercover ' + data for name, data in sf.ASSETS.items()
+                  if name.count('/') == 2 or name in shared}
+        manifest = self.root / 'source-fingerprints.json'
+        exe = sf.fake_pe()
+        manifest.write_text(json.dumps(dict(schema=1, releases=[
+            sf.release('pc', exe, sf.ASSETS), sf.release('pc', exe, assets, 'undercover')])))
+        # The selected copy matches one Carbon file and neither known Undercover shared file.
+        assets['GLOBAL/GLOBALB.LZC'] = sf.ASSETS['GLOBAL/GLOBALB.LZC']
+        assets['GLOBAL/ATTRIBUTES.BIN'] = b'unknown Undercover attributes'
+        sf.write_files(pc, {**assets, 'nfs.exe': sf.fake_pe(version=False)})
+
+        with mock.patch.object(b.car_sources, 'MANIFEST', manifest):
+            _, events = self.call('--cars-check', '--carbon', str(pc), success=False)
+        self.assertRegex(events[-1]['msg'], r'^Car source not recognised: these files match no known '
+                         r'Carbon, ProStreet or Undercover copy\. Closest: Carbon shared files did not match: ')
 
     def test_moved_car_source_locate_and_path_only_control(self):
         self.call(*self.import_args())

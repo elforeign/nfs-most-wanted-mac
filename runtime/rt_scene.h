@@ -40,7 +40,7 @@ typedef struct {
     uint32_t offset, width, height, state;
     float reference;
 } RTSceneOpacity;
-enum { RT_OPACITY_TEXKILL = 16, RT_OPACITY_GLASS = 32 };
+enum { RT_OPACITY_TEXKILL = 16, RT_OPACITY_GLASS = 32, RT_OPACITY_FOLIAGE = 64 };
 int rt_scene_decode_alpha(uint32_t format, uint32_t width, uint32_t height,
                          size_t pitch, const void *data, size_t size, uint8_t *alpha);
 id<MTLComputePipelineState> rt_scene_probe_pipeline(id<MTLDevice> device, id<MTLFunction> *any_hit);

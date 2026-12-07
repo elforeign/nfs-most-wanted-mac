@@ -20,7 +20,7 @@
 #define PCM_BYTES (MAX_FRAMES * CHANNELS * 2)
 
 enum { VOICE_OPEN = 1, VOICE_CLOSE, VOICE_DRY, VOICE_RAMP, RAMP_DUE, PCM_WRITE, TRACE_ERROR,
-       MIX_START, WET_FLAT, WET_RAMP, MIX_PCM, VOICE_SPATIAL, BIND_ERROR };
+       MIX_START, WET_FLAT, WET_RAMP, MIX_PCM, VOICE_SPATIAL, BIND_ERROR, HEAD_PCM };
 enum { PLAYER_GINSU = 1, SIREN, PLAYER_GINSU_SECONDARY, PLAYER_BANK, OPPONENT_ENGINE,
        COP_ENGINE, TRAFFIC_ENGINE, ROTOR, COLLISION_STITCH, COLLISION_SCRAPE, WORLD_OBJECT, OTHER_ENGINE };
 enum { POSE_VALID = 1, VELOCITY_VALID = 2 };
@@ -73,7 +73,7 @@ static Entry *queue;
 static _Atomic uint64_t produced, consumed, dropped;
 static _Atomic int stopping, write_error;
 static pthread_t writer;
-static FILE *trace_file, *pcm_file;
+static FILE *trace_file, *pcm_file, *headphone_file;
 
 static void write_status(int complete) {
     char path[1024];
@@ -112,9 +112,11 @@ static void *write_trace(void *unused) {
             const Entry *entry = &queue[get % RING_SIZE];
             const Trace *trace = &entry->trace;
             int pcm = trace->type == PCM_WRITE;
+            int headphone = trace->type == HEAD_PCM;
             size_t record_size = sizeof *trace + (pcm ? 0 : trace->bytes);
-            if ((trace_file && fwrite(entry, record_size, 1, trace_file) != 1) ||
-                (pcm && fwrite(entry->data, 1, trace->bytes, pcm_file) != trace->bytes)) {
+            if ((trace_file && !headphone && fwrite(entry, record_size, 1, trace_file) != 1) ||
+                (pcm && fwrite(entry->data, 1, trace->bytes, pcm_file) != trace->bytes) ||
+                (headphone && fwrite(entry->data, 1, trace->bytes, headphone_file) != trace->bytes)) {
                 atomic_store_explicit(&write_error, 1, memory_order_relaxed);
                 write_status(0);
                 return NULL;
@@ -124,7 +126,8 @@ static void *write_trace(void *unused) {
         uint64_t now = host_ticks();
         if (now - last_report >= 1000000000ull) {
             last_report = now;
-            if ((trace_file && fflush(trace_file)) || (pcm_file && fflush(pcm_file))) {
+            if ((trace_file && fflush(trace_file)) || (pcm_file && fflush(pcm_file)) ||
+                (headphone_file && fflush(headphone_file))) {
                 atomic_store_explicit(&write_error, 1, memory_order_relaxed);
                 write_status(0);
                 return NULL;
@@ -142,6 +145,7 @@ static void finish_capture(void) {
     int failed = atomic_load(&write_error);
     if (trace_file) failed |= fclose(trace_file) != 0;
     if (pcm_file) failed |= fclose(pcm_file) != 0;
+    if (headphone_file) failed |= fclose(headphone_file) != 0;
     atomic_store(&write_error, failed);
     write_status(1);
     // The process is exiting. A guest callback may still hold a queue entry.
@@ -157,6 +161,7 @@ static void g4_voice_return(Cpu *c, int ramp);
 static void g4_live_stop(Cpu *c, void (*stop)(Cpu *), const Voice *voice);
 static void g4_ramp_due(Cpu *c);
 static void g4_mix_start(Cpu *c);
+static void headphone_render(unsigned frames);
 static void g4_wet_accumulate(Cpu *c, int ramp);
 static void g4_chunk_pcm(Cpu *c, uint32_t frames, uint32_t pcm);
 static void g4_chunk_end(Cpu *c, uint32_t frames);
@@ -186,12 +191,17 @@ void g4_capture_init(void) {
     }
     trace_file = observe ? open_in_diag("g4_voices.bin") : NULL;
     pcm_file = save_pcm ? open_in_diag("g4_pcm.s16le") : NULL;
+    const char *head = mix ? getenv("NFS_G4_BINAURAL") : NULL;
+    headphone_file = head && !strcmp(head, "on") ? open_in_diag("g4_headphones.f32le") : NULL;
     queue = calloc(RING_SIZE, sizeof *queue);
     if ((observe && (!trace_file || fwrite(mix ? "G4NULL01" : "G4TRACE1", 8, 1, trace_file) != 1)) ||
         (save_pcm && !pcm_file) || !queue || pthread_create(&writer, NULL, write_trace, NULL)) {
         if (trace_file) fclose(trace_file);
         if (pcm_file) fclose(pcm_file);
+        if (headphone_file) fclose(headphone_file);
+        headphone_file = NULL;
         free(queue);
+        queue = NULL;
         diag_event("g4 capture could not start");
         return;
     }
@@ -664,9 +674,19 @@ static void g4_voice_observe(Cpu *c, int ramp) {
 }
 
 #include "g4_live.h"
+#include "g4_headphone_live.h"
+
+void g4_headphone_prepare(void) {
+    static bool checked;
+    if (checked) return;
+    checked = true;
+    headphone_init();
+}
+
 static void g4_voice_return(Cpu *c, int ramp) {
     g4_voice_observe(c, ramp);
     g4_live_dry(c, ramp);
+    headphone_voice(c, ramp);
 }
 static void g4_mix_error(uint32_t site) {
     Trace trace = {.frame = source_frame, .type = TRACE_ERROR, .dsp = site};
@@ -674,8 +694,9 @@ static void g4_mix_error(uint32_t site) {
 }
 
 static void g4_mix_start(Cpu *c) {
-    if (!capture_mix) return;
     unsigned frames = M32(c->ebp + 12);
+    if (headphones) headphone_begin(frames);
+    if (!capture_mix) return;
     if (M8(0x009C2319u) != CHANNELS || !M8(0x009C231Au) || !frames || frames > MAX_FRAMES) {
         g4_mix_error(0x00823151u);
         return;
@@ -728,9 +749,10 @@ static void g4_chunk_pcm(Cpu *c, uint32_t frames, uint32_t pcm) {
         if (M8(0x009C2319u) == CHANNELS && frames && frames <= MAX_FRAMES && pointer(pcm)) {
             Trace trace = {.type = MIX_PCM, .frame = source_frame, .frames = frames,
                            .bytes = frames * CHANNELS * 2, .dsp = pcm};
-            enqueue(&trace, G + pcm);
+            enqueue(&trace, headphone_active && headphone_frames == frames ? (const void *)headphone_reference : G + pcm);
         } else g4_mix_error(0x00823485u);
     }
+    headphone_active = false;
     g4_chunk_end(c, frames);
 }
 
@@ -760,6 +782,8 @@ void f_0082049E(Cpu *c) {
     if (!live_checked) {
         live_checked = 1;
         g4_live_init();
+        g4_headphone_prepare();
+        if (headphones) live_mode = LIVE_OFF;
     }
     refill(c);
 }

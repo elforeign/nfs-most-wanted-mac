@@ -5,9 +5,16 @@
 #include "rt_scene.h"
 #include "rt_world.h"
 #include "rt_bounce.h"
+#if NFS_GAME == NFS_GAME_MW
+#include "rt_raycost.h"
+#include "rt_gi.h"
+#endif
+#include "rt_path.h"
 #include <simd/simd.h>
 #include "rt_shadow.h"
 #include "rt_sun.h"
+#include "rt_quality.h"
+#include "rt_paint.h"
 #include "rt_opacity_msl.h"
 #include "rt_native.h"
 #if NFS_GAME == NFS_GAME_MW
@@ -124,6 +131,7 @@ static RTWSpan rtw_span(NSData *data) { return (RTWSpan){data.bytes, data.length
     BOOL directional_proxy;
     NSMutableArray *geometry;
     NSMutableData *bounce_rows;
+    NSMutableData *path_rows;
 }
 @end
 @implementation RTWUnit
@@ -146,6 +154,9 @@ static RTWSpan rtw_span(NSData *data) { return (RTWSpan){data.bytes, data.length
     NSMutableData *bounce_normals, *bounce_geometry;
     NSMutableDictionary<NSNumber *, NSNumber *> *bounce_colors;
     id<MTLBuffer> bounce_normal_buffer, bounce_geometry_buffer;
+    NSMutableData *path_uv, *path_rows;
+    NSMutableDictionary<NSNumber *, id> *path_textures;
+    NSArray *path_materials;
     unsigned lod_offset;
     int section_index[RTW_MAX_SECTIONS];
     NSUInteger input_bytes, scratch_bytes, blas_bytes, build_as_bytes, missing;
@@ -393,7 +404,13 @@ static BOOL rtw_uncached;
 int rt_world_enabled(void) {
     if (rtw_enabled < 0) {
         const char *value = getenv("NFS_RT_WORLD");
-        rtw_enabled = value ? (!strcmp(value, "1") || !strcmp(value, "on")) : rt_shadow_requested() || rt_sun_requested();
+        rtw_enabled = value ? (!strcmp(value, "1") || !strcmp(value, "on")) :
+            rt_shadow_requested() || rt_sun_requested() || rt_paint_requested() ||
+            (rt_quality_requested() && rt_bounce_enabled());
+        if (!value) rtw_enabled |= rt_path_requested();
+#if NFS_GAME == NFS_GAME_MW
+        if (!value) rtw_enabled |= rt_gi_requested();
+#endif
         if (value && !strcmp(value,"uncached")) {
             rtw_enabled = 1;
             rtw_uncached = YES;
@@ -561,6 +578,45 @@ static BOOL rtw_named(RTWSpan name, const char *prefix) {
     return name.length >= n && !strncasecmp((const char *)name.data, prefix, n);
 }
 
+static id<MTLTexture> rtw_path_texture(id<MTLDevice> device, RTWTexture t) {
+    if (!t.pixels.data || !t.width || !t.height || t.width > 8192 || t.height > 8192) return nil;
+    MTLPixelFormat format;
+    unsigned block = 0, bytes = 4;
+    switch (t.format) {
+        case 0x31545844: format = MTLPixelFormatBC1_RGBA; block = 8; break;
+        case 0x32545844: case 0x33545844: format = MTLPixelFormatBC2_RGBA; block = 16; break;
+        case 0x34545844: case 0x35545844: format = MTLPixelFormatBC3_RGBA; block = 16; break;
+        case 21: case 22: format = MTLPixelFormatBGRA8Unorm; break;
+        case 32: case 33: format = MTLPixelFormatRGBA8Unorm; break;
+        case 50: format = MTLPixelFormatR8Unorm; bytes = 1; break;
+        default: return nil;
+    }
+    if (block && (!device.supportsBCTextureCompression || t.width%4 || t.height%4)) return nil;
+    NSUInteger pitch = block ? t.width/4*block : t.width*bytes, rows = block ? t.height/4 : t.height;
+    if (pitch*rows > t.pixels.length) return nil;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+        width:t.width height:t.height mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead;
+    if (bytes == 1) d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,MTLTextureSwizzleRed,
+        MTLTextureSwizzleRed,MTLTextureSwizzleOne);
+    id<MTLTexture> image = [device newTextureWithDescriptor:d];
+    [image replaceRegion:MTLRegionMake2D(0,0,t.width,t.height) mipmapLevel:0 withBytes:t.pixels.data bytesPerRow:pitch];
+    return image;
+}
+
+static RTPathMaterial rtw_path_material(RTWCatalog *c, RTWTexture texture, unsigned flags) {
+    NSNumber *key = @((uintptr_t)texture.pixels.data);
+    id entry = c->path_textures[key];
+    if (!entry) {
+        entry = rtw_path_texture(c->build_queue.device,texture) ?: (id)NSNull.null;
+        c->path_textures[key] = entry;
+    }
+    if (texture.address_u == 1) flags |= RT_PATH_WRAP_U;
+    if (texture.address_v == 1) flags |= RT_PATH_WRAP_V;
+    return rt_path_material(entry == NSNull.null ? nil : entry,flags);
+}
+
 static void rtw_world_vertex(const float affine[12], const float in[3], float out[3]) {
     if (!affine) { memcpy(out, in, 12); return; }
     for (unsigned j = 0; j < 3; ++j)
@@ -594,7 +650,7 @@ static BOOL rtw_append_draw(RTWCatalog *c, RTWBatch *batch, RTWUnit *unit, RTWCa
                             const float world[12], const uint8_t *vertices, uint32_t stride,
                             unsigned count, RTWSpan indices, unsigned first, unsigned size,
                             unsigned base, unsigned uv_offset, RTWOpacity opacity, BOOL billboard,
-                            const float center[2]) {
+                            const float center[2], unsigned path_class) {
     if (count > UINT16_MAX/(billboard ? 2 : 1) || !count || size%3 ||
         first > indices.length/2 || size > indices.length/2-first) return NO;
     const uint8_t *ib = indices.data+2*first;
@@ -658,6 +714,15 @@ static BOOL rtw_append_draw(RTWCatalog *c, RTWBatch *batch, RTWUnit *unit, RTWCa
         [unit->bounce_rows appendBytes:&geom length:sizeof geom];
         [c->bounce_normals increaseLengthBy:g.triangles*4ull];
         uint32_t *normals = (uint32_t *)((uint8_t *)c->bounce_normals.mutableBytes+offset);
+        RTPathUV *path_uv = NULL;
+        if (c->path_uv) {
+            RTPathMaterial path = rtw_path_material(c,texture,path_class);
+            if (uv_offset+8 > stride) path.flags &= ~RT_PATH_TEXTURED;
+            if (!unit->path_rows) unit->path_rows = [NSMutableData new];
+            [unit->path_rows appendBytes:&path length:sizeof path];
+            [c->path_uv increaseLengthBy:g.triangles*sizeof *path_uv];
+            if (path.flags&RT_PATH_TEXTURED) path_uv = (RTPathUV *)c->path_uv.mutableBytes+offset/4;
+        }
         float handedness=1;
         if (world) {
             simd_float3 x,y,z;
@@ -672,6 +737,12 @@ static BOOL rtw_append_draw(RTWCatalog *c, RTWBatch *batch, RTWUnit *unit, RTWCa
             n = length > 1e-10f && isfinite(length) ? 0.5f*(handedness*n/length+1.f) : (simd_float3){.5f,.5f,.5f};
             float rgb[] = {n.x,n.y,n.z};
             normals[i] = rt_bounce_pack_rgb(rgb);
+            if (path_uv) for (unsigned k = 0; k < 3; ++k) {
+                float uv[2];
+                memcpy(uv,vertices+(out[3*i+k]%count)*stride+uv_offset,sizeof uv);
+                path_uv[i].uv[k][0] = (_Float16)uv[0];
+                path_uv[i].uv[k][1] = (_Float16)uv[1];
+            }
         }
     }
     [unit->geometry addObject:[NSValue valueWithBytes:&g objCType:@encode(RTWGeometry)]];
@@ -843,10 +914,14 @@ static BOOL rtw_decode_mesh(RTWCatalog *c, RTWBatch *batch, RTWUnit *unit,
         if (rtw_omits(p,draw,omit)) { ++c->omitted; continue; }
         float centre[2];
         BOOL foliage = RTW_LATER ? !strncasecmp(p.name,"XT",2) && material==RTW_CUTOUT : effect==6;
+        if (foliage && material == RTW_CUTOUT) opacity.state |= RT_OPACITY_FOLIAGE;
         BOOL billboard = foliage && draws == 1 && rtw_billboard(vertex,count,stride,centre);
         RTWCaster row = {p.section,p.ordinal,draw,material,key,0,rtw_u32(header.data+16)};
+        unsigned path_class = 0;
+        if (c->path_rows) path_class = pane ? RT_PATH_GLASS :
+            rtw_named(name,"prelit") || rtw_named(name,"worldprelit") ? RT_PATH_PRELIT : RT_PATH_MATTE;
         if (!rtw_append_draw(c,batch,unit,row,texture,world,vertex,stride,count,indices,first,size,base,uv,
-                             opacity,billboard,centre)) return NO;
+                             opacity,billboard,centre,path_class)) return NO;
     }
     return found_groups == groups && (size_t)used*rtw_stride(prev) == vbuf.length;
 }
@@ -975,6 +1050,10 @@ static BOOL rtw_finish_batch(RTWCatalog *c, RTWBatch *batch, id<MTLBuffer> __str
             unit->bounce_geometry = (uint32_t)(c->bounce_geometry.length/sizeof(RTBounceGeometry));
             [c->bounce_geometry appendData:unit->bounce_rows];
             unit->bounce_rows = nil;
+            if (unit->path_rows) {
+                [c->path_rows appendData:unit->path_rows];
+                unit->path_rows = nil;
+            }
         }
         NSMutableArray *geometries = [NSMutableArray new];
         for (NSValue *value in unit->geometry) {
@@ -1025,7 +1104,11 @@ static BOOL rtw_marker(RTWCatalog *c, RTWPlacement p) {
 }
 
 static void rtw_build_catalog(RTWCatalog *c, id<MTLDevice> device, RTWOmission omit) {
-    if (rt_bounce_enabled()) {
+    if (rt_bounce_enabled() || rt_path_requested()
+#if NFS_GAME == NFS_GAME_MW
+        || rt_raycost_mode() == RAYCOST_SCENE || rt_gi_requested()
+#endif
+        ) {
         c->bounce_normals = [NSMutableData new];
         c->bounce_geometry = [NSMutableData new];
         c->bounce_colors = [NSMutableDictionary new];
@@ -1034,6 +1117,11 @@ static void rtw_build_catalog(RTWCatalog *c, id<MTLDevice> device, RTWOmission o
     c->build_queue = [device newCommandQueueWithMaxCommandBufferCount:2];
     if (!c->build_queue) { c->error = @"world build queue allocation failed"; return; }
     c->build_queue.label = @"Static world acceleration builds";
+    if (rt_path_materials()) {
+        c->path_uv = [NSMutableData new];
+        c->path_rows = [NSMutableData new];
+        c->path_textures = [NSMutableDictionary new];
+    }
     const RTWSection *sections = c->sections.bytes;
     const RTWPlacement *list = c->placements.bytes;
     NSUInteger placements = c->placements.length/sizeof *list;
@@ -1131,6 +1219,14 @@ static void rtw_build_catalog(RTWCatalog *c, id<MTLDevice> device, RTWOmission o
         c->bounce_geometry = nil;
         c->bounce_colors = nil;
     }
+    if (c->path_rows) {
+        id<MTLBuffer> rows = rtw_buffer(device,c->path_rows), uv = rtw_buffer(device,c->path_uv);
+        NSMutableArray *images = [NSMutableArray new];
+        for (id image in c->path_textures.objectEnumerator) if (image != NSNull.null) [images addObject:image];
+        if (rows && uv) c->path_materials = @[rows,uv,images];
+        c->path_rows = c->path_uv = nil;
+        c->path_textures = nil;
+    }
     if (!c->opacity_buffer) { c->error = @"world opacity allocation failed"; return; }
     c->input_bytes = MAX(c->input_bytes,c->opacity.length*2);
     c->archives = nil; c->meshes = nil; c->textures = nil; c->hierarchies = nil;
@@ -1143,6 +1239,9 @@ static void rtw_build_catalog(RTWCatalog *c, id<MTLDevice> device, RTWOmission o
     RTWCatalog *catalog;
     id<MTLAccelerationStructure> tlas;
     NSArray<id<MTLAccelerationStructure>> *children;
+#if NFS_GAME == NFS_GAME_PRIVATE
+    id sun_residency;
+#endif
     NSData *instance_map;              // Metal instance_id -> placement or section unit
     NSData *flags;
     uint64_t serial;
@@ -1219,6 +1318,27 @@ static void rtw_admit(RTWGeneration *g, NSMutableData *desc, NSMutableData *map,
     for (NSUInteger i = 0; i < unit->casters.length/sizeof *casters; ++i) ++g->covered[casters[i].material];
 }
 
+id rt_world_make_residency(id<MTLDevice> device, NSArray<id<MTLAccelerationStructure>> *children) {
+    if (!children.count) return nil;
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
+        d.label = @"ray world BLAS";
+        d.initialCapacity = children.count;
+        id<MTLResidencySet> set = [device newResidencySetWithDescriptor:d error:nil];
+        if (!set) return nil;
+        id<MTLAllocation> __unsafe_unretained allocations[256];
+        for (NSUInteger i = 0; i < children.count; i += 256) {
+            NSUInteger count = MIN(256,children.count-i);
+            [children getObjects:(id __unsafe_unretained *)allocations range:NSMakeRange(i,count)];
+            [set addAllocations:allocations count:count];
+        }
+        [set commit];
+        [set requestResidency];
+        return set;
+    }
+    return nil;
+}
+
 static RTWGeneration *rtw_generation(RTWCatalog *catalog, NSData *flags, uint64_t serial) {
     uint64_t start = host_ticks();
     RTWGeneration *g = [RTWGeneration new];
@@ -1272,6 +1392,10 @@ static RTWGeneration *rtw_generation(RTWCatalog *catalog, NSData *flags, uint64_
         g->error = @"world TLAS build or compaction failed"; return g;
     }
     g->tlas = build->compact; g->children = children; g->instance_map = map;
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (rt_quality_requested() && rt_sun_requested())
+        g->sun_residency = rt_world_make_residency(device,children);
+#endif
     g->gpu_ms = cost.gpu_ms; g->scratch_bytes = cost.scratch;
     g->peak_as = cost.uncompacted+cost.compacted;
     g->wall_ms = (host_ticks()-start)/1e6;
@@ -1714,8 +1838,14 @@ id<MTLAccelerationStructure> rt_world_tlas(void) {
 }
 id<MTLBuffer> rt_world_opacity_atlas(void) { return rtw_current_generation ? rtw_current_generation->catalog->opacity_buffer : nil; }
 NSArray<id<MTLAccelerationStructure>> *rt_world_blas(void) { return rtw_current_generation ? rtw_current_generation->children : nil; }
+#if NFS_GAME == NFS_GAME_PRIVATE
+id rt_world_sun_residency(void) { return rtw_current_generation ? rtw_current_generation->sun_residency : nil; }
+#endif
 NSArray *rt_world_bounce_payload(void) {
     return rtw_current_generation ? rtw_current_generation->bounce_payload : nil;
+}
+NSArray *rt_world_path_materials(void) {
+    return rtw_current_generation ? rtw_current_generation->catalog->path_materials : nil;
 }
 int rt_world_has_cutouts(void) { return rtw_current_generation && rtw_current_generation->covered[RTW_CUTOUT] != 0; }
 
@@ -1740,6 +1870,36 @@ uint32_t rt_world_lamp_instance(uint32_t fixture) {
         else hi = mid;
     }
     return lo < generation->instances && instances[lo].placement == placement ? (uint32_t)lo + 1 : 0;
+}
+
+NSData *rt_world_caster_indices(const RTWorldCasterKey *keys, unsigned count) {
+    RTWGeneration *generation = rtw_current_generation;
+    if (!generation || !count) return NSData.data;
+    RTWCatalog *catalog = generation->catalog;
+    const RTWSection *sections = catalog->sections.bytes;
+    const RTWPlacement *placements = catalog->placements.bytes;
+    const RTWInstance *instances = generation->instance_map.bytes;
+    NSMutableData *indices = [NSMutableData new];
+    for (NSUInteger i=0; i<generation->instances; ++i) {
+        RTWInstance instance = instances[i];
+        RTWUnit *unit = catalog->units[instance.unit];
+        const RTWCaster *casters = unit->casters.bytes;
+        BOOL batched = instance.placement == UINT32_MAX;
+        RTWPlacement placement = {0};
+        if (!batched) placement = placements[instance.placement];
+        for (unsigned j=0; j<count; ++j) {
+            uint32_t section = keys[j].section, ordinal = keys[j].placement;
+            int index = section < RTW_MAX_SECTIONS ? catalog->section_index[section] : -1;
+            if (index < 0 || ordinal >= sections[index].count) continue;
+            if (!batched && (placement.section != section || placement.ordinal != ordinal)) continue;
+            for (NSUInteger geometry=0; geometry<unit->casters.length/sizeof(*casters); ++geometry) {
+                if (batched && (casters[geometry].section != section || casters[geometry].ordinal != ordinal)) continue;
+                uint32_t pair[2] = {(uint32_t)i+1,(uint32_t)geometry};
+                [indices appendBytes:pair length:sizeof pair];
+            }
+        }
+    }
+    return indices;
 }
 #endif
 

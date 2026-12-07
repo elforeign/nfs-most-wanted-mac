@@ -89,7 +89,7 @@ static BOOL SignedSetupJob(NSString *job, NSString *target, NSString *prefix, co
     NSData *sig = UpdateBytes([path stringByAppendingString:@".sig"], PUM_SIGNATURE_MAX);
     PUMManifest proof;
     NSString *tag = [@"v" stringByAppendingString:target];
-    const char *error = PUVerifyUpdate(raw, sig, repo, product, tag.UTF8String, &proof, PUTrustSupport());
+    const char *error = PUVerifyUpdate(raw, sig, repo, product, tag.UTF8String, &proof, PUTrustSupport(), NO);
     if (error) {
         fprintf(stderr, "boot: %s\n", error);
         NSData *progress = [NSJSONSerialization dataWithJSONObject:@{

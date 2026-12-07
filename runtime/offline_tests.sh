@@ -20,6 +20,7 @@
 #   headlights_test.py / headlights_test.m: production beam shaders, shadow casters, draw admission and Off counters
 #   runtime/autobeam_test.c: traffic dip and street-lamp hold with ignored-signal controls (standalone)
 #   runtime/car_shadow_defer_test.c: waiting contact strips keep the game-order colour, shade no covered sample; game-order and no-stencil controls (standalone)
+#   runtime/car_shadow_pace_test.c: new ray-scene BLAS budget and admission deadlines, with an unpaced control (standalone)
 #   runtime/paint_flake_test.py: generated resource/upload/paint pixels and missing-volume control
 #   runtime/glass_port_test.py: port glass V = UV0.y on the GPU (two broken controls) and, with console files, V error vs console
 #   runtime/car_normals_port_test.py: port TREAD/TREADR/DOORLINE/DAMAGE0 binding + content, recipe deletion, GPU vs flat normal
@@ -176,6 +177,11 @@ run_one() {
             "$d/broken" > /dev/null
             [ $? -eq 1 ] || return 1
         done ;;
+    car_shadow_pace|car_shadow_pace_test)
+        clang $CF -Iruntime runtime/car_shadow_pace_test.c -o "$d/t" && "$d/t" || return 1
+        clang $CF -Iruntime -DCAR_PACE_TEST_UNPACED runtime/car_shadow_pace_test.c -o "$d/broken" || return 1
+        "$d/broken"
+        [ $? -eq 1 ] ;;
     autobeam_test)
         clang $CF -DAUTOBEAM_CORE_ONLY runtime/autobeam_test.c runtime/autobeam.c -o "$d/t" && "$d/t" || return 1
         clang $CF -DAUTOBEAM_CORE_ONLY -DAUTOBEAM_IGNORE_SIGNALS runtime/autobeam_test.c runtime/autobeam.c -o "$d/broken" || return 1
@@ -427,7 +433,7 @@ fi
 # diagnostic driver and refs-tolerance undo comparison, including a skipped-undo seed.
 pyfiles() { for f in runtime/*_test.py recomp/*_test.py tools_snapshot/test_*.py tools_snapshot/worldmerge/test_*.py tools/publish/test_*.py tests/setup/test_*.py runtime/defaults_check.py; do [ -f "$f" ] && echo "$f"; done; }
 pylist() { pyfiles | sed 's|.*/||; s|\.py$||'; }
-standalone="cliprec note_len autobeam_test car_shadow_defer aa_setting settings_live feedback padfx padlink ws2_policy settings_look heap rumble framecap looppace pacewait framelate jdlz x360abk lampbatch soft_smoke_half msaa_resolve dsound_dup wfx_cb host_audio"
+standalone="cliprec note_len autobeam_test car_shadow_defer car_shadow_pace aa_setting settings_live feedback padfx padlink ws2_policy settings_look heap rumble framecap looppace pacewait framelate jdlz x360abk lampbatch soft_smoke_half msaa_resolve dsound_dup wfx_cb host_audio"
 # Timing-sensitive tests: audio requires zero wall-clock underruns; short-deadline public tests are here,
 # private tool tests in runtime/offline_serial.txt (absent in public trees).
 # Live encoder mutation builds exceeded the suite watchdog under parallel load.

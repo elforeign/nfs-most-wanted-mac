@@ -1,4 +1,4 @@
-// gpupass.m - BOOT_DIAG_GPUPASS=1 (needs BOOT_DIAG): GPU time per render/blit encoder of the frame's command
+// gpupass.m - BOOT_DIAG_GPUPASS=1 (needs BOOT_DIAG): GPU time per render/blit/compute encoder of the frame's command
 // buffer, from Metal stage-boundary timestamps (MTLCounterSampleBuffer, the only sampling point Apple GPUs have),
 // written once a second to <diag>/gpupass.log as a table per pass label, sorted by cost. Off: one int test per
 // encoder, nothing else. Encoders get their label too (Instruments' Metal System Trace then names them).
@@ -148,6 +148,18 @@ void gpt_render(MTLRenderPassDescriptor *rp, const char *fmt, ...) {
 void gpt_name(id<MTLCommandEncoder> e) {
     if (cur < 0 || !slot_n[cur]) return;
     e.label = [NSString stringWithUTF8String:labels[slot_lab[cur][slot_n[cur] - 1]]];
+}
+double gpt_compute(MTLComputePassDescriptor *pass, const char *fmt, ...) {
+    if (!gpt_on) return 0;
+    va_list ap; va_start(ap, fmt);
+    int i = add(fmt, ap, 1); // Compute, like blit, has one start/end pair.
+    va_end(ap);
+    if (i < 0) return 0;
+    MTLComputePassSampleBufferAttachmentDescriptor *a = pass.sampleBufferAttachments[0];
+    a.sampleBuffer = sbuf[cur];
+    a.startOfEncoderSampleIndex = 4 * i + 2;
+    a.endOfEncoderSampleIndex = 4 * i + 3;
+    return tick_ns;
 }
 id<MTLBlitCommandEncoder> gpt_blit(id<MTLCommandBuffer> cb, const char *fmt, ...) {
     if (!gpt_on || cb != cmd) return [cb blitCommandEncoder];

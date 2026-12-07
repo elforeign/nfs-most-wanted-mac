@@ -18,12 +18,14 @@ Beam ray-map rows: on a 1000 m sag the tap one row above a road receiver leaves
 the receiver plane's 2.5 cm lift (a false shadow) from 54.0 m with 384 rows;
 the earlier 96 rows gives 25.4 m and fails the 50 m limit.
 """
+from array import array
 from pathlib import Path
 import hashlib
 import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -184,6 +186,46 @@ int main(int argc, char **argv) { @autoreleasepool {
     return f'{row} coverage={sum(covered.values())}/{sum(total.values())}'
 
 
+def check_path_hit_reader(out):
+    width, height = 1920, 1080
+    header = struct.pack('<4I', 0x33305450, width, height, 1)
+    primary = array('I', [0]) * (2 * width * height)
+    for y in range(630, 701):
+        for x in range(870, 1051):
+            primary[2 * (y * width + x)] = 1
+    placed, omitted = out / 'placed.bin', out / 'omitted.bin'
+    omitted.write_bytes(header + primary.tobytes() + struct.pack('<2I', 1, 0x5678))
+    for x in range(900, 1021):
+        primary[2 * (706 * width + x) + 1] = 1
+    placed.write_bytes(header + primary.tobytes() + struct.pack('<2I', 1, 0x1234))
+    check = [sys.executable, '-I', RT / 'rt_path_hits.py', placed]
+    assert 'PASS placed 20/20 omitted 0/20' in run([*check, omitted])
+    assert 'FAIL placed 20/20 omitted 20/20' in run([*check, placed], expected=1)
+    print('PASS PT-3 hit file reader: 20/20 placed, 0/20 omitted, copied control rejected', flush=True)
+
+
+def check_path_still_reader(out):
+    from PIL import Image, ImageDraw
+
+    still = out / 'rosewood.png'
+    check = [sys.executable, '-I', ROOT / 'runtime/rt_path_stills.py']
+    noon = Image.new('RGB', (3840, 2160), (50, 50, 50))
+    noon.save(still)
+    assert 'PASS Rosewood noon' in run([*check, 'noon', still])
+    for x, y in ((600, 1340), (800, 1305), (1000, 1264), (1200, 1213), (1400, 1152)):
+        ImageDraw.Draw(noon).rectangle((x - 15, y - 4, x + 15, y + 4), fill=(240, 240, 240))
+    noon.save(still)
+    assert 'FAIL Rosewood noon' in run([*check, 'noon', still], expected=1)
+
+    lamp = Image.new('RGB', (3840, 2160), (249, 250, 251))
+    lamp.save(still)
+    assert 'PASS Rosewood lamp' in run([*check, 'lamp', still])
+    ImageDraw.Draw(lamp).rectangle((2500, 1540, 2750, 1780), fill=(250, 251, 252))
+    lamp.save(still)
+    assert 'FAIL Rosewood lamp' in run([*check, 'lamp', still], expected=1)
+    print('PASS PT-4 still reader rejects a bright median and clipped pavement', flush=True)
+
+
 def main():
     private = ROOT / 'recomp/private_runtime'
     if not (private / 'game_rt_scene.h').exists() or not (private / 'features/rt_scene.json').exists():
@@ -193,6 +235,8 @@ def main():
     proof = []
     with tempfile.TemporaryDirectory(prefix='rt-scene-') as temp:
         out = Path(temp)
+        check_path_hit_reader(out)
+        check_path_still_reader(out)
         env = dict(os.environ, NFS_RT1='0', NFS_RT_VEHICLES='0')
         compiler = ['clang', '-O1', '-fobjc-arc', '-I', RT, '-I', ROOT / 'recomp',
                     '-I', ROOT / 'recomp/private_runtime', '-framework', 'Foundation', '-framework', 'Metal',

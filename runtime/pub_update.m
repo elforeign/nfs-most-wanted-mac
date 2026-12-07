@@ -80,7 +80,7 @@ static const char *PUAdmit(NSString *directory, NSString *tag, NSString *asset, 
     NSData *signature = PUProofBytes([path stringByAppendingString:@".sig"], PUM_SIGNATURE_MAX);
     PUMManifest proof;
     const char *error = PUVerifyUpdate(raw, signature, PU_REPOSITORY, PU_PRODUCT, tag.UTF8String, &proof,
-                                       PUTrustSupport());
+                                       PUTrustSupport(), NO);
     if (error) return error;
     if (strcmp(proof.dmg.name, asset.UTF8String) || strcmp(proof.checksum.name, checksum.UTF8String))
         return assetError;

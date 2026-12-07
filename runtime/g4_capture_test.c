@@ -5,6 +5,7 @@
 
 uint8_t *G;
 const char *diag_dir;
+int diag_on;
 void diag_event(const char *fmt, ...) { (void)fmt; }
 uint64_t host_ticks(void) { return 0; }
 
@@ -431,7 +432,7 @@ int main(int argc, char **argv) {
     }
     if (mode >= 5) {
         // Live objects (g4_live_test.py): 5 all unrouted, 6 routed. Bearings 25.6 and 270 degrees.
-        live_mode = mode == 5 ? LIVE_UNROUTED : LIVE_ON;
+        if (mode <= 6) live_mode = mode == 5 ? LIVE_UNROUTED : LIVE_ON;
         g4_capture_active = 1;
         for (unsigned slot = 0; slot < 2; ++slot) {
             voices[slot].owner.emitter = slot + 1;
@@ -439,12 +440,16 @@ int main(int argc, char **argv) {
             M16(HANDLES + slot * VOICE_SIZE + 0x1C) = slot ? 0xC000 : 0x1234;
         }
     }
+    if (mode >= 7) M16(0x009C2046u) = 44100;
     render(out, mode);
     if (mode == 3) {
         atomic_store(&stopping, 1);
         write_trace(NULL);
         CHECK(!fclose(trace_file) && !fclose(pcm_file));
         write_status(1);
+    } else if (mode >= 8 && headphones) {
+        printf("headphone_frames=%llu objects=%u drift=%llu\n", (unsigned long long)headphone_live_frames,
+               headphones->most_objects, (unsigned long long)headphones->drift);
     } else if (mode >= 5) {
         printf("routed=%llu unrouted=%llu breaks=%llu drift=%llu\n", (unsigned long long)live_routed,
                (unsigned long long)live_unrouted, (unsigned long long)live_breaks,

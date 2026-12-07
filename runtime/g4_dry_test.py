@@ -206,7 +206,7 @@ def read_wave(path, channels, frames=NATIVE_FRAMES):
     assert offset == len(blob)
     fmt = chunks[b'fmt ']
     assert struct.unpack('<HHIIHHHHI', fmt[:24]) == (0xfffe, channels, 48000, 48000 * channels * 3,
-                                                    channels * 3, 24, 22, 24, {6: 0x3f, 8: 0x63f}[channels])
+                                                    channels * 3, 24, 22, 24, {2: 0x3, 6: 0x3f, 8: 0x63f}[channels])
     assert uuid.UUID(bytes_le=fmt[24:]) == PCM_GUID
     pcm = chunks[b'data']
     assert len(pcm) == math.ceil(frames * 160 / 147) * channels * 3

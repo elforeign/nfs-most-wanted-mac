@@ -227,6 +227,16 @@ void rt_discard_resolved_samples(id<MTLCommandBuffer> cb, id<MTLTexture> samples
 int rt_sun_applied(void) { return 0; }
 int ssao_cpu_diag;
 uint64_t ssao_diag_post_ns;
+int rt_path_requested(void) { return 0; }
+id<MTLTexture> render_primary_world_attachment(void) { abort(); }
+id<MTLTexture> render_gbuffer_for_scene(id<MTLTexture> color, id<MTLTexture> depth) {
+    (void)color; (void)depth;
+    abort();
+}
+id<MTLTexture> rt_path_scene(id<MTLTexture> raster, id<MTLTexture> depth, id<MTLTexture> surface) {
+    (void)raster; (void)depth; (void)surface;
+    abort();
+}
 #include "post_render.inc"
 
 static id<MTLTexture> texture(unsigned w,unsigned h,MTLPixelFormat format){MTLTextureDescriptor*d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];d.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;return[mtl newTextureWithDescriptor:d];}

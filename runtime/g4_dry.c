@@ -25,6 +25,8 @@ typedef struct { double bearing; unsigned channel; } Speaker;
 typedef struct { unsigned channels, size, mask; Speaker speakers[7]; } Layout;
 static const Layout surround51 = {6, 5, 0x003f, {{0, FC}, {30, FR}, {110, BR}, {250, BL}, {330, FL}}};
 static const Layout surround71 = {8, 7, 0x063f, {{0, FC}, {30, FR}, {90, SR}, {150, BR}, {210, BL}, {270, SL}, {330, FL}}};
+static const Layout stereo = {.channels = 2, .mask = 0x0003};
+static const double wave_ceiling = 0.891250938;
 
 static void require(bool valid, const char *message) {
     if (!valid) {
@@ -51,6 +53,16 @@ typedef struct {
     int16_t pcm[CHUNK][NATIVE];
 } Mix;
 typedef struct { uint32_t handle, generation, family; } Identity;
+static bool same_voice(Identity a, Identity b) {
+    return a.handle == b.handle && a.generation == b.generation;
+}
+
+static Identity identity(const Trace *trace) {
+    return (Identity){trace->handle, trace->generation, trace->family};
+}
+
+#include "g4_binaural.h"
+
 typedef struct {
     Identity voice;
     uint64_t next;
@@ -64,13 +76,17 @@ typedef struct {
     uint32_t slot;
     Identity voice;
 } Energy;
-typedef struct { double delay, gain, pan[CHANNELS]; unsigned surface; } Tap;
+typedef struct {
+    double delay, gain, pan[CHANNELS], bearing, elevation;
+    uint64_t frame;
+    unsigned surface, lane;
+} Tap;
 typedef struct {
     Identity voice;
-    uint64_t next_query, next_frame, ea_portal_until;
+    uint64_t next_query, next_frame;
     unsigned epoch, transition;
-    bool obstruction, previous_hit, filter_ready;
-    double lowpass, occlusion;
+    AcousticPath path;
+    AcousticShadow shadow;
     Tap old_tap, tap;
 } AcousticVoice;
 typedef struct {
@@ -92,6 +108,7 @@ typedef struct {
     uint64_t reference_differences, reference_clipped;
     unsigned reference_max_error;
     Acoustics *acoustics;
+    Binaural *binaural;
 } Renderer;
 typedef struct {
     SwrContext *resampler;
@@ -135,14 +152,6 @@ static void pan_at(const Pan *pan, unsigned offset, double gains[CHANNELS]) {
         gains[ch] = pan->from[ch] + (pan->target[ch] - pan->from[ch]) * t;
 }
 
-static bool same_voice(Identity a, Identity b) {
-    return a.handle == b.handle && a.generation == b.generation;
-}
-
-static Identity identity(const Trace *trace) {
-    return (Identity){trace->handle, trace->generation, trace->family};
-}
-
 static Pan *start_pan(Renderer *renderer, const Trace *trace, uint64_t frame) {
     Pan *pan = &renderer->pan[trace->slot];
     Identity voice = identity(trace);
@@ -172,11 +181,8 @@ static bool positioned(const Trace *trace) {
 enum { PLAYER_GINSU = 1, COP_SIREN = 2, PLAYER_SECONDARY = 3, PLAYER_BANK = 4,
        OPPONENT_ENGINE = 5, COP_ENGINE = 6, COLLISION_STITCH = 9, COLLISION_SCRAPE = 10 };
 
-static bool world_position(Vector v) {
-    return fabs(v.x) < 1e5 && fabs(v.y) < 1e5 && fabs(v.z) < 1e5 && dot(v, v) > 1;
-}
-
-static void prepare_scene(Acoustics *a, const Mix *mix) {
+static void prepare_scene(Renderer *renderer, const Mix *mix) {
+    Acoustics *a = renderer->acoustics;
     uint64_t frame = mix->start.frame;
     if (frame < a->next_scene) return;
     a->next_scene = ((frame / ACOUSTIC_PERIOD) + 1) * ACOUSTIC_PERIOD;
@@ -199,27 +205,11 @@ static void prepare_scene(Acoustics *a, const Mix *mix) {
     }
     Vector listener = vector(pose->listener);
     bool have_player = world_position(a->player) && frame - a->player_frame <= CAPTURE_RATE / 5;
-    Vector look = minus(a->player, listener);
-    look.z = 0;
-    double horizontal = sqrt(dot(look, look));
-    // Early G4NULL01 captures have no listener height. Only use a nearby,
-    // contemporaneous player emitter for that capture format.
-    if (!listener.z) {
-        if (!have_player || horizontal > 15) {
-            a->scene.valid = false;
-            return;
-        }
-        listener.z = a->player.z + 1.0;
-    }
-    Vector movement = minus(listener, a->scene.listener);
-    if (a->scene.valid && dot(movement, movement) > 20 * 20) {
+    if (update_acoustic_scene(a->mesh, &a->scene, listener, a->player, have_player, &a->player_zone)) {
         ++a->epoch;
         memset(a->wet, 0, sizeof a->wet);
+        if (renderer->binaural) binaural_cut(renderer->binaural, frame);
     }
-    Vector forward = a->scene.forward;
-    if (have_player && horizontal >= .25 && horizontal <= 15) forward = times(look, 1 / horizontal);
-    a->scene = acoustic_scene(a->mesh, listener, forward);
-    a->player_zone = have_player ? track_zone(a->mesh, a->player) : a->scene.zone;
 }
 
 static AcousticVoice *acoustic_voice(Renderer *renderer, const Trace *trace, uint64_t frame, bool score) {
@@ -235,29 +225,16 @@ static AcousticVoice *acoustic_voice(Renderer *renderer, const Trace *trace, uin
     unsigned wait = (phase + ACOUSTIC_PERIOD - frame % ACOUSTIC_PERIOD) % ACOUSTIC_PERIOD;
     voice->next_query = frame + (wait ? wait : ACOUSTIC_PERIOD) + (fresh ? ACOUSTIC_PERIOD : 0);
 
-    Reflection reflection = {0};
-    bool hit = false, source_covered = false, ea_portal = false;
-    unsigned source_zone = 0;
     Vector source = vector(trace->xyz);
     if (trace->family == COLLISION_STITCH || trace->family == COLLISION_SCRAPE) source.z += .45;
-    if (a->scene.valid && world_position(source)) {
-        Vector offset = minus(source, a->scene.listener);
-        double distance = sqrt(dot(offset, offset));
-        bool ea_barrier = trace->family == OPPONENT_ENGINE || trace->family == COP_ENGINE || trace->family == COP_SIREN;
-        source_zone = track_zone(a->mesh, source);
-        // SFXCTL_Tunnel tests once per 0.5 s and owns the direct path across
-        // a type-3 boundary for AI racers and cops. Keep its last test time.
-        if (ea_barrier && (a->player_zone == 3) != (source_zone == 3))
-            voice->ea_portal_until = frame + CAPTURE_RATE / 2;
-        ea_portal = frame < voice->ea_portal_until;
-        hit = !ea_portal && direct_occluded(a->mesh, a->scene.listener, source, distance, ea_barrier);
-        reflection = first_reflection(a->mesh, &a->scene, source, distance);
-        source_covered = a->log && distance < 125 && overhead(a->mesh, source).triangle;
-    }
-    if (hit == voice->previous_hit) voice->obstruction = hit;
-    voice->previous_hit = hit;
-
-    Tap tap = {.delay = reflection.delay, .gain = reflection.gain, .surface = reflection.surface};
+    bool ea_barrier = trace->family == OPPONENT_ENGINE || trace->family == COP_ENGINE || trace->family == COP_SIREN;
+    AcousticArrival path = acoustic_arrival(a->mesh, &a->scene, &voice->path, source, a->player_zone, ea_barrier, frame);
+    Reflection reflection = path.reflection;
+    bool source_covered = a->log && a->scene.valid && world_position(source) &&
+                          dot(minus(source, a->scene.listener), minus(source, a->scene.listener)) < 125 * 125 &&
+                          overhead(a->mesh, source).triangle;
+    Tap tap = {.delay = reflection.delay, .gain = reflection.gain, .surface = reflection.surface,
+               .frame = frame, .lane = 1 - voice->tap.lane};
     if (tap.gain) {
         Vector arrival = reflection.arrival;
         Vector forward = a->scene.forward;
@@ -265,7 +242,9 @@ static AcousticVoice *acoustic_voice(Renderer *renderer, const Trace *trace, uin
         if (dot(forward, forward) > .5 && arrival.x * arrival.x + arrival.y * arrival.y > .0625)
             bearing = atan2(forward.y * arrival.x - forward.x * arrival.y,
                             forward.x * arrival.x + forward.y * arrival.y) * (180.0 / 3.141592653589793);
-        pan_gains(renderer->layout, bearing, tap.pan);
+        if (renderer->binaural)
+            reflection_angles(&a->scene, source, arrival, bearing, &tap.bearing, &tap.elevation);
+        else pan_gains(renderer->layout, bearing, tap.pan);
     }
     double wet_before = voice->tap.gain;
     voice->old_tap = voice->tap;
@@ -278,8 +257,8 @@ static AcousticVoice *acoustic_voice(Renderer *renderer, const Trace *trace, uin
             double roof = a->scene.covered ? a->scene.roof.distance : 0;
             fprintf(a->log, "%" PRIu64 "\t%u\t%u\t%u\t%u\t%d\t%d\t%d\t%u\t%u\t%d\t%d\t%.4f\t%.4f\t%.4f\t%.4f\t%u\t%.2f\t%.2f\t%.2f\t%.2f\n",
                     frame, trace->emitter, trace->slot, trace->generation, trace->family,
-                    a->scene.covered, a->scene.enclosed, source_covered, a->scene.zone, source_zone,
-                    ea_portal, hit, voice->occlusion, wet_before, tap.gain, 1000 * tap.delay / CAPTURE_RATE,
+                    a->scene.covered, a->scene.enclosed, source_covered, a->scene.zone, path.zone,
+                    path.ea_portal, path.hit, voice->shadow.amount, wet_before, tap.gain, 1000 * tap.delay / CAPTURE_RATE,
                     tap.surface, roof, p.x, p.y, p.z);
         }
     }
@@ -299,31 +278,47 @@ static void add_tap(Acoustics *a, const Tap *tap, uint64_t frame, double sample,
 }
 
 static double apply_acoustics(Renderer *renderer, AcousticVoice *voice, uint64_t frame,
-                              double dry, bool audible, bool score) {
+                              double dry, bool audible, bool score,
+                              BinauralVoice *early, BinauralVoice *old_early) {
     Acoustics *a = renderer->acoustics;
     unsigned channels = renderer->layout->channels;
     double mix = 1 - voice->transition / 512.0;
     if (voice->transition) --voice->transition;
-    if (dry && voice->tap.gain && mix) add_tap(a, &voice->tap, frame, dry * mix, channels);
-    if (dry && voice->old_tap.gain && mix < 1) add_tap(a, &voice->old_tap, frame, dry * (1 - mix), channels);
+    if (renderer->binaural) {
+        if (early) binaural_sample(renderer->binaural, early, frame, dry * mix * voice->tap.gain);
+        if (old_early && mix < 1)
+            binaural_sample(renderer->binaural, old_early, frame, dry * (1 - mix) * voice->old_tap.gain);
+    } else {
+        if (dry && voice->tap.gain && mix) add_tap(a, &voice->tap, frame, dry * mix, channels);
+        if (dry && voice->old_tap.gain && mix < 1) add_tap(a, &voice->old_tap, frame, dry * (1 - mix), channels);
+    }
 
-    // Smooth a gain shadow and a 1.25 kHz one-pole filter together. The EA
-    // post-DSP signal and its authored dry gain enter both paths once.
-    voice->occlusion = voice->obstruction ? fmin(1, voice->occlusion + 1.0 / 1024) :
-                                            fmax(0, voice->occlusion - 1.0 / 1024);
-    if (!voice->filter_ready || !audible) voice->lowpass = dry;
-    voice->filter_ready = audible;
-    voice->lowpass += .16316 * (dry - voice->lowpass);
+    double direct = acoustic_shadow(&voice->shadow, voice->path.obstruction, dry, audible);
     if (score) {
         ++a->voice_frames;
-        a->obstructed_frames += audible && voice->occlusion > 0;
+        a->obstructed_frames += audible && voice->shadow.amount > 0;
         a->wet_frames += dry && (voice->tap.gain * mix + voice->old_tap.gain * (1 - mix) > 0);
     }
-    return dry + voice->occlusion * (.42 * voice->lowpass - dry);
+    return direct;
 }
 
 static void read_payload(FILE *input, void *data, size_t bytes) {
     require(fread(data, 1, bytes, input) == bytes, "truncated trace payload");
+}
+
+static Vector near_position(const Trace *trace, const Acoustics *acoustics) {
+    Vector source = vector(trace->xyz), listener = vector(trace->listener);
+    if (!world_position(source) || !world_position(listener)) return (Vector){0};
+    if (!listener.z) {
+        if (!acoustics || !acoustics->scene.valid) return (Vector){0};
+        listener.z = acoustics->scene.listener.z;
+    }
+    Vector offset = minus(source, listener);
+    return dot(offset, offset) < 1.2 * 1.2 ? offset : (Vector){0};
+}
+
+static BinauralVoice *start_reflection(Binaural *mix, const Trace *trace, uint64_t frame, const Tap *tap) {
+    return binaural_reflection(mix, trace, frame, tap->lane, tap->frame, tap->delay, tap->bearing, tap->elevation);
 }
 
 // Lifetime changes can occur between dry contributions within a native block.
@@ -440,10 +435,20 @@ static void add_dry(Renderer *renderer, Planes *planes, const Block *block,
     bool ramp = trace->kind == RAMP;
     Pan *pan = positioned(trace) ? start_pan(renderer, trace, trace->frame + in) : NULL;
     Energy *energy = pan && score ? voice_energy(renderer, trace) : NULL;
+    Binaural *binaural = pan ? renderer->binaural : NULL;
+    BinauralVoice *head = binaural && trace->frame + in + count > binaural->warmup
+        ? binaural_voice(binaural, trace, in, near_position(trace, renderer->acoustics)) : NULL;
+    BinauralVoice *early = NULL, *old_early = NULL;
     AcousticVoice *acoustic = NULL;
     bool audible = false;
     if (pan && renderer->acoustics) {
         acoustic = in ? &renderer->acoustics->voices[trace->slot] : acoustic_voice(renderer, trace, trace->frame, score);
+        if (head) {
+            if (acoustic->tap.gain)
+                early = start_reflection(binaural, trace, trace->frame + in, &acoustic->tap);
+            if (acoustic->old_tap.gain && acoustic->transition)
+                old_early = start_reflection(binaural, trace, trace->frame + in, &acoustic->old_tap);
+        }
         for (unsigned ch = 0; ch < NATIVE; ++ch)
             if (ch != LFE) audible |= trace->from[wave_to_ea[ch]] != 0 || trace->to[wave_to_ea[ch]] != 0;
     }
@@ -461,11 +466,13 @@ static void add_dry(Renderer *renderer, Planes *planes, const Block *block,
             double gains[CHANNELS], object[CHANNELS];
             pan_at(pan, i, gains);
             double scale = copysign(sqrt(horizontal / power(gains, renderer->layout->channels)), block->samples[in + i]);
+            double mono = binaural ? copysign(sqrt(horizontal), block->samples[in + i]) : scale;
             double direct = acoustic ? apply_acoustics(renderer, acoustic, trace->frame + in + i,
-                                                       scale, audible, score) : scale;
+                                                       mono, audible, score, early, old_early) : mono;
+            if (head) binaural_sample(binaural, head, trace->frame + in + i, direct);
             for (unsigned ch = 0; ch < renderer->layout->channels; ++ch) {
                 object[ch] = scale * gains[ch];
-                planes->split[ch][out + i] += direct * gains[ch];
+                if (!binaural) planes->split[ch][out + i] += direct * gains[ch];
             }
             object[LFE] = lfe;
             if (energy) {
@@ -485,7 +492,7 @@ static void add_dry(Renderer *renderer, Planes *planes, const Block *block,
 static void render_slice(Renderer *renderer, const Mix *mix, unsigned offset, unsigned count,
                          bool score, Planes *planes, float *output) {
     memset(planes, 0, sizeof *planes);
-    if (renderer->acoustics && !offset) prepare_scene(renderer->acoustics, mix);
+    if (renderer->acoustics && !offset) prepare_scene(renderer, mix);
     for (unsigned ch = 0; ch < NATIVE; ++ch) {
         float tail = mix->start.from[wave_to_ea[ch]];
         for (unsigned i = offset; tail && i < EA_RAMP && i < offset + count; ++i) {
@@ -580,7 +587,7 @@ static void print_stats(const Renderer *renderer, uint64_t frames, uint64_t star
     printf("channels=%u start=%" PRIu64 " frames=%" PRIu64 " voices=%u object_frames=%" PRIu64
            " error_db=%.3g ea_changed=%" PRIu64 " ea_max_lsb=%u ea_clipped=%" PRIu64
            " cpu_ms_per_s=%.4f p99_ms=%.6f chunks=%zu\n",
-           renderer->layout->channels, start, frames, voices, object_frames, max_db,
+           renderer->binaural ? stereo.channels : renderer->layout->channels, start, frames, voices, object_frames, max_db,
            renderer->reference_differences, renderer->reference_max_error, renderer->reference_clipped,
            (double)total * CAPTURE_RATE / ((double)frames * 1e6), (double)p99 / 1e6, chunks);
     if (renderer->acoustics) {
@@ -668,15 +675,26 @@ static void wave_write(const Wave *wave, const char *path, double master) {
 }
 
 static Wave render_trace(const char *path, const Layout *layout, uint64_t start, uint64_t frames,
-                         const CollisionMesh *mesh, FILE *log) {
+                         const CollisionMesh *mesh, FILE *log, Binaural *binaural) {
     FILE *input = fopen(path, "rb");
     require(input != NULL, "could not open trace");
     char magic[8];
     read_payload(input, magic, sizeof magic);
     require(!memcmp(magic, "G4NULL01", sizeof magic), "expected a G4NULL01 trace");
 
-    Wave wave = wave_begin(layout, frames);
-    Renderer renderer = {.layout = layout};
+    Wave wave = wave_begin(binaural ? &stereo : layout, frames);
+    if (binaural) {
+        binaural->output_frames = (unsigned)wave.frames;
+        binaural->output = calloc((size_t)wave.frames * 2, sizeof *binaural->output);
+        require(binaural->output != NULL, "could not allocate binaural direct mix");
+        if (mesh) {
+            binaural->early_output = calloc((size_t)wave.frames * 2, sizeof *binaural->early_output);
+            binaural->early = calloc(SLOTS, sizeof *binaural->early);
+            require(binaural->early_output && binaural->early, "could not allocate binaural reflections");
+            binaural->warmup = start > WET_RING + HEAD_TAIL ? start - WET_RING - HEAD_TAIL : 0;
+        }
+    }
+    Renderer renderer = {.layout = layout, .binaural = binaural};
     if (mesh) {
         renderer.acoustics = calloc(1, sizeof *renderer.acoustics);
         require(renderer.acoustics != NULL, "could not allocate acoustic voices");
@@ -701,12 +719,15 @@ static Wave render_trace(const char *path, const Layout *layout, uint64_t start,
 
             Planes planes;
             float samples[CHUNK * CHANNELS];
+            float headphones[CHUNK * 2];
             uint64_t begin = score ? cpu_ns() : 0;
             render_slice(&renderer, &mix, offset, count, score, &planes, samples);
+            if (binaural && frame + count > binaural->warmup)
+                binaural_stereo(binaural, frame, count, samples, headphones);
             if (score) {
                 chunk_ns += cpu_ns() - begin;
                 check_reference(&renderer, &mix, &planes, offset, count);
-                wave_resample(&wave, samples, count);
+                wave_resample(&wave, binaural ? headphones : samples, count);
                 rendered += count;
                 if (!(rendered % CHUNK)) {
                     timing[chunks++] = chunk_ns;
@@ -725,12 +746,97 @@ static Wave render_trace(const char *path, const Layout *layout, uint64_t start,
     // The filter flush can round up by one frame. Keep the requested sample-clock extent.
     require(wave.written >= wave.frames && wave.written <= wave.frames + 1, "wrong resampled frame count");
     swr_free(&wave.resampler);
+    if (binaural) {
+        for (size_t i = 0; i < (size_t)wave.frames * 2; ++i) {
+            wave.samples[i] += binaural->output[i];
+            if (binaural->early_output) wave.samples[i] += binaural->early_output[i];
+        }
+        free(binaural->early_output);
+        free(binaural->early);
+        free(binaural->output);
+    }
     print_stats(&renderer, frames, start, timing, chunks, total + chunk_ns);
     free(timing);
     free(mix.blocks);
     free(renderer.energy);
     free(renderer.acoustics);
     return wave;
+}
+
+static double limited_energy(const Wave *wave, const double *limit, double gain) {
+    double energy = 0;
+    for (int i = 0; i < wave->frames; ++i) {
+        double left = wave->samples[i * 2], right = wave->samples[i * 2 + 1];
+        double g = fmin(gain, limit[i]);
+        energy += (left * left + right * right) * g * g;
+    }
+    return energy;
+}
+
+static void write_binaural(Wave *wave, const Wave *reference, double reference_gain, const char *path) {
+    double energy = 0, reference_energy = 0;
+    for (int i = 0; i < wave->frames; ++i) {
+        for (unsigned ear = 0; ear < 2; ++ear) {
+            double s = wave->samples[i * 2 + ear];
+            double r = reference_gain * loro(reference->samples + i * NATIVE, ear);
+            energy += s * s;
+            reference_energy += r * r;
+        }
+    }
+    // Use a whole-file trim unless peak limiting is needed. The limiter's
+    // envelope is shared by both ears so it preserves instantaneous ILD.
+    double gain = energy > 0 && reference_energy > 0 ? sqrt(reference_energy / energy) : 1;
+    double peak = wave_peak(wave);
+    double output_energy = energy * gain * gain;
+    bool limited = peak * gain > wave_ceiling;
+    if (limited) {
+        double *limit = malloc((size_t)wave->frames * sizeof *limit);
+        require(limit != NULL, "could not allocate binaural peak envelope");
+        const double attack = exp(-1.0 / (.001 * WAVE_RATE));
+        const double release = exp(-1.0 / (.020 * WAVE_RATE));
+        double envelope = 0;
+        for (int i = wave->frames; i-- > 0;) {
+            double sample = fmax(fabs(wave->samples[i * 2]), fabs(wave->samples[i * 2 + 1]));
+            limit[i] = envelope = fmax(sample, envelope * attack);
+        }
+        envelope = 0;
+        double high = gain;
+        for (int i = 0; i < wave->frames; ++i) {
+            envelope = fmax(limit[i], envelope * release);
+            limit[i] = envelope > 0 ? wave_ceiling / envelope : 0;
+            if (wave->samples[i * 2] || wave->samples[i * 2 + 1])
+                high = fmax(high, limit[i]);
+        }
+        if (reference_energy > 0) {
+            double low = gain;
+            if (limited_energy(wave, limit, high) >= reference_energy) {
+                double maximum = high;
+                high = fmin(low * 2, maximum);
+                while (high < maximum && limited_energy(wave, limit, high) < reference_energy)
+                    high = fmin(high * 2, maximum);
+                for (unsigned step = 0; step < 32; ++step) {
+                    double mid = (low + high) * .5;
+                    if (limited_energy(wave, limit, mid) < reference_energy) low = mid;
+                    else high = mid;
+                }
+            }
+            gain = high;
+        }
+        output_energy = limited_energy(wave, limit, gain);
+        for (int i = 0; i < wave->frames; ++i) {
+            double g = fmin(gain, limit[i]);
+            for (unsigned ear = 0; ear < 2; ++ear)
+                wave->samples[i * 2 + ear] = (float)(wave->samples[i * 2 + ear] * g);
+        }
+        free(limit);
+    }
+    wave_write(wave, path, limited ? 1 : gain);
+    printf("binaural_frames=%d rate=%d bits=24 gain_db=%+.4f peak_limited=%s", wave->frames, WAVE_RATE,
+           20 * log10(gain), limited ? "yes" : "no");
+    if (energy > 0 && reference_energy > 0)
+        printf(" raw_delta_db=%+.4f delta_db=%+.4f", 10 * log10(energy / reference_energy),
+               10 * log10(output_energy / reference_energy));
+    puts("");
 }
 
 static uint64_t frames_arg(const char *text) {
@@ -742,32 +848,76 @@ static uint64_t frames_arg(const char *text) {
 }
 
 int main(int argc, char **argv) {
-    require(argc == 6 || (argc == 8 && !strcmp(argv[6], "--acoustics")) ||
-            (argc == 10 && !strcmp(argv[6], "--acoustics") && !strcmp(argv[8], "--acoustic-log")),
-            "usage: g4_dry TRACE START_FRAME FRAMES OUTPUT_51.wav OUTPUT_71.wav [--acoustics MESH [--acoustic-log TSV]]");
+    require(argc >= 6 && !(argc % 2),
+            "usage: g4_dry TRACE START_FRAME FRAMES OUTPUT_51.wav OUTPUT_71.wav"
+            " [--acoustics MESH [--acoustic-log TSV]]"
+            " [--binaural STEREO.wav | --binaural-raw STEREO.f32le] [--hrtf SUBSET [--yaw-sweep DEGREES]]");
     uint64_t start = frames_arg(argv[2]), frames = frames_arg(argv[3]);
     require(frames >= CHUNK && frames <= INT_MAX && start <= UINT64_MAX - frames, "invalid output extent");
-    const char *paths[] = {argv[1], argv[4], argv[5], argc >= 8 ? argv[7] : NULL, argc == 10 ? argv[9] : NULL};
-    for (unsigned i = 0; i < sizeof paths / sizeof *paths && paths[i]; ++i)
-        for (unsigned j = 0; j < i; ++j) require(strcmp(paths[i], paths[j]), "input and output paths must be distinct");
-    CollisionMesh mesh = paths[3] ? collision_load(paths[3]) : (CollisionMesh){0};
-    FILE *log = paths[4] ? fopen(paths[4], "w") : NULL;
-    require(!paths[4] || log, "could not open acoustic log");
+    const char *mesh_path = NULL, *log_path = NULL, *binaural_path = NULL, *yaw_arg = NULL, *hrtf_path = NULL;
+    bool raw = false;
+    for (int i = 6; i < argc; i += 2) {
+        if (!strcmp(argv[i], "--acoustics") && !mesh_path) mesh_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--acoustic-log") && !log_path) log_path = argv[i + 1];
+        else if ((!strcmp(argv[i], "--binaural") || !strcmp(argv[i], "--binaural-raw")) && !binaural_path) {
+            binaural_path = argv[i + 1];
+            raw = !strcmp(argv[i], "--binaural-raw");
+        }
+        else if (!strcmp(argv[i], "--hrtf") && !hrtf_path) hrtf_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--yaw-sweep") && !yaw_arg) yaw_arg = argv[i + 1];
+        else require(false, "unknown or repeated option");
+    }
+    require(!log_path || mesh_path, "--acoustic-log requires --acoustics");
+    require(!yaw_arg || binaural_path, "--yaw-sweep requires --binaural");
+    const char *enabled = binaural_path ? getenv("NFS_G4_BINAURAL") : NULL;
+    require(!binaural_path || (enabled && !strcmp(enabled, "on")), "--binaural requires NFS_G4_BINAURAL=on");
+    require((binaural_path != NULL) == (hrtf_path != NULL), "--binaural and --hrtf must be supplied together");
+    double sweep = 0;
+    if (yaw_arg) {
+        char *end;
+        sweep = strtod(yaw_arg, &end);
+        require(end != yaw_arg && !*end && sweep >= 0 && sweep <= 180, "--yaw-sweep must be in [0, 180] degrees");
+    }
+    const char *paths[] = {argv[1], argv[4], argv[5], mesh_path, log_path, binaural_path, hrtf_path};
+    for (unsigned i = 0; i < sizeof paths / sizeof *paths; ++i)
+        for (unsigned j = 0; paths[i] && j < i; ++j)
+            require(!paths[j] || strcmp(paths[i], paths[j]), "input and output paths must be distinct");
+    Binaural *binaural = NULL;
+    if (hrtf_path) {
+        binaural = calloc(1, sizeof *binaural);
+        require(binaural != NULL, "could not allocate binaural renderer");
+        binaural_init(binaural, hrtf_path, start, frames);
+        binaural->sweep = sweep;
+    }
+    CollisionMesh mesh = mesh_path ? collision_load(mesh_path) : (CollisionMesh){0};
+    require(!mesh_path || mesh.used, "could not load G4MESH01 collision mesh");
+    FILE *log = log_path ? fopen(log_path, "w") : NULL;
+    require(!log_path || log, "could not open acoustic log");
     if (log) fputs("frame\temitter\tslot\tgeneration\tfamily\tcovered\tenclosed\tsource_covered\tzone\tsource_zone\tea_portal\tblocked\tocclusion\twet_before\twet_gain\tdelay_ms\tsurface\troof_m\tx\ty\tz\n", log);
-    Wave a = render_trace(argv[1], &surround51, start, frames, paths[3] ? &mesh : NULL, log);
+    const CollisionMesh *acoustics = mesh_path ? &mesh : NULL;
+    Wave a = render_trace(argv[1], &surround51, start, frames, acoustics, log, NULL);
     if (log) require(!fclose(log), "could not write acoustic log");
-    Wave b = render_trace(argv[1], &surround71, start, frames, paths[3] ? &mesh : NULL, NULL);
+    Wave b = render_trace(argv[1], &surround71, start, frames, acoustics, NULL, NULL);
     double peak = fmax(wave_peak(&a), wave_peak(&b));
-    double master = peak > 0.891250938 ? 0.891250938 / peak : 1;
+    double master = peak > wave_ceiling ? wave_ceiling / peak : 1;
     wave_write(&a, argv[4], master);
     wave_write(&b, argv[5], master);
     printf("wav_frames=%d wav_rate=%d wav_bits=24 peak_before_gain=%.9f shared_gain_db=%.4f\n",
            a.frames, WAVE_RATE, peak, 20 * log10(master));
+    if (binaural) {
+        Wave headphones = render_trace(argv[1], &surround51, start, frames, acoustics, NULL, binaural);
+        if (raw) {
+            FILE *file = fopen(binaural_path, "wb");
+            size_t samples = (size_t)headphones.frames * 2;
+            require(file && fwrite(headphones.samples, sizeof(float), samples, file) == samples && !fclose(file),
+                    "could not write raw binaural mix");
+        } else write_binaural(&headphones, &a, master, binaural_path);
+        free(headphones.samples);
+        hrir_free(&binaural->mesh);
+        free(binaural);
+    }
     free(a.samples);
     free(b.samples);
-    for (unsigned i = 0; i < mesh.zone_count; ++i) free(mesh.zones[i].points);
-    free(mesh.zones);
-    free(mesh.triangles);
-    free(mesh.nodes);
+    collision_free(&mesh);
     return 0;
 }

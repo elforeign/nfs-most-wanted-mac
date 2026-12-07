@@ -25,6 +25,7 @@
 #include "settings.h"
 #include "stream_key.h"
 #include "gpuclients.h"
+#include "simrate_preset.h"
 
 int app_native_fullscreen(void);
 int app_fullscreen_is_auto(void);
@@ -1157,8 +1158,8 @@ static uint64_t simclock_frame, simclock_draws;
 int user32_simclock_live(void) {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("NFS_SIMCLOCK"), *k = getenv("BOOT_KEYS");
-        on = e && atoi(e) > 0 && k && !strncmp(k, "seq:", 4) && strstr(k, "sim:");
+        const char *k = getenv("BOOT_KEYS");
+        on = simrate_replay_clock_enabled() && k && !strncmp(k, "seq:", 4) && strstr(k, "sim:");
     }
     int pacing_lockstep_now(void), pacing_sim_hz(void);
     return on && pacing_lockstep_now() && pacing_sim_hz();

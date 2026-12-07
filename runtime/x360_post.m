@@ -20,6 +20,8 @@
 #include "settings.h"
 #include "sign_diag.h"
 #include "rain_cover.h"
+#include "rt_gi.h"
+#include "rt_raycost.h"
 // The renderer supplies strong definitions; isolated CPU post fixtures retain
 // these no-op definitions (weak imports alone do not link their C snapshots).
 __attribute__((weak,noinline)) void render_float_scene_final(int preserve) { (void)preserve; }
@@ -524,7 +526,8 @@ void f_006E6E40(Cpu *c) {                                  // FE / HUD pass (cde
 // variant i & 3; FUN_0073CDB0 shows 20 in view modes < 3, 10 from 3 up, none in tunnels or without rain).
 // NFS_TEST_RAIN=<intensity> (test only, needs g_RainEnable): sets rainOverrideIntensity (009B0A48, what
 // SetOverRideRainIntensity 0073C970 sets; FUN_007539D0 returns it instead of the map's rain zones) every frame, so it
-// rains anywhere (the race start resets it to 0, so it is written again each frame).
+// rains anywhere (the race start resets it to 0, so it is written again each frame). `dry` selects the guest's
+// negative override, which returns exactly zero rain and lets the road wetness decay to zero.
 #define RAIN_PTR         0x009196B8u
 #define RAIN_OVERRIDE    0x009B0A48u
 #define VT_ENABLE        0x00901828u   // g_VisualTreatment
@@ -577,9 +580,15 @@ static void rain_on_lens(Cpu *c, uint32_t to_bb) {   // the game's own drop pass
 }
 void f_006D4620_orig(Cpu *c);
 static void test_rain_override(void) {
-    static float test_rain = -2;
-    if (test_rain < -1) { const char *e = getenv("NFS_TEST_RAIN"); test_rain = e ? (float)atof(e) : -1; }
-    if (test_rain >= 0) put_float(RAIN_OVERRIDE, test_rain);
+    static int enabled = -1;
+    static float test_rain;
+    if (enabled < 0) {
+        const char *option = getenv("NFS_TEST_RAIN");
+        int dry = option && !strcmp(option, "dry");
+        test_rain = dry || !option ? -1.f : (float)atof(option);
+        enabled = dry || test_rain >= 0.f;
+    }
+    if (enabled) put_float(RAIN_OVERRIDE, test_rain);
 }
 void f_006D4620(Cpu *c) {                                  // rain on the lens (cdecl, char to_backbuffer)
     if (!drops_replaying) test_rain_override();
@@ -661,7 +670,13 @@ static void post_apply(Cpu *c, const X360PostView *view) {    // parameter build
     // the ping-pong index as PC's code uses it (signed): the screen filter FUN_006d3850 leaves it at -1, and then
     // the source is the entry before the arrays (0093DEF4) and the next index is 0
     int32_t cur = (int32_t)M32(VT_PINGPONG);
-    if (!view && cur >= -1 && cur <= 1) rt_sun_mw_post(M32(SCREEN_TEXTURES + 4 * cur),PLAYER_VIEW);
+    if (!view && cur >= -1 && cur <= 1) {
+        uint32_t scene = M32(SCREEN_TEXTURES + 4 * cur);
+        rt_sun_mw_post(scene,PLAYER_VIEW);
+        int raycost = rt_raycost_mode();
+        if (raycost) rt_raycost_post(PLAYER_VIEW,raycost);
+        if (rt_gi_requested()) rt_gi_post(scene,PLAYER_VIEW);
+    }
     if (view || (cur >= -1 && cur <= 1))
         render_mw_lamp_pools(view ? 0 : M32(SCREEN_TEXTURES + 4 * cur),
                              view ? M32(view->source_view) : PLAYER_VIEW, view);

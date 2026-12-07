@@ -1,6 +1,8 @@
 #include "game_select.h"
 #include "render_gbuffer.h"
+#include "rt_path.h"
 #include "render_internal.h"
+#include "materials.h"
 #include "rt_bounce.h"
 #include "rt_shadow.h"
 #include "rt_sun.h"
@@ -50,7 +52,21 @@ static NSString *const surface_msl =
  " #if GB_ROADMASK\n"
  " uint3 rgb=gb_roadmask(k.material,q);\n"
  " #else\n"
+ " #if GB_PATH\n"
+ " bool missing=base.r<0.f;\n"
+ " uint3 rgb=uint3(rint(saturate(missing?float3(1.f):base)*255.f));\n"
+ " if(k.material&8u) {\n"
+ "   uint material=k.material&7u;\n"
+ "   if(missing && material!=GB_PATH_GLASS)material=GB_PATH_RASTER;\n"
+ "   rgb.g=(rgb.g&248u)|material;\n"
+ // Blended glass keeps the underlying hardware depth. Pack its own pixel
+ // depth in place of motion so the trace starts on the visible pane.
+ "   if(material==GB_PATH_GLASS)return uint2(enc.x|enc.y<<8|rgb.r<<16|rgb.g<<24,\n"
+ "      rgb.b|k.roughness<<8|uint(rint(saturate(pixel.z)*4194303.f))<<10);\n"
+ " }\n"
+ " #else\n"
  " uint3 rgb=uint3(rint(saturate(base)*255.f));\n"
+ " #endif\n"
  " #endif\n"
  " return uint2(enc.x | enc.y<<8 | rgb.r<<16 | rgb.g<<24,\n"
  "   rgb.b | k.roughness<<8 | (uint(motion.x)&2047u)<<10 | (uint(motion.y)&2047u)<<21);\n"
@@ -87,7 +103,7 @@ static NSString *gb_diffuse(NSString *head, NSString *body, NSString *input, con
     // coordinates from the actual shader. In particular, MW car PS2 uses t1.
     NSTextCheckingResult *texture = gb_match(head, @"texture2d\\s*<[^>]+>\\s*(\\w+)\\s*\\[\\[texture\\(0\\)\\]\\]");
     NSTextCheckingResult *sampler = gb_match(head, @"\\bsampler\\s+(\\w+)\\s*\\[\\[sampler\\(0\\)\\]\\]");
-    if (!texture || !sampler) return @"float3(1.f)";
+    if (!texture || !sampler) return nil;
     NSString *tex = gb_group(head, texture, 1), *smp = gb_group(head, sampler, 1);
     NSTextCheckingResult *uv = gb_match(body, [NSString stringWithFormat:
         @"\\b%@\\.sample\\(\\s*%@\\s*,\\s*(%@\\.\\w+)\\.xy", tex, smp, input]);
@@ -109,7 +125,7 @@ static NSString *gb_diffuse(NSString *head, NSString *body, NSString *input, con
     }
     if (!coord && gb_match(head, @"\\btexcoord0\\s*\\[\\[user\\(texcoord0\\)"))
         coord = [input stringByAppendingString:@".texcoord0"];
-    if (!coord) return @"float3(1.f)";
+    if (!coord) return nil;
     NSString *bias = [head containsString:@"bias(aux.lodbias[0])"] ? @",bias(aux.lodbias[0])" : @"";
     return [NSString stringWithFormat:@"float3(%@.sample(%@,%@.xy%@).rgb)", tex, smp, coord, bias];
 }
@@ -138,8 +154,14 @@ static NSString *render_gbuffer_source(NSString *source, const SmResult *reflect
     if (early) [head deleteCharactersInRange:NSMakeRange(head.length - early_tests.length, early_tests.length)];
     NSString *signature = [source substringWithRange:NSMakeRange(args, close.location - args)];
     NSString *body = [source substringWithRange:NSMakeRange(NSMaxRange(brace), end - NSMaxRange(brace) - 1)];
-    [head appendFormat:@"\n#define GB_COMPACT %d\n#define GB_ROADMASK %d\ntypedef %@ GBRecord;\n",
-        render_gbuffer_compact, roadmask_seconds > 0, render_gbuffer_compact ? @"uint" : @"uint2"];
+    int path = 0;
+#ifndef GBUFFER_TEST
+    path = rt_path_materials();
+    if (path) [head appendFormat:@"\n#define GB_PATH_GLASS %du\n#define GB_PATH_RASTER %du\n",
+        RT_PATH_GLASS, RT_PATH_RASTER];
+#endif
+    [head appendFormat:@"\n#define GB_COMPACT %d\n#define GB_ROADMASK %d\n#define GB_PATH %d\ntypedef %@ GBRecord;\n",
+        render_gbuffer_compact, roadmask_seconds > 0, path, render_gbuffer_compact ? @"uint" : @"uint2"];
     NSString *pixel = nil;
     if (vertex || mode == GBUFFER_SURFACE) {
         NSString *input = nil;
@@ -152,6 +174,7 @@ static NSString *render_gbuffer_source(NSString *source, const SmResult *reflect
             input = gb_group(signature, stage, 2);
             NSString *diffuse = render_gbuffer_compact || roadmask_seconds > 0 ? @"float3(0)" :
                 gb_diffuse([head stringByAppendingString:signature], body, input, reflection);
+            if (!diffuse) diffuse = path ? @"float3(-1.f)" : @"float3(1.f)";
             pixel = [NSString stringWithFormat:@"gb_pack(%@.gb_previous,%@.%@,%@,gb_pixel)",
                 input, input, position, diffuse];
         } else if (!gb_fields(head, type, gb_varyings)) return nil;
@@ -295,11 +318,16 @@ void render_gbuffer_init(void) {
     render_gbuffer_on |= car_lamp_reflections_on;
     value = getenv("NFS_GBUFFER_COMPACT");
     render_gbuffer_compact = !value || !*value || !strcmp(value, "1") || !strcmp(value, "on");
+    if (rt_path_requested()) {
+        render_gbuffer_on = 1;
+        render_gbuffer_compact = 0;
+    }
     value = getenv("NFS_GBUFFER_DETACH_AFTER_POST");
     detach_after_post = !value || !*value || !strcmp(value, "1") || !strcmp(value, "on");
     if (render_gbuffer_on) temporal_state_request(1);
 #else
     render_gbuffer_on |= rt_sun_requested() && mtl.supportsRaytracingFromRender;
+    render_gbuffer_on |= rt_path_requested();
 #endif
     value = diag_on ? getenv("BOOT_DIAG_ROADMASK") : NULL;
     if (value) {
@@ -391,13 +419,37 @@ static const struct {
     {"IDI_CARNORMALMAP_FX/", GB_NEUTRAL, YES},
 };
 static unsigned family;
+static unsigned gb_path_class(const char *effect, BOOL car) {
+#if NFS_GAME == NFS_GAME_MW
+    if (car) return mat_path_car_class();
+#else
+    // Carbon's vehicle diffuse map leaves body colour to the forward shader.
+    if (car) return RT_PATH_RASTER;
+#endif
+    if (!strcmp(effect,"IDI_GLOSSYWINDOW_FX/")) return RT_PATH_GLASS;
+    if (!strcmp(effect,"IDI_WORLDREFLECT_FX/")) return RT_PATH_ROAD;
+    if (!strcmp(effect,"IDI_WORLDPRELIT_FX/")) return RT_PATH_PRELIT;
+    return RT_PATH_MATTE;
+}
 int render_gbuffer_draw_mode(const uint32_t *rs, unsigned primitive) {
-    if (!rs[7] || (!rs[14] && rs[23] != 3)) return GBUFFER_PRESERVE;
-    if (!rs[27] && (rs[168]&7) && primitive >= 4) {
+    if (!rs[7]) return GBUFFER_PRESERVE;
+    BOOL depth_surface = rs[14] || rs[23] == 3;
+    BOOL opaque = !rs[27] && depth_surface;
+#if NFS_GAME == NFS_GAME_MW
+    BOOL path_glass = !opaque && rt_path_scaled() && rt_path_materials() && roadmask_seconds <= 0;
+#else
+    BOOL path_glass = NO;
+#endif
+    if ((opaque || path_glass) && (rs[168]&7) && primitive >= 4) {
         extern char diag_fx_pass[];
         for (family = 0; family < sizeof gb_families/sizeof *gb_families; ++family) {
             const char *prefix = gb_families[family].effect;
-            if (!strncmp(diag_fx_pass, prefix, strlen(prefix))) return GBUFFER_SURFACE;
+            if (strncmp(diag_fx_pass, prefix, strlen(prefix))) continue;
+            if (opaque) return GBUFFER_SURFACE;
+#if NFS_GAME == NFS_GAME_MW
+            if (gb_path_class(prefix,gb_families[family].car) == RT_PATH_GLASS) return GBUFFER_SURFACE;
+#endif
+            break;
         }
     }
     return rs[14] ? GBUFFER_INVALIDATE : GBUFFER_PRESERVE;
@@ -770,6 +822,20 @@ void render_gbuffer_bind(id<MTLRenderCommandEncoder> e, id<MTLTexture> buffer, c
     vertex.raster = (simd_float4){raster->pos_fixup[0],raster->pos_fixup[1],0,0};
     simd_float2 half_view = {.5f*dev.viewport[2],.5f*dev.viewport[3]};
     simd_float2 origin = {(float)dev.viewport[0],(float)dev.viewport[1]};
+#if NFS_GAME == NFS_GAME_MW
+    if (rt_path_scaled()) {
+        half_view *= .5f;
+        origin *= .5f;
+    }
+    BOOL path = rt_path_scaled();
+#else
+    BOOL path = rt_path_requested();
+#endif
+    if (path && rt_path_materials() && roadmask_seconds <= 0) {
+        BOOL car = gb_families[family].car;
+        pixel.material = 8u | gb_path_class(gb_families[family].effect,car);
+        if (car) pixel.roughness = GB_CAR;
+    }
     simd_float2 signed_scale = half_view*(simd_float2){1,-1};
     simd_float2 center = origin + half_view + vertex.raster.xy*signed_scale;
     pixel.motion.xy = 4.f*signed_scale;

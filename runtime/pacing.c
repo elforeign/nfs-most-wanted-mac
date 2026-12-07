@@ -34,6 +34,7 @@
 #include "host.h"
 #include "sign_diag.h"
 #include "looppace.h"
+#include "simrate_all.h"
 #include <stdint.h>
 void present_timing_wait(uint64_t deadline, uint64_t woke, uint64_t acquired);
 int render_frame_pace_deadline(uint64_t *deadline);
@@ -74,6 +75,7 @@ int pacing_lockstep_now(void) { return pacing_lockstep() && M32(0x00925E90u) == 
 #define lockstep_now pacing_lockstep_now
 static int sim_hz;
 void simrate_tire_set_hz(int hz);
+extern int simrate_tire_hz;
 void simrate_brake_set_hz(int hz);
 static int sim_auto;
 static uint64_t sim_refresh_at;
@@ -119,7 +121,7 @@ static int display_sim_hz(void) {
 }
 void f_006484E0(Cpu *c) {
     if (!sim_hz) {
-        const char *e = getenv("NFS_SIMHZ");
+        const char *e = simrate_rate_setting();
         int hz = e ? atoi(e) : 0;
         if (!pace_on()) hz = 60;
         else if (hz < 30 || hz > 480) {
@@ -130,7 +132,14 @@ void f_006484E0(Cpu *c) {
         sim_hz = hz;
         simrate_tire_set_hz(hz);
         simrate_brake_set_hz(hz);
-        fprintf(stderr, "boot: sim at %d Hz%s\n", hz, e ? " (NFS_SIMHZ)" : pace_on() ? " (display refresh)" : "");
+        const char *source = getenv("NFS_SIMHZ") ? " (NFS_SIMHZ)" :
+                             e ? " (NFS_SIMHZ_PRESET)" : pace_on() ? " (display refresh)" : "";
+        fprintf(stderr, "boot: sim at %d Hz%s\n", hz, source);
+        if (simrate_preset_120())
+            fprintf(stderr, "boot: MW 120 Hz preset: tire=%d launch=%d brake=%d busted=%d engineaudio=%d simclock=%d (replays)\n",
+                    simrate_tire_hz != 0, simrate_launch_enabled(),
+                    simrate_fix_enabled("NFS_SIMRATE_BRAKE"), simrate_fix_enabled("NFS_SIMRATE_BUSTED"),
+                    simrate_fix_enabled("NFS_SIMRATE_ENGINEAUDIO"), simrate_replay_clock_enabled());
     }
     MF32(c->esp + 4) = 1.0f / (float)sim_hz;
     f_006484E0_orig(c);
@@ -343,6 +352,8 @@ void f_0065C6D0(Cpu *c) {
     int detail_ab_hold(void);              // detail.c, BOOT_DIAG_DETAIL_AB: same-frame detail distances
     int envcube_ab_hold(void);
     int held = (diag_on && sign_diag_on && sign_diag_hold()) | (diag_on && traffic_detail_ab_hold()) | postfx_ab_hold() | probe_hold() | carpaint_ab_hold() | portmenu_hold() | detail_ab_hold() | envcube_ab_hold();   // probe.m, BOOT_DIAG_PROBE: the same (base, signature, after)
+    extern int rt_path_hold(void);
+    held |= rt_path_hold();
     if (held) hold_real_time(c);
     uint32_t s = M32(SCHEDULER);
     int frame_pass = presents != presents_adv, lock = sim_hz && s && lockstep_now(), burst = 1;

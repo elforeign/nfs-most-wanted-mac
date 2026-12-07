@@ -1,7 +1,10 @@
 // Cars and moving scenery use the live guest roster and a separate Metal TLAS.
 #include "game_select.h"
+#include "car_shadow_pace.h"
 #include "d3d9_internal.h"
 #include "rt_native.h"
+#include "rt_quality.h"
+#include "rt_bounce.h"
 #include "rt_scene.h"
 #include "rt_vehicles.h"
 #include "rt_shadow.h"
@@ -9,6 +12,13 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdlib.h>
+#include "rt_path.h"
+#include "render_internal.h"
+#include <simd/simd.h>
+#if NFS_GAME == NFS_GAME_MW
+#include "rt_raycost.h"
+#include "rt_gi.h"
+#endif
 
 enum { RTV_CAR, RTV_PROP, RTV_CLASSES };
 enum { RTV_MAX_ROSTER = 4096, RTV_MAX_PARTS = 32768, RTV_MAX_DRAWS = 1024, RTV_FAST_CACHE = 2048 };
@@ -24,6 +34,8 @@ typedef struct {
     uint32_t deform_part, weight_offset, bone_offset, bone_type;
     uint16_t morph_offset[8];
     uint8_t morph_type[8];
+    uint64_t raycost_image;
+    uint32_t path_flags, path_padding;
 } RTVGeometryKey;
 
 typedef struct {
@@ -68,6 +80,7 @@ static uint64_t geometry_live, frame_live;
     NSData *last_palette;
     uint16_t used_bones;
     BOOL scheduled;
+    id<MTLTexture> path_image;
 }
 @end
 @implementation RTVGeometry
@@ -124,6 +137,7 @@ typedef struct {
     RTVCounts counts;
     uint64_t frame, prepare_ns, live_geometry, model_bytes, bytes;
     double tick_ns;
+    NSArray *path_materials;
 }
 @end
 @implementation RTVFrame
@@ -168,7 +182,15 @@ int rt_vehicles_enabled(void) {
     static int enabled = -1;
     if (enabled < 0) {
         const char *value = getenv("NFS_RT_VEHICLES");
-        if (!value) return enabled = rt_shadow_requested() || rt_sun_requested();
+        if (!value) {
+            enabled = rt_shadow_requested() || rt_sun_requested() ||
+                (rt_quality_requested() && rt_bounce_enabled());
+            enabled |= rt_path_requested();
+#if NFS_GAME == NFS_GAME_MW
+            enabled |= rt_gi_requested();
+#endif
+            return enabled;
+        }
         rebuild = !strcmp(value,"rebuild");
         compare = !strcmp(value,"compare");
         probe = compare || !strcmp(value,"probe") ||
@@ -180,11 +202,49 @@ int rt_vehicles_enabled(void) {
 }
 
 id<MTLAccelerationStructure> rt_vehicles_tlas(void) { return previous ? previous->tlas : nil; }
+// Diagnostic: the guest owner of a vehicle-scene instance (one car's parts share it); UINT32_MAX past the last instance.
+uint32_t rt_vehicles_instance_owner(uint32_t instance) {
+    if (!previous || (instance+1)*sizeof(RTVMember) > previous->membership.length) return UINT32_MAX;
+    return ((const RTVMember *)previous->membership.bytes)[instance].id.owner;
+}
 id<MTLBuffer> rt_vehicles_opacity_atlas(void) { return previous ? previous->opacity_atlas : nil; }
 int rt_vehicles_has_cutouts(void) { return previous && previous->has_cutouts; }
 int rt_vehicles_has_moving_props(void) { return previous && previous->counts.admitted[RTV_PROP] != 0; }
 NSArray<id<MTLAccelerationStructure>> *rt_vehicles_blas(void) {
     return previous ? previous->descriptor.instancedAccelerationStructures : nil;
+}
+id<MTLBuffer> rt_vehicles_raycost_instances(void) { return previous ? previous->instances : nil; }
+NSArray *rt_vehicles_path_materials(void) { return previous ? previous->path_materials : nil; }
+
+typedef struct {
+    RTSceneOpacity opacity;
+    uint32_t normal, albedo;
+} RTVRaycostPrimitive;
+_Static_assert(sizeof(RTVRaycostPrimitive) == 52, "ray cost primitive layout");
+_Static_assert(sizeof(MTLAccelerationStructureUserIDInstanceDescriptor) == 68, "ray cost instance stride");
+_Static_assert(offsetof(MTLAccelerationStructureUserIDInstanceDescriptor,options) == 48,
+               "ray cost instance transform layout");
+
+static BOOL guest_range(uint32_t address, uint64_t size);
+
+static uint32_t raycost_albedo(Obj *texture) {
+    if (!texture || texture->kind != K_TEXTURE) texture = NULL;
+    const float grey[3] = {.25f,.25f,.25f};
+    if (!texture || !texture->mem[0]) return rt_bounce_pack_rgb(grey);
+    unsigned rows = is_dxt(texture->fmt) ? (texture->h+3)/4 : texture->h;
+    size_t bytes = (size_t)texture->pitch[0]*rows;
+    if (!guest_range(texture->mem[0],bytes)) return rt_bounce_pack_rgb(grey);
+    return rt_bounce_texture_average(texture->fmt,texture->w,texture->h,G+texture->mem[0],bytes);
+}
+
+static uint32_t raycost_triangle_normal(const float *xyz, const uint16_t *indices) {
+    simd_float3 p[3] = {0};
+    for (unsigned i=0; i<3; ++i) memcpy(&p[i],xyz+3*indices[i],12);
+    simd_float3 n = simd_cross(p[1]-p[0],p[2]-p[0]);
+    float length = simd_length(n);
+    n = length > 1e-10f && isfinite(length) ? n/length : (simd_float3){0,0,1};
+    float rgb[] = {.5f*n.x+.5f,.5f*n.y+.5f,.5f*n.z+.5f};
+    return rt_bounce_pack_rgb(rgb);
 }
 
 void rt_vehicles_reset(void) {
@@ -398,7 +458,7 @@ static BOOL bind_skin_vertices(RTVGeometry *g, RTVGeometryKey key, uint32_t lo, 
     return YES;
 }
 
-static RTVGeometry *geometry_for(RTVGeometryKey key) {
+static RTVGeometry *geometry_for(RTVGeometryKey key, Obj *image) {
     unsigned fast = ((key.row>>3)*2654435761u) % RTV_FAST_CACHE;
     RTVGeometry *g = fast_geometry[fast];
     if (g && !memcmp(&g->key,&key,sizeof key)) { g->used = roster_step; return g; }
@@ -419,12 +479,22 @@ static RTVGeometry *geometry_for(RTVGeometryKey key) {
         hi = MAX(hi,index);
     }
     NSUInteger vertex_bytes = (hi-lo+1)*12, index_bytes = (NSUInteger)key.indices*2;
-    NSUInteger primitive_bytes = key.opacity_width ? key.indices/3*sizeof(RTSceneOpacity) : 0;
+    NSUInteger primitive_stride = key.opacity_width ? sizeof(RTSceneOpacity) : 0;
+    BOOL raycost = rt_path_requested();
+#if NFS_GAME == NFS_GAME_MW
+    raycost |= rt_raycost_mode() != RAYCOST_OFF || rt_gi_requested();
+#endif
+    if (raycost) primitive_stride = sizeof(RTVRaycostPrimitive);
+    NSUInteger primitive_bytes = key.indices/3*primitive_stride;
     NSUInteger input_bytes = vertex_bytes+index_bytes+primitive_bytes;
     if (key.deform_owner) input_bytes += (hi-lo+1)*sizeof(RTVSkinVertex);
     if (key.morph_type[0]) input_bytes += (hi-lo+1)*8*16;
     if (used_geometry+input_bytes > geometry_limit) return nil;
     g = [RTVGeometry new];
+    if ((key.path_flags&RT_PATH_TEXTURED) && image && image->kind == K_TEXTURE && image->mem[0] && !image->usage) {
+        RenderTex *gpu = gpu_tex(image);
+        if (gpu) g->path_image = gpu->tex;
+    }
     g->positions = [mtl newBufferWithLength:vertex_bytes options:MTLResourceStorageModeShared];
     g->indices = [mtl newBufferWithLength:index_bytes options:MTLResourceStorageModeShared];
     if (!g->positions || !g->indices) return nil;
@@ -447,25 +517,33 @@ static RTVGeometry *geometry_for(RTVGeometryKey key) {
     tri.indexBuffer = g->indices;
     tri.indexType = MTLIndexTypeUInt16;
     tri.triangleCount = key.indices/3;
-    tri.opaque = !primitive_bytes || (key.opacity_state & RT_OPACITY_GLASS);
+    tri.opaque = !key.opacity_width || (key.opacity_state & RT_OPACITY_GLASS);
     g->cutout = !tri.opaque;
     tri.allowDuplicateIntersectionFunctionInvocation = NO;
     if (primitive_bytes) {
         g->primitive_data = [mtl newBufferWithLength:primitive_bytes options:MTLResourceStorageModeShared];
         if (!g->primitive_data) return nil;
-        RTSceneOpacity *opacity = g->primitive_data.contents;
+        uint8_t *data = g->primitive_data.contents;
+        uint32_t albedo = raycost ? raycost_albedo(image) : 0;
         for (unsigned i = 0; i < key.indices/3; ++i) {
             RTSceneOpacity p = {.offset=key.opacity_offset,.width=key.opacity_width,.height=key.opacity_height,
                                 .state=key.opacity_state,.reference=key.opacity_reference};
-            for (unsigned corner = 0; corner < 3; ++corner) {
+            BOOL has_uv = key.opacity_width != 0;
+            has_uv |= g->path_image != nil;
+            for (unsigned corner = 0; has_uv && corner < 3; ++corner) {
                 size_t vertex = lo+index_buffer[i*3+corner];
                 memcpy(p.uv[corner],vertices+vertex*key.stride+key.uv_offset,8);
-                if (!isfinite(p.uv[corner][0]) || !isfinite(p.uv[corner][1])) return nil;
+                if (key.opacity_width && (!isfinite(p.uv[corner][0]) || !isfinite(p.uv[corner][1]))) return nil;
             }
-            opacity[i] = p;
+            memcpy(data+i*primitive_stride,&p,sizeof p);
+            if (raycost) {
+                RTVRaycostPrimitive *primitive = (RTVRaycostPrimitive *)(data+i*primitive_stride);
+                primitive->normal = raycost_triangle_normal(xyz,index_buffer+3*i);
+                primitive->albedo = albedo;
+            }
         }
         tri.primitiveDataBuffer = g->primitive_data;
-        tri.primitiveDataStride = tri.primitiveDataElementSize = sizeof(RTSceneOpacity);
+        tri.primitiveDataStride = tri.primitiveDataElementSize = primitive_stride;
     }
     g->descriptor = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
     g->descriptor.geometryDescriptors = @[tri];
@@ -845,6 +923,22 @@ static void emit_model(RTVSnapshot *s, unsigned part, uint32_t model, const floa
             .vb_handle=vertex_handle, .ib_handle=model_key.index_buffer,
             .vb=vb?vb->resource_id:0, .ib=ib?ib->resource_id:0,
             .vg=vb?vb->buffer_generation:0, .ig=ib?ib->buffer_generation:0};
+#if NFS_GAME == NFS_GAME_MW
+        if (rt_raycost_mode() || rt_gi_requested()) key.raycost_image = resource;
+#endif
+        if (rt_path_requested()) key.raycost_image = resource;
+        if (rt_path_materials()) {
+            key.path_flags = glass ? RT_PATH_GLASS : s->part.kind == RTV_CAR ? RT_PATH_TRIM : RT_PATH_MATTE;
+            if (s->part.kind == RTV_CAR && guest_range(name,5) && !strncasecmp((const char *)G+name,"paint",5))
+                key.path_flags = RT_PATH_PAINT;
+            if (flags&1) key.path_flags |= RT_PATH_WRAP_U;
+            if (flags&2) key.path_flags |= RT_PATH_WRAP_V;
+            unsigned uv = RTV_LATER && (effect_id==5 || effect_id==25) ? 12 : 28;
+            if (stride >= uv+8 && resource) {
+                key.uv_offset = uv;
+                key.path_flags |= RT_PATH_TEXTURED;
+            }
+        }
         if ((s->palette || s->morph || effect_id==2) && !bind_deformation(s,effect_object,&key)) key.indices = 0;
         if (s->part.material != RTV_OPAQUE) {
             unsigned wrap = flags&255;
@@ -864,7 +958,7 @@ static void emit_model(RTVSnapshot *s, unsigned part, uint32_t model, const floa
             }
         }
         RTVGeometry *g = s->valid_matrix && s->part.id.lifetime && s->geometry.count<RTV_MAX_PARTS ?
-                         geometry_for(key) : nil;
+                         geometry_for(key,image) : nil;
         admit_geometry(s,g);
     }
     if (lookup && unresolved == s->counts.unresolved[s->part.kind]) {
@@ -1164,13 +1258,15 @@ static void encode_dynamic(id<MTLCommandBuffer> command, const void *bytes, size
         [e refitAccelerationStructure:g->blas descriptor:g->descriptor destination:nil
                          scratchBuffer:f->scratch scratchBufferOffset:0 options:MTLAccelerationStructureRefitOptionVertexData];
     }
-    [e useResources:(const id<MTLResource> __unsafe_unretained *)f->blas_resources.bytes
-             count:f->descriptor.instancedAccelerationStructures.count usage:MTLResourceUsageRead];
-    if (f->refit_source)
-        [e refitAccelerationStructure:f->refit_source descriptor:f->descriptor destination:f->tlas
-                         scratchBuffer:f->scratch scratchBufferOffset:0];
-    else
-        [e buildAccelerationStructure:f->tlas descriptor:f->descriptor scratchBuffer:f->scratch scratchBufferOffset:0];
+    if (f->tlas) {
+        [e useResources:(const id<MTLResource> __unsafe_unretained *)f->blas_resources.bytes
+                 count:f->descriptor.instancedAccelerationStructures.count usage:MTLResourceUsageRead];
+        if (f->refit_source)
+            [e refitAccelerationStructure:f->refit_source descriptor:f->descriptor destination:f->tlas
+                             scratchBuffer:f->scratch scratchBufferOffset:0];
+        else
+            [e buildAccelerationStructure:f->tlas descriptor:f->descriptor scratchBuffer:f->scratch scratchBufferOffset:0];
+    }
     [e endEncoding];
     uint64_t duration = log_file ? host_ticks()-start : 0;
     [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -1182,8 +1278,29 @@ static void encode_dynamic(id<MTLCommandBuffer> command, const void *bytes, size
 // A vehicle that comes into range brings some ninety part structures, and building them in one frame costs
 // several milliseconds of GPU time. Entities new to the scene therefore build a bounded number of structures
 // per frame and join it whole once all of theirs are built. An entity already in the scene never drops out:
-// its new geometry builds at once. The first scene, and one that would otherwise be empty, build at once too.
-enum { RTV_NEW_BUILDS = 12 };
+// its new geometry builds at once. Carbon's quality mode also paces the first scene over raster frames.
+typedef struct {
+    NSArray<RTVGeometry *> *geometry;
+    const RTVPart *parts;
+    NSMutableSet<NSNumber *> *chosen, *known;
+    NSMutableArray<RTVGeometry *> *builds;
+} RTVPaceSelection;
+
+static CarShadowPacePart pace_part(void *context, size_t i) {
+    const RTVPaceSelection *selection = context;
+    RTVGeometry *g = selection->geometry[i];
+    if (g->scheduled || [selection->chosen containsObject:@(g->serial)]) return CAR_SHADOW_PACE_SKIP;
+    return [selection->known containsObject:@(selection->parts[i].id.lifetime)]
+        ? CAR_SHADOW_PACE_KNOWN : CAR_SHADOW_PACE_NEW;
+}
+
+static void pace_choose(void *context, size_t i) {
+    const RTVPaceSelection *selection = context;
+    RTVGeometry *g = selection->geometry[i];
+    [selection->chosen addObject:@(g->serial)];
+    [selection->builds addObject:g];
+}
+
 static NSMutableArray<RTVGeometry *> *paced_geometry;   // own the reduced snapshot: its fields retain nothing
 static NSMutableData *paced_parts;
 static NSArray<RTVGeometry *> *pace_builds(RTVSnapshot *s) {
@@ -1193,22 +1310,13 @@ static NSArray<RTVGeometry *> *pace_builds(RTVSnapshot *s) {
     NSMutableSet<NSNumber *> *chosen = [NSMutableSet new], *known = [NSMutableSet new];
     for (RTVGeometry *g in s->geometry)
         if (!g->scheduled && ![chosen containsObject:@(g->serial)]) { [chosen addObject:@(g->serial)]; [builds addObject:g]; }
-    if (builds.count <= RTV_NEW_BUILDS || !previous || !previous->tlas) return builds;
+    if (!car_shadow_pace_needed(builds.count, previous && previous->tlas)) return builds;
     const RTVMember *members = previous->membership.bytes;
     for (NSUInteger i = 0; i < previous->membership.length/sizeof *members; ++i) [known addObject:@(members[i].id.lifetime)];
     [builds removeAllObjects];
     [chosen removeAllObjects];
-    for (int pass = 0; pass < 2; ++pass) {
-        NSUInteger budget = RTV_NEW_BUILDS;
-        for (NSUInteger i = 0; i < count; ++i) {
-            RTVGeometry *g = s->geometry[i];
-            if (g->scheduled || [chosen containsObject:@(g->serial)]) continue;
-            if (pass != ![known containsObject:@(parts[i].id.lifetime)]) continue;
-            if (pass && !budget--) break;
-            [chosen addObject:@(g->serial)];
-            [builds addObject:g];
-        }
-    }
+    RTVPaceSelection selection = {s->geometry, parts, chosen, known, builds};
+    car_shadow_pace_select(count, &selection, pace_part, pace_choose);
     NSMutableSet<NSNumber *> *held = [NSMutableSet new];
     for (NSUInteger i = 0; i < count; ++i)
         if (!s->geometry[i]->scheduled && ![chosen containsObject:@(s->geometry[i]->serial)])
@@ -1232,6 +1340,13 @@ static NSArray<RTVGeometry *> *pace_builds(RTVSnapshot *s) {
     return builds;
 }
 
+static id<MTLBuffer> build_scratch(NSUInteger length) {
+    length = MAX(length,1);
+    if (shared_scratch.length < length)
+        shared_scratch = [mtl newBufferWithLength:length options:MTLResourceStorageModePrivate];
+    return shared_scratch;
+}
+
 static RTVFrame *prepare(RTVSnapshot snapshot) {
     RTVFrame *f = [RTVFrame new];
     f->frame = pending_frame;
@@ -1240,6 +1355,28 @@ static RTVFrame *prepare(RTVSnapshot snapshot) {
     if (!snapshot.geometry.count) { memcpy(f->probes,snapshot.probes,sizeof f->probes); return f; }
     NSArray<RTVGeometry *> *builds = pace_builds(&snapshot);
     memcpy(f->probes,snapshot.probes,sizeof f->probes);
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (rt_quality_requested() && rt_sun_requested() &&
+        car_shadow_pace_first_batch(builds.count, previous && previous->tlas)) {
+        // Prime the BLAS cache in bounded batches while the game keeps raster shadows.
+        // Publish the first TLAS only when every live part can be included.
+        NSArray<RTVGeometry *> *batch = [builds subarrayWithRange:NSMakeRange(0,CAR_SHADOW_PACE_CAP)];
+        NSUInteger scratch = 0;
+        for (RTVGeometry *g in batch) scratch = MAX(scratch,g->scratch);
+        f->scratch = build_scratch(scratch);
+        if (!f->scratch) return f;
+        f->builds = batch;
+        for (unsigned kind = 0; kind < RTV_CLASSES; ++kind)
+            f->counts.admitted[kind] = f->counts.covered[kind] = 0;
+        NSMutableArray<RTVSkin *> *skins = [NSMutableArray new];
+        for (RTVSkin *skin in snapshot.skins)
+            if ([batch containsObject:skin->mesh]) [skins addObject:skin];
+        f->skins = skins;
+        f->counts.skin_updates = (unsigned)skins.count;
+        f->skin_pipeline = skin_pipeline;
+        return f;
+    }
+#endif
     NSUInteger count = snapshot.geometry.count;
     NSMutableData *membership = [NSMutableData dataWithLength:count*sizeof(RTVMember)];
     NSMutableData *poses = [NSMutableData dataWithLength:count*64];
@@ -1292,6 +1429,7 @@ static RTVFrame *prepare(RTVSnapshot snapshot) {
         memcpy(instances,previous->instances.contents,f->instances.length);
         f->descriptor.instancedAccelerationStructures = previous->descriptor.instancedAccelerationStructures;
         f->blas_resources = previous->blas_resources;
+        f->path_materials = previous->path_materials;
     } else {
         NSMutableArray *blas = [NSMutableArray new];
         NSMutableDictionary<NSNumber *, NSNumber *> *slots = [NSMutableDictionary new];
@@ -1317,9 +1455,22 @@ static RTVFrame *prepare(RTVSnapshot snapshot) {
         NSMutableData *resources = [NSMutableData dataWithLength:blas.count*sizeof(id)];
         [blas getObjects:(id __unsafe_unretained *)resources.mutableBytes range:NSMakeRange(0,blas.count)];
         f->blas_resources = resources;
+        if (rt_path_materials()) {
+            id<MTLBuffer> table = [mtl newBufferWithLength:count*sizeof(RTPathMaterial) options:MTLResourceStorageModeShared];
+            if (table) {
+                NSMutableSet *textures = [NSMutableSet new];
+                RTPathMaterial *rows = table.contents;
+                for (NSUInteger i = 0; i < count; ++i) {
+                    RTVGeometry *g = objects[i];
+                    id<MTLTexture> image = g->path_image;
+                    rows[i] = rt_path_material(image,g->key.path_flags&~RT_PATH_TEXTURED);
+                    if (image) [textures addObject:image];
+                }
+                f->path_materials = @[table,textures.allObjects];
+            }
+        }
     }
     free(objects);
-    f->builds = builds;
     for (RTVGeometry *g in builds) scratch = MAX(scratch,g->scratch);
     for (NSUInteger i = 0; i < count; ++i)
         for (unsigned col = 0; col < 4; ++col)
@@ -1331,14 +1482,13 @@ static RTVFrame *prepare(RTVSnapshot snapshot) {
     if (!force_build && same && pose_updates < 120)
         f->refit_source = previous->tlas;
     scratch = MAX(scratch, f->refit_source ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize);
-    if (shared_scratch.length < MAX(scratch,1))
-        shared_scratch = [mtl newBufferWithLength:MAX(scratch,1) options:MTLResourceStorageModePrivate];
-    f->scratch = shared_scratch;
+    f->scratch = build_scratch(scratch);
     if (!f->scratch) return f;
     // Every update and query uses the same Metal queue, including recorded
     // lists. Refit in place after the earlier frame's traversal completes.
     f->tlas = same ? previous->tlas : [mtl newAccelerationStructureWithSize:sizes.accelerationStructureSize];
     if (f->tlas) {
+        f->builds = builds;
         f->counts.refit = f->refit_source != nil;
         f->bytes = (same ? 0 : f->tlas.size)+f->instances.length+palette_bytes;
         __atomic_fetch_add(&frame_live,f->bytes,__ATOMIC_RELAXED);
@@ -1428,7 +1578,7 @@ static void build_frame(id<MTLCommandBuffer> command, BOOL precull) {
     pending_expected = nil;
     f->live_geometry = __atomic_load_n(&geometry_live,__ATOMIC_RELAXED);
     f->model_bytes = used_models;
-    if (f->counts.reused || !f->tlas) {
+    if (f->counts.reused || (!f->tlas && !f->builds.count)) {
         f->prepare_ns = capture_ns+host_ticks()-start;
         if (!f->tlas) previous = nil;
         else sample_frame(command,f,previous);
@@ -1442,7 +1592,7 @@ static void build_frame(id<MTLCommandBuffer> command, BOOL precull) {
     for (RTVGeometry *g in f->builds) g->scheduled = YES;
     for (RTVSkin *skin in f->skins) skin->mesh->last_palette = skin->pose;
     pose_updates = f->counts.refit ? pose_updates+1 : 0;
-    previous = f;
+    previous = f->tlas ? f : nil;
     sample_frame(command,f,f);
 }
 

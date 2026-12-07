@@ -1,6 +1,8 @@
 #include "game_select.h"
 // render_post.m - the X360 post passes and the mirror pass (split from render.m; shared state in render_internal.h).
 #include "render_internal.h"
+#include "rt_path.h"
+#include "render_gbuffer.h"
 #include "hdrclip.h"
 #include "lens_drops.h"
 #include "post_cuts.h"
@@ -1375,8 +1377,26 @@ float render_x360_post_view(uint32_t src, uint32_t dst, uint32_t vignette, const
     if (!view) x_scene_smoke(scene,0);
 #endif
     id<MTLTexture> original_scene=scene;
+#if NFS_GAME == NFS_GAME_MW
+    if (!view && dst && out.width == 2*RT_PATH_WIDTH && out.height == 2*RT_PATH_HEIGHT &&
+        depth_tex.width == RT_PATH_WIDTH && depth_tex.height == RT_PATH_HEIGHT && rt_path_requested()) {
+        id<MTLTexture> raster = render_primary_world_attachment();
+        id<MTLTexture> surface = render_gbuffer_for_scene(raster,depth_tex);
+        id<MTLTexture> traced = rt_path_scene(raster,depth_tex,surface);
+        if (traced) {
+            original_scene = scene = traced;
+            xr->ao_ready = 0;
+            x_scene_smoke(scene,0);
+            render_soft_smoke_late_finish(scene);
+        }
+    }
+    if (original_scene == sg->tex || view) {
+#endif
     x_contact_depth(depth_tex,p,view);
     scene=x_pre_treatment_dispatch(scene,depth_tex,depth_rt&&depth_rt->ms?(unsigned)depth_rt->ms.sampleCount:1,x_edr_processing,p,view,x_mode_generation);
+#if NFS_GAME == NFS_GAME_MW
+    }
+#endif
     if(x_contact_pair()&&xr->ao_ready)original_scene=xr->ao_original;
     // Each proof renders the complete chain on the same held input. The final
     // iteration restores ordinary On output; diagnostic work cannot set the look.

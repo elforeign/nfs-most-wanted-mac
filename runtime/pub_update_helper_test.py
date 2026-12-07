@@ -167,6 +167,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.truncated_delivered = False
         self.proof_data = None
         self.proof_fault = None
+        self.sequenced = False
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -186,16 +187,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         checksum = (digest + '  ' + name + '\n').encode()
         if mode == 'duplicate': checksum *= 2
         if mode == 'sum-oversize': checksum += b' ' * 4096
-        if self.path in (PREFIX + SUM, PREFIX + ASSET + '.manifest', PREFIX + ASSET + '.manifest.sig'):
+        sequenced = self.path in (PREFIX + ASSET + '.smanifest', PREFIX + ASSET + '.smanifest.sig')
+        if sequenced or self.path in (PREFIX + SUM, PREFIX + ASSET + '.manifest', PREFIX + ASSET + '.manifest.sig'):
+            if sequenced and not server.sequenced:
+                self.send_error(404); return
+            if sequenced and mode == 'sequence-http-error':
+                self.send_error(503); return
+            if sequenced and mode == 'sequence-missing-sig' and self.path.endswith('.sig'):
+                self.send_error(404); return
             proof_data = server.proof_data if server.proof_data is not None else data + bytes(128) if mode == 'truncated' else data
             proof_sum = ((hashlib.sha256(proof_data).hexdigest() + '  ' + ASSET + '\n').encode()
                          if server.proof_data is not None else checksum)
             raw = wire_proof(proof_data, proof_sum, 'carbon' if 'Carbon' in ASSET else 'mw')
+            if sequenced and mode != 'sequence-zero': raw += b'sequence=1\n'
             signature = sign_bytes(raw)
             if server.proof_fault == 'rewritten':
                 # Repair every manifest field while keeping the original signature.
                 raw = wire_proof(data, checksum, 'carbon' if 'Carbon' in ASSET else 'mw')
-            if server.proof_fault == 'signature': signature = b'bad signature'
+            if server.proof_fault == 'signature' or sequenced and mode == 'sequence-bad-sig':
+                signature = b'bad signature'
             if server.proof_fault == 'manifest-oversize': raw = b'x' * 4097
             if server.proof_fault == 'signature-oversize': signature = b'x' * 81
             if server.proof_fault == 'missing' and self.path.endswith('.sig'):
@@ -559,12 +569,12 @@ def review_checks(root, exe, server, data, good_data):
 def signed_admission_checks(root, exe, server, original, substitute, game='mw'):
     """Remove only signed admission; the substituted Setup still passes legacy checks."""
     source = (ROOT / 'pub_update_helper.m').read_text()
-    start = source.index('            PUMManifest proof = Authenticate(manifest, signature);')
+    start = source.index('            PUMManifest proof = Authenticate(')
     end = source.index('            Progress(@"verifying", @"Verifying the release checksum', start)
     legacy = ('            (void)Authenticate;\n            uint64_t size = 0;\n'
-              '            Download(checksum, ChecksumCap, 0);\n'
+              '            Download(checksum, ChecksumCap, 0, NO);\n'
               '            NSString *hash = ExpectedHash();\n'
-              '            NSDictionary *download = Download(asset, AssetCap, 0);\n')
+              '            NSDictionary *download = Download(asset, AssetCap, 0, NO);\n')
     bypass = build(root, game+'-unsigned-admission', (source[start:end], legacy), game=game)
     server.proof_data = original
     try:
@@ -615,7 +625,7 @@ def carbon_delivery(root):
             signed_admission_checks(root, exe, server, data, substitute, 'carbon')
             result, progress, _, requests = invoke(exe, root, server, data)
             assert result.returncode == 0 and progress['state'] == 'verified', progress
-            assert [x[0] for x in requests][:4] == [PREFIX + ASSET + '.manifest', PREFIX + ASSET + '.manifest.sig', PREFIX + SUM, PREFIX + ASSET], requests
+            assert [x[0] for x in requests] == legacy_requests(), requests
             # A MW build cannot accept the Carbon asset or fetch from its repository.
             wrong = build(root, 'wrong-product-helper')
             assert rejected(invoke(wrong, root, server, data))
@@ -623,9 +633,58 @@ def carbon_delivery(root):
             stale = build(root, 'stale-carbon-id-helper', ('@"org.nfscarbon-native.setup"', '@"org.nfsc-native.setup"'), game='carbon')
             outcome = invoke(stale, root, server, data)
             assert rejected(outcome) and 'bundle identity' in outcome[1].get('message', ''), outcome[1]
-        print('Carbon delivery: verified=1; MW helper with Carbon asset refused=1; stale Carbon Setup id refused=1; Carbon repository requests=4')
+        print('Carbon delivery: verified=1; MW helper with Carbon asset refused=1; stale Carbon Setup id refused=1; Carbon repository requests=5')
     finally:
         ASSET, SUM, PREFIX, SETUP = saved
+
+
+def legacy_requests():
+    return [PREFIX + ASSET + suffix for suffix in ('.smanifest', '.manifest', '.manifest.sig', '.sha256', '')]
+
+
+def dual_manifest_checks(root, exe, server, data):
+    global SIGNER
+    case = root / 'dual-manifest'
+    case.mkdir()
+    server.sequenced = True
+    primary = [PREFIX + ASSET + suffix for suffix in ('.smanifest', '.smanifest.sig')]
+    try:
+        for mode, detail, requests in (
+                ('sequence-http-error', 'HTTP 503', primary[:1]),
+                ('sequence-missing-sig', 'HTTP 404', primary),
+                ('sequence-bad-sig', 'signature or manifest is invalid', primary),
+                ('sequence-zero', 'no release sequence', primary)):
+            outcome = invoke(exe, case, server, data, mode)
+            assert rejected(outcome) and detail in outcome[1]['message'], outcome[:2]
+            assert [path for path, _ in outcome[3]] == requests, outcome[3]
+        good = invoke(exe, case, server, data)
+        assert good[0].returncode == 0 and good[1]['state'] == 'verified', good[:2]
+        assert [path for path, _ in good[3]] == primary + [PREFIX + SUM, PREFIX + ASSET], good[3]
+        assert (good[2] / (ASSET + '.manifest')).read_bytes().endswith(b'sequence=1\n')
+        state = case / 'update-trust/mw.state'
+        assert state.read_bytes().endswith(b'sequence=1\n')
+    finally:
+        server.sequenced = False
+    denied = invoke(exe, case, server, data, job=case / 'legacy-after-sequence')
+    assert rejected(denied) and 'Update replay' in denied[1]['message'], denied[:2]
+    assert [path for path, _ in denied[3]] == legacy_requests()[:3], denied[3]
+    assert state.read_bytes().endswith(b'sequence=1\n')
+
+    # Broken control: removing replay protection admits the same legacy proof.
+    headers = fixture_headers(case)
+    manifest_header = headers / 'pub_update_manifest.h'
+    body = manifest_header.read_text()
+    guard = 'if (proof->sequence < state->sequence)'
+    assert body.count(guard) == 1
+    manifest_header.write_text(body.replace(guard, 'if (proof->sequence && proof->sequence < state->sequence)'))
+    # Use the original delivery key so the control changes only the replay check.
+    shutil.copy2(root / 'fixture-headers/pub_update_keys.h', headers / 'pub_update_keys.h')
+    bypass = build(case, 'replay-bypass')
+    SIGNER = root / 'fixture-headers/key.pem'
+    broken = invoke(bypass, case, server, data)
+    assert broken[0].returncode == 0 and broken[1]['state'] == 'verified', broken[:2]
+    assert [path for path, _ in broken[3]] == legacy_requests(), broken[3]
+    print('Dual manifests: primary verified=1; primary errors without fallback=4; legacy after sequence refused=1, bypass accepted=1')
 
 
 def main():
@@ -660,6 +719,7 @@ def main():
         assert names == [ASSET, SUM]
         bundle_check(root, release)
         with fixture() as server:
+            dual_manifest_checks(root, exe, server, images['good'])
             signed_admission_checks(root, exe, server, images['good'], images['replacement'])
             review_checks(root, exe, server, images['version'], images['good'])
             for mode in ('good', 'redirect'):
@@ -667,7 +727,7 @@ def main():
                 assert result.returncode == 0 and progress['state'] == 'verified', result.stderr + '\n' + (job / 'helper.log').read_text()[-2000:]
                 assert progress['sha256'] == hashlib.sha256(images['good']).hexdigest()
                 assert not (job / (ASSET + '.part')).exists()
-                assert [x[0] for x in requests][:4] == [PREFIX + ASSET + '.manifest', PREFIX + ASSET + '.manifest.sig', PREFIX + SUM, PREFIX + ASSET]
+                assert [x[0] for x in requests] == legacy_requests() + (['/delivery'] if mode == 'redirect' else [])
                 assert all(r is None for _, r in requests)
             bad_modes = ('checksum', 'truncated', 'foreign', 'oversize', 'stream-oversize', 'missing',
                          'duplicate', 'sum-oversize', 'redirect-loop')
@@ -698,7 +758,7 @@ def main():
             (retry / 'progress.json').write_text('{"state":"verified"}')
             result, progress, _, requests = invoke(exe, root, server, images['good'], job=retry)
             assert result.returncode == 0 and progress['state'] == 'verified', progress
-            assert len(requests) == 4 and all(r is None for _, r in requests)
+            assert [path for path, _ in requests] == legacy_requests() and all(r is None for _, r in requests)
             # A process killed with a partial stream never publishes the DMG or a verified receipt.
             job = root / 'interrupted'
             job.mkdir(mode=0o700)

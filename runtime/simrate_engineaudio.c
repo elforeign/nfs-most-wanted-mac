@@ -6,16 +6,12 @@
 // timing: weight 0.95 ^ (dt * 60) on the old value. Passes within 2 % of 1/60 s
 // keep the stock blend.
 #include <math.h>
-#include <stdlib.h>
-#include <string.h>
 #include "host.h"
+#include "simrate_all.h"
 
 static int engineaudio_enabled(void) {
     static int enabled = -1;
-    if (enabled < 0) {
-        const char *value = getenv("NFS_SIMRATE_ENGINEAUDIO");
-        enabled = value && (!strcmp(value, "1") || !strcmp(value, "on"));
-    }
+    if (enabled < 0) enabled = simrate_fix_enabled("NFS_SIMRATE_ENGINEAUDIO");
     return enabled;
 }
 

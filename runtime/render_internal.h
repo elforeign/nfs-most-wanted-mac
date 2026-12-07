@@ -59,6 +59,7 @@ void gpt_init(void);
 void gpt_render(MTLRenderPassDescriptor *rp, const char *fmt, ...);
 void gpt_render_auto(MTLRenderPassDescriptor *rp, const char *what);
 void gpt_name(id<MTLCommandEncoder> e);
+double gpt_compute(MTLComputePassDescriptor *pass, const char *fmt, ...);
 id<MTLBlitCommandEncoder> gpt_blit(id<MTLCommandBuffer> cb, const char *fmt, ...);
 void gpt_frame(id<MTLCommandBuffer> cb, uint64_t serial);
 int gpt_split_due(void);
@@ -77,6 +78,9 @@ extern uint64_t frame_serial;                // the frame being encoded
 id<MTLTexture> render_primary_world_attachment(void);
 int in_flight(uint64_t used);
 void wait_serial(uint64_t s);
+#if NFS_GAME == NFS_GAME_PRIVATE
+void render_wait_uploads(uint64_t serial);
+#endif
 extern uint64_t done_serial;                 // the last frame whose GPU work completed
 extern pthread_mutex_t done_mu;
 extern pthread_cond_t done_cv;

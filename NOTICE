@@ -41,6 +41,11 @@ Pinned in tools/installer/deps.lock.json.
 Capstone 5.0.9 (BSD-3-Clause), NumPy 2.0.2 (BSD-3-Clause) and Pillow 11.3.0 (MIT-CMU), bundled in Setup as Python
 packages and used only to build the app. Each is under its own license, included in its package.
 
+SADIE II Database 2-1, D2 KEMAR HRIRs (https://zenodo.org/records/10886409) — Copyright 2018, University of York.
+The offline binaural export uses a locally generated subset attributed to AudioLab, University of York, under
+the Apache License, Version 2.0. The generator puts the attribution and full license next to the subset.
+See runtime/docs/sadie-d2.md and media/licenses/SADIE-II-Apache-2.0.txt.
+
 XenosRecomp (https://github.com/hedge-dev/XenosRecomp) — MIT license. Its shader translator core is included in
 tools_snapshot/xenosrecomp (constant_table.h, shader.h, shader_code.h, shader_common.h, shader_recompiler.cpp and .h,
 and the reduced pch.h; changes: shader_recompiler.cpp includes pch.h, relative constant addressing prints c[N + a0]

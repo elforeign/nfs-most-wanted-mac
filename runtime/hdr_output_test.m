@@ -140,6 +140,12 @@ static void msaa_resolve(RenderTex *rt) {
 static void blit_quad(id<MTLTexture> s,MTLRegion sr,id<MTLTexture> d,NSUInteger l,NSUInteger sl,MTLRegion dr,int linear) {
     quad_into(cmd,s,sr,d,l,sl,dr,linear);
 }
+#include "rt_path.h"
+static RenderTex pt_world,pt_display;
+static uint64_t pt_serial;
+static int pt_scaled,pt_depth_bound;
+static int pt_begin_world(void) { return 0; }
+static void pt_finish_depth(void) { if (pt_depth_bound) abort(); }
 #include "routing.inc"
 static void frame_boundary_test(void) {
 #include "frame_end.inc"
