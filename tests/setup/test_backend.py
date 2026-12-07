@@ -45,6 +45,9 @@ Per-volume checks preserve unknown sizes and refuse either full volume.
 Effective TMPDIR log: original code fails 1/1; fixed code passes 1/1, with
 two real child commands sharing one log entry independent of the caller TMPDIR.
 
+Finished child cleanup: forced EPERM at TERM and KILL failed 2/2 before the fix;
+after the fix both preserve captured output and attempt both group signals.
+
 Release-version proof: bundle test passes 1/1 with PUBLIC_VERSION 4.13.1;
 changing it to 4.13.0 fails 1/1 against the independent 4.13.1 expectations.
 
@@ -2644,6 +2647,21 @@ sys.exit(3)
             with self.assertRaises(b.Cancelled):
                 runner.run(["/usr/bin/true"])
         self.assertEqual(sent, [signal.SIGTERM])
+
+    def test_finished_child_group_eperm_preserves_success(self):
+        runner = b.Runner(self.log, dict(os.environ), self.paths.work)
+        for denied_signal in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(denied_signal=denied_signal):
+                def killpg(pid, sig):
+                    if sig == denied_signal:
+                        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+                    raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+
+                with mock.patch.object(b.os, "killpg", side_effect=killpg) as group_signal:
+                    self.assertEqual(runner.run(["/usr/bin/printf", "ok"], capture=True), "ok")
+                pid = group_signal.call_args.args[0]
+                self.assertEqual(group_signal.call_args_list,
+                                 [mock.call(pid, signal.SIGTERM), mock.call(pid, signal.SIGKILL)])
 
     # F6 (MEDIUM, install.py:231): a crash between any two install steps is recovered on the next run.
     def plant_old(self, dest, data, scenario):

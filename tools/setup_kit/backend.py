@@ -391,12 +391,15 @@ class Runner:
             if proc is not None:
                 # Held, not ignored: a Cancel landing here is delivered once the group is gone (never lost).
                 with held_cancellation():
+                    # Darwin can return EPERM for a group with only zombies. Still signal live descendants
+                    # after the direct child exits, and preserve the exit result if signaling is denied.
                     try:
                         os.killpg(proc.pid, signal.SIGTERM)
                     except ProcessLookupError:
                         pass
-                    # Stop the whole group, even if the direct child exited and
-                    # left descendants behind. These are exclusively our pids.
+                    except PermissionError:
+                        if proc.poll() is None:
+                            raise
                     try:
                         proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
@@ -405,6 +408,9 @@ class Runner:
                         os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                    except PermissionError:
+                        if proc.poll() is None:
+                            raise
                     proc.wait()
 
 

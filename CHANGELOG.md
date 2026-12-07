@@ -4,6 +4,7 @@
 
 - **Sun shadows:** fixed car sun shadows drawing ghost copies behind the car.
 - **Setup:** when Extras does not recognise car files, Setup says they match no known Carbon, ProStreet or Undercover copy.
+- **Updating:** fixed a rare update failure reported right after a successful update.
 
 ## 4.13.0
 
