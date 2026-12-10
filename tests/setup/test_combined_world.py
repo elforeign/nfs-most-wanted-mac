@@ -210,16 +210,37 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertFalse(self.cache.exists())
 
+    out_text = None
+
     def setup_check(self):
         args = SimpleNamespace(work=str(self.root / 'work'), dest=str(self.root / 'Applications'), events=True)
         prepare = c.prepare
         with mock.patch.dict(os.environ, {'NFSMW_SETUP_HOME': str(self.root / 'setup')}), \
              mock.patch.object(b, 'ROOT', self.source), \
-             mock.patch.object(c, 'prepare', side_effect=lambda *a: prepare(*a, run=self.runner)), \
-             mock.patch.object(b, 'transactional_install') as install, redirect_stdout(io.StringIO()):
+             mock.patch.object(c, 'prepare', side_effect=lambda *a, **k: prepare(*a, run=self.runner, **k)), \
+             mock.patch.object(b, 'transactional_install') as install, redirect_stdout(self.out_text or io.StringIO()):
             result = w.execute(w.select('mw', 'combined', 'check'), w.Sources(self.mw, self.carbon), args)
             install.assert_not_called()
         return result
+
+    def test_check_reports_named_steps_with_progress(self):
+        # Without step events the window shows one static line for minutes (fails on the old code).
+        def events(first):
+            self.out_text = io.StringIO()
+            self.setup_check()
+            return [json.loads(l) for l in self.out_text.getvalue().splitlines() if l.startswith('{')]
+        rows = events(True)
+        steps = [(r['id'], r['done']) for r in rows if r['ev'] == 'progress' and r['done'] < r['total']]
+        titles = [r['title'] for r in rows if r['ev'] == 'stage']
+        self.assertEqual(titles[1:], ['Building the joined world', 'Joining gameplay', 'Drawing the map',
+                                      'Verifying the world', 'Copying game files'])
+        self.assertEqual([d for _, d in steps], [0, 1, 2, 3, 4])
+        self.assertTrue(all(r['id'] == 'pc' and r['total'] == c.STEPS for r in rows if r['ev'] == 'progress' and r['done'] < r['total']))
+        self.assertEqual(rows[-1]['done'], rows[-1]['total'])
+        shutil.rmtree(self.root / 'work/stage/data/combined')
+        hit = events(False)
+        self.assertEqual([r['title'] for r in hit if r['ev'] == 'stage'][1:], ['Using the saved world'])
+        self.assertEqual(self.calls.count('c1_world.py'), 1)
 
     def test_combined_space_is_charged_before_claim(self):
         required = c.required_bytes(self.mw, self.carbon)

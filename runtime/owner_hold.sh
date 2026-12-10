@@ -4,21 +4,16 @@
                                                                      
 # Why per test and with a grace: a hold only before a 20-minute suite let it start 5 s after one play session ended;
 # the player relaunched 2.5 min later and every GPU pass in the game ran 3-5x slower for the rest of the suite.
-# The player's game is an app-bundle executable whose parent is launchd (started from Finder/Dock/open). Games that
-# tests or guarded runs start have another parent, so a suite never waits on its own launches.
-# Env: OWNER_HOLD=0 skips; OWNER_HOLD_GAME (path suffix, default /NFSMW.app/Contents/MacOS/NFSMW);
+# player_running.sh detects app executables and player markers and excludes games recorded in launcher slots.
+# Env: OWNER_HOLD=0 skips; OWNER_HOLD_GAME (fallback for PLAYER_RUNNING_GAME);
 # OWNER_HOLD_POLL (s, default 30); OWNER_HOLD_GRACE (s after the game exits, default 300).
-# Proof: owner_hold_test.py (fake orphaned game -> waits, logs; gone -> returns; --broken skips the check and fails).
+# owner_hold_test.py covers a Combined app, a launcher slot and a relaunch during the grace period.
 [ "${OWNER_HOLD:-1}" = 1 ] || exit 0
-game=${OWNER_HOLD_GAME:-/NFSMW.app/Contents/MacOS/NFSMW}
+detector=$(dirname "$0")/player_running.sh
 poll=${OWNER_HOLD_POLL:-30}; grace=${OWNER_HOLD_GRACE:-300}
 
 running() {
-    # comm holds the executable path without arguments; match the suffix literally, spaces included.
-    ps -axo ppid=,comm= | awk -v game="$game" '
-        { ppid = $1; sub(/^[ \t]*[0-9]+[ \t]+/, "") }
-        ppid == 1 && length($0) >= length(game) && substr($0, length($0) - length(game) + 1) == game { found = 1 }
-        END { exit !found }'
+    PLAYER_RUNNING_GAME="${PLAYER_RUNNING_GAME:-${OWNER_HOLD_GAME:-}}" sh "$detector" >/dev/null
 }
 
 waited=0

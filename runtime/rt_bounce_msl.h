@@ -13,10 +13,12 @@
 
 // Only facing cells can support a receiver. The floor in the coverage
 // denominator prevents a single corner with negligible weight taking over.
+// Car body normals vary across the surface, so fade the facing and depth-axis
+// thresholds that would otherwise draw hard bands through the paint.
 #define RT_BOUNCE_GATHER_MSL \
 RT_BOUNCE_GRID_MSL \
 "struct BounceReceiver { float4x4 inverse; float4 raster, eye; int4 base; float4 time; };\n" \
-"static float4 bounce_gather(float3 p,float3 n,const device BounceProbe *grid,int4 base,float now) {\n" \
+"static float4 bounce_gather(float3 p,float3 n,const device BounceProbe *grid,int4 base,float now,bool car=false) {\n" \
 " float3 local=p/bounce_step-float3(base.xyz);\n" \
 " float3 margin=min(local,float3(bounce_size-1)-local);\n" \
 " float edge=saturate(min(margin.x,min(margin.y,margin.z)));\n" \
@@ -35,32 +37,60 @@ RT_BOUNCE_GRID_MSL \
 "  if(weights[i]==0)continue;\n" \
 "  bool current=all(probe.cell.xyz==cell) && probe.cell.w==base.w;\n" \
 "  float3 delta=p-(current ? probe.position.xyz : float3(cell)*bounce_step);\n" \
-"  if(dot(delta,n)>.25f)continue;\n" \
-"  facing+=weights[i];\n" \
+"  float back=dot(delta,n);\n" \
+"  float facing_weight=weights[i];\n" \
+"  if(car) {\n" \
+"   facing_weight*=1.f-smoothstep(0.f,.5f,back); if(facing_weight<=0.f)continue;\n" \
+"  } else if(back>.25f)continue;\n" \
+"  facing+=facing_weight;\n" \
 "  if(!current)continue;\n" \
 "  float age=now-probe.position.w; if(age<0 || age>=.35f)continue;\n" \
 "  float3 dw=abs(delta)/max(dot(abs(delta),float3(1)),1e-5f);\n" \
 "  float3 rgb=0; float visibility=1;\n" \
 "  for(uint k=0;k<3;++k) {\n" \
 "   rgb+=nw[k]*float3(probe.lobes[2*k+uint(n[k]<0)].rgb.xyz);\n" \
-"   if(dw[k]<.25f)continue;\n" \
+"   if(dw[k]<(car?.20f:.25f))continue;\n" \
 "   float3 depth=float3(probe.lobes[2*k+uint(delta[k]<0)].depth.xyz);\n" \
 "   float d=abs(delta[k]); float excess=max(0.f,d-depth.x-.25f);\n" \
 "   float variance=max(0.f,depth.y-depth.x*depth.x);\n" \
 "   float moment=excess>0 ? variance/(variance+excess*excess) : 1.f;\n" \
-"   visibility=min(visibility,moment*saturate((depth.z+.55f-d)*4.f));\n" \
+"   float transmission=moment*saturate((depth.z+.55f-d)*4.f);\n" \
+"   if(car)transmission=mix(1.f,transmission,smoothstep(.20f,.30f,dw[k]));\n" \
+"   visibility=min(visibility,transmission);\n" \
 "  }\n" \
-"  float w=weights[i]*visibility*saturate((.35f-age)*20.f); support+=w; sum+=w*rgb;\n" \
+"  float w=facing_weight*visibility*saturate((.35f-age)*20.f); support+=w; sum+=w*rgb;\n" \
 " }\n" \
 " return float4(sum/max(support,1e-5f),edge*smoothstep(.12f,.45f,support/max(.45f,facing)));\n" \
 "}\n" \
+"static float4 bounce_receive(float3 p,float3 plane,float3 to_eye,\n" \
+" const device BounceProbe *grid,constant BounceReceiver &k,bool car=false) {\n" \
+" float n2=dot(plane,plane);\n" \
+" if(k.base.w==0 || !all(isfinite(p)) || !(n2>1e-16f))return 0;\n" \
+" float3 n=plane*rsqrt(n2); if(!car && dot(n,to_eye)<0)n=-n;\n" \
+" return bounce_gather(p,n,grid,k.base,k.time.x,car);\n" \
+"}\n" \
+"#if BOUNCE_CARBON\n" \
+"static float3 bounce_relative(float4 position,constant BounceReceiver &k) {\n" \
+" float2 xy=fma(position.xy,k.raster.xy,k.raster.zw);\n" \
+" // The fragment's reciprocal clip W preserves depth precision for pixel-sized tangents.\n" \
+" return (k.inverse*float4(xy,0,1)).xyz/position.w;\n" \
+"}\n" \
+"static float4 bounce_car_pixel(float4 position,float3 n,const device BounceProbe *grid,constant BounceReceiver &k) {\n" \
+" float3 relative=bounce_relative(position,k);\n" \
+" return bounce_receive(k.eye.xyz+relative,n,-relative,grid,k,true);\n" \
+"}\n" \
+"#endif\n" \
 "static float4 bounce_pixel(float4 position,const device BounceProbe *grid,constant BounceReceiver &k) {\n" \
+"#if BOUNCE_CARBON\n" \
+" float3 relative=bounce_relative(position,k);\n" \
+" float3 plane=cross(dfdx(relative),dfdy(relative));\n" \
+" return bounce_receive(k.eye.xyz+relative,plane,-relative,grid,k);\n" \
+"#else\n" \
 " float2 xy=fma(position.xy,k.raster.xy,k.raster.zw);\n" \
 " float4 h=k.inverse*float4(xy,position.z,1); float3 p=h.xyz/h.w;\n" \
-" float3 plane=cross(dfdx(p),dfdy(p)); float n2=dot(plane,plane);\n" \
-" if(k.base.w==0 || !all(isfinite(p)) || !(n2>1e-16f))return 0;\n" \
-" float3 n=plane*rsqrt(n2); if(dot(n,k.eye.xyz-p)<0)n=-n;\n" \
-" return bounce_gather(p,n,grid,k.base,k.time.x);\n" \
+" float3 plane=cross(dfdx(p),dfdy(p));\n" \
+" return bounce_receive(p,plane,k.eye.xyz-p,grid,k);\n" \
+"#endif\n" \
 "}\n"
 
 #define RT_BOUNCE_MATERIAL_MSL \

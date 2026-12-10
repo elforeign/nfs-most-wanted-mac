@@ -36,6 +36,7 @@ HARNESS = r'''
 #include GAMEPLAY_SOURCE
 
 uint8_t *G;
+int pacing_sim_hz(void) { return 60; }
 int diag_on;
 const char *game_dir = "/nonexistent";
 static uint64_t now_ns = 5000000000ull;

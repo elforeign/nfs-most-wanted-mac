@@ -129,6 +129,16 @@ void f_0056FDB0(Cpu *c) {
     f_0056FDB0_orig(c);
 }
 
+// A parked pointer can send a hover message every pass and undo pad navigation.
+void f_005B0B20_orig(Cpu *c);
+void f_005B0B20(Cpu *c) {
+    if (pad_active == 1) {
+        c->esp += 8;                       // thiscall ret 4: return address and FEPackage *
+        return;
+    }
+    f_005B0B20_orig(c);
+}
+
 // ---------------- the glyph art ----------------
 enum { A_CROSS, A_CIRCLE, A_SQUARE, A_TRIANGLE, A_L1, A_R1, A_L2, A_R2, A_R3, A_OPTIONS, A_CREATE, A_DPAD, A_DPAD_DOWN,
        A_DPAD_LEFT, A_DPAD_RIGHT, A_DPAD_LEFTRIGHT, A_RSTICK, A_RSTICK_UP, A_RSTICK_DOWN, A_LSTICK };

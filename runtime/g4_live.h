@@ -95,6 +95,17 @@ static void g4_live_dry(Cpu *c, int ramp) {
         live_saved[0][ch] = MF32(record + 4 + ch * 4);
         live_saved[1][ch] = MF32(record + 0x1C + ch * 4);
     }
+#ifdef NFS_JOC_LIVE
+    float (*object)[1 + JOC_SCENE_BED] = NULL;
+    if (atmos.enabled) {
+        bool audible = false;
+        for (unsigned ch = 0; ch < EA_DRY; ++ch)
+            audible |= live_saved[1][ch] != 0 || (ramp && live_saved[0][ch] != 0);
+        if (audible) object = atmos_voice(slot, offset, frames, pan->azimuth);
+    }
+    // EA planes C FR BR BL FL -> the five JOC speaker rows.
+    static const unsigned bed_row[EA_DRY] = {2, 1, 4, 3, 0};
+#endif
     for (unsigned i = 0; i < frames; ++i) {
         float s = MF32(samples + i * 4);
         double horizontal = 0;
@@ -106,9 +117,28 @@ static void g4_live_dry(Cpu *c, int ramp) {
         }
         double t = pan->progress + i < LIVE_RAMP ? (double)(pan->progress + i) / LIVE_RAMP : 1;
         double scale = copysign(sqrt(horizontal), s);
+#ifdef NFS_JOC_LIVE
+        double normal = 1;
+        if (object) object[i][0] = isfinite(scale) ? (float)(scale / 32768) : 0;
+        if (atmos.enabled && t < 1) {
+            double power = 0;
+            for (unsigned ch = 0; ch < EA_DRY; ++ch) {
+                double g = pan->from[ch] + (pan->target[ch] - pan->from[ch]) * t;
+                power += g * g;
+            }
+            normal = 1 / sqrt(power);
+        }
+#endif
         for (unsigned ch = 0; ch < EA_DRY; ++ch) {
             double g = pan->from[ch] + (pan->target[ch] - pan->from[ch]) * t;
-            if (g != 0) MF32(M32(0x009C2410u + ch * 4) + (offset + i) * 4) += (float)(scale * g);
+#ifdef NFS_JOC_LIVE
+            g *= normal;
+#endif
+            float sample = (float)(scale * g);
+            if (g != 0) MF32(M32(0x009C2410u + ch * 4) + (offset + i) * 4) += sample;
+#ifdef NFS_JOC_LIVE
+            if (object) object[i][1 + bed_row[ch]] = isfinite(sample) ? sample / 32768 : 0;
+#endif
         }
     }
     // The ramp returns 16 and the flat block of the same chunk starts at offset 16.
@@ -186,6 +216,10 @@ static void live_tick(void) {
 // First refill: the switch is read once, before any race voice exists.
 static void g4_live_init(void) {
     const char *mode = getenv("NFS_G4_OBJECTS");
+#ifdef NFS_JOC_LIVE
+    atmos.enabled = joc_live_requested();
+    if (atmos.enabled) mode = "on";
+#endif
     if (!mode || !*mode || !strcmp(mode, "off") || !strcmp(mode, "0")) return;
     live_mode = !strcmp(mode, "unrouted") ? LIVE_UNROUTED : LIVE_ON;
     g4_capture_active = 1;

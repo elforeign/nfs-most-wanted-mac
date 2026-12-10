@@ -116,11 +116,11 @@ int main(int argc, char **argv) {
     }
     settings_add(&s_look_contact); settings_add(&s_look_smoke); settings_init();
     Setting *rows[8];
-    int failures = settings_rows(SET_PICTURE, rows, 8) != 0;
+    int failures = settings_rows(SET_PICTURE, rows, 8) != 1;   // Contact shadows is a listed row now; its old keys stay ignored
     failures += x360_post_ssao_enabled() != (argc == 1);
     const char *mode=getenv("NFS_PARTICLES");
     failures += soft_smoke_on() != ((!(mode && *mode) || !strcmp(mode,"physical")) && argc == 1);
-    printf("retail hidden: %d failures; contact=%d smoke=%d rows=%d\n", failures,
+    printf("retail contact row: %d failures; contact=%d smoke=%d rows=%d\n", failures,
            x360_post_ssao_enabled(), soft_smoke_on(), settings_rows(SET_PICTURE, rows, 8));
     return failures;
 }

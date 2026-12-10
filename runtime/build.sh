@@ -7,7 +7,20 @@ cd "$(dirname "$0")"
 # cliprec.mm owns the AAC writer input and timed capture consumer. Its capture
 # and fold-down symbols come from the host/media archives below; build those
 # before this link (never rebuild shared archives from parallel test runners).
-FF=../third_party/ffmpeg/lib
+ffmpeg=../third_party/ffmpeg
+audio=../host/audio/build
+JOC_FLAGS=
+set --
+if [ -n "${NFS_JOC_FFMPEG:-}" ] && [ "${NFS_PUBLIC:-0}" != 1 ]; then
+    ffmpeg=$NFS_JOC_FFMPEG
+    audio=$audio/joc
+    JOC_FLAGS=-DNFS_JOC_LIVE
+    mkdir -p ../.metal-cache/mw-build
+    joc_snd=../.metal-cache/mw-build/joc_snd.c
+    "$TOOLS_PY" -I ../media/joc/underrun_guest.py ../recomp/out "$joc_snd"
+    set -- "$joc_snd"
+fi
+FF=$ffmpeg/lib
 # The build id in problem reports and the F10 menu: commit (+dirty), build time.
 # Reused artifacts keep the id/time of their actual production build.
 BUILD_ID="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)$(git diff --quiet HEAD 2>/dev/null || echo +)$(date +' %Y-%m-%d %H:%M')"
@@ -50,10 +63,11 @@ exec "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-build "${BOOT_OUT:-boot}
     -w \
     -DSAVE_TIMING_ENABLED \
     $PUB_FLAGS \
+    $JOC_FLAGS \
     $SERVER_FLAGS \
     -I ../recomp \
     -I ../recomp/out \
-    -I ../third_party/ffmpeg/include \
+    -I "$ffmpeg/include" \
     -fobjc-arc \
     -- \
     music_balance.c \
@@ -135,6 +149,7 @@ exec "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-build "${BOOT_OUT:-boot}
     dsound.c \
     audio_limiter.c \
     g4_capture.c \
+    g4_head_motion.m \
     posaudio.c \
     dinput.c \
     ws2_32.c \
@@ -250,22 +265,24 @@ exec "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-build "${BOOT_OUT:-boot}
     x360copspeech.c \
     x360nisaudio.c \
     x360_shadow_fit.cpp \
+    "$@" \
     -- \
     ../recomp/out/speed.a \
     $SERVER_LIB \
-    ../host/audio/build/libhostaudio.a \
-    ../host/audio/build/libmedia.a \
+    "$audio/libhostaudio.a" \
+    "$audio/libmedia.a" \
     ../host/shaders/build/libsmtranslate.a \
-    $FF/libavformat.a \
-    $FF/libavcodec.a \
-    $FF/libswscale.a \
-    $FF/libswresample.a \
-    $FF/libavutil.a \
+    "$FF/libavformat.a" \
+    "$FF/libavcodec.a" \
+    "$FF/libswscale.a" \
+    "$FF/libswresample.a" \
+    "$FF/libavutil.a" \
     -lc++ \
     -lz \
     -framework Accelerate \
     -framework AudioToolbox \
     -framework CoreAudio \
+    -framework CoreMotion \
     -framework CoreFoundation \
     -framework AVFoundation \
     -framework VideoToolbox \

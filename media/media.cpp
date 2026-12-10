@@ -26,6 +26,14 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#ifdef NFS_JOC_LIVE
+#include "joc/live_encoder.h"
+#include "joc/underrun_trace.h"
+extern "C" {
+#include "joc/joc_oamd.h"
+}
+#endif
+
 namespace media {
 
 static AVChannelLayout surround_layout() {
@@ -190,12 +198,18 @@ struct Ac3Spdif::Impl {
     AVPacket *pkt = av_packet_alloc();
     std::vector<float> pending;   // interleaved 6-ch
     bool eac3 = false;
+#ifdef NFS_JOC_LIVE
+    std::unique_ptr<LiveEncoder> live;
+#endif
     ~Impl() {
         avcodec_free_context(&enc);
         av_frame_free(&frame);
         av_packet_free(&pkt);
     }
     bool open(AVCodecID id, int bitrate) {
+#ifdef NFS_JOC_LIVE
+        live.reset();
+#endif
         avcodec_free_context(&enc);
         pending.clear();
         eac3 = id == AV_CODEC_ID_EAC3;
@@ -223,7 +237,32 @@ bool Ac3Spdif::open(int bitrate) { return d->open(AV_CODEC_ID_AC3, bitrate); }
 bool Ac3Spdif::open_eac3(int bitrate) { return d->open(AV_CODEC_ID_EAC3, bitrate); }
 bool Ac3Spdif::eac3() const { return d->eac3; }
 size_t Ac3Spdif::burst_bytes() const { return d->eac3 ? kEac3BurstBytes : kBurstBytes; }
-size_t Ac3Spdif::pending_frames() const { return d->pending.size() / 6; }
+size_t Ac3Spdif::pending_frames() const {
+#ifdef NFS_JOC_LIVE
+    if (d->live) return d->live->pending;
+#endif
+    return d->pending.size() / 6;
+}
+
+#ifdef NFS_JOC_LIVE
+bool Ac3Spdif::open_joc() {
+    d->live = std::make_unique<LiveEncoder>();
+    d->eac3 = true;
+    d->pending.clear();
+    avcodec_free_context(&d->enc);
+    if (d->live->codec) return true;
+    d->live.reset();
+    fprintf(stderr, "media: JOC requires the private E-AC-3 reserve encoder\n");
+    return false;
+}
+
+bool Ac3Spdif::joc() const { return bool(d->live); }
+
+void Ac3Spdif::push(const float *pcm, size_t frames, std::vector<uint8_t> &out, const JocLiveSample *scene) {
+    if (d->live) d->live->push(pcm, scene, frames, out);
+    else push(pcm, frames, out);
+}
+#endif
 
 // Pa Pb Pc Pd, then the frame's big-endian 16-bit words as little-endian samples, then zeros to the burst size.
 static size_t put_burst(uint16_t pc, uint16_t pd, const uint8_t *frame, size_t bytes, uint8_t *burst, size_t burst_bytes) {
@@ -263,6 +302,9 @@ size_t Ac3Spdif::wrap_eac3(const uint8_t *frame, size_t bytes, uint8_t *burst) {
 }
 
 void Ac3Spdif::push(const float *pcm, size_t frames, std::vector<uint8_t> &out) {
+#ifdef NFS_JOC_LIVE
+    if (d->live) { d->live->push(pcm, nullptr, frames, out); return; }
+#endif
     if (!d->enc) return;
     const size_t burst = burst_bytes();
     d->pending.insert(d->pending.end(), pcm, pcm + frames * 6);
@@ -456,6 +498,49 @@ struct FakeRx {
                  clipped = 0, nonfinite = 0;
         double sum2[6] = {0}, peak[6] = {0};
     } sec, all;
+#ifdef NFS_JOC_LIVE
+    bool check_joc = false;
+    FILE *joc_file = nullptr;
+    uint64_t eac3_frames = 0, emdf = 0, oamd = 0, exact_oamd = 0, crc_errors = 0, bad_metadata = 0;
+
+    void inspect_joc(const uint8_t *data, size_t bytes) {
+        ++eac3_frames;
+        if (joc_file) fwrite(data, 1, bytes, joc_file);
+        if (!joc_frame_crc_ok(data, bytes)) ++crc_errors;
+        JocEmdf found;
+        unsigned containers = 0, positions = 0, roundtrips = 0;
+        JocBsi bsi;
+        bool skip = false;
+        if (joc_parse_bsi(data, bytes, &bsi)) {
+            // Annex E audfrm: exponent/AHT flags, then SNR strategy and six flags.
+            JocReader flags = {data, bytes * 8, bsi.bsi_end + 8u + (bsi.blocks == 6 ? 2u : 0u), 0};
+            skip = joc_get(&flags, 1) != 0;
+        }
+        for (size_t start = skip ? bsi.bsi_end + 10 : bytes * 8;
+             joc_find_emdf(data, bytes, start, &found);) {
+            start = found.bitpos + 1;
+            // Mantissas can contain the sync pattern. Check the enclosing skip field.
+            JocReader field = {data, found.bitpos, found.bitpos - 10, 0};
+            if (!joc_get(&field, 1) || joc_get(&field, 9) != 4 + found.length) continue;
+            start = found.bitpos + 32 + found.length * 8;
+            ++containers;
+            for (int p = 0; p < found.npayloads; ++p) {
+                const auto &payload = found.payload[p];
+                if (payload.id != 11) continue;
+                ++positions;
+                JocScenePose pose[JOC_SCENE_OBJECTS];
+                uint8_t written[128];
+                if (joc_read_oamd(payload.data, payload.size, pose) &&
+                    joc_write_oamd(pose, written, sizeof written) == payload.size &&
+                    !memcmp(written, payload.data, payload.size)) ++roundtrips;
+            }
+        }
+        emdf += containers;
+        oamd += positions;
+        exact_oamd += roundtrips;
+        if (containers != 1 || positions != 1 || roundtrips != 1) ++bad_metadata;
+    }
+#endif
     static FILE *log() {
         static FILE *f = [] {
             const char *d = getenv("BOOT_DIAG");
@@ -483,6 +568,14 @@ struct FakeRx {
     }
     ~FakeRx() {
         line("close", all, (mono_ns() - t0) / 1e9);
+#ifdef NFS_JOC_LIVE
+        if (joc_file) fclose(joc_file);
+        if (check_joc) {
+            FILE *f = log();
+            fprintf(f ? f : stderr, "joc %u frames %llu emdf %llu oamd %llu exact_oamd %llu crc_errors %llu bad_metadata %llu\n",
+                    id, eac3_frames, emdf, oamd, exact_oamd, crc_errors, bad_metadata);
+        }
+#endif
         avcodec_free_context(&dec);
         av_packet_free(&pkt);
         av_frame_free(&frm);
@@ -577,6 +670,12 @@ struct FakeRx {
             }
         } else {
             for (size_t i = 8; i + 1 < bytes; i += 2) { payload.push_back(b[i + 1]); payload.push_back(b[i]); }   // s16le words
+#ifdef NFS_JOC_LIVE
+            if (check_joc && mode == OutputMode::DolbyDigitalPlus) {
+                size_t pd = (size_t)b[6] | (size_t)b[7] << 8;
+                if (pd <= payload.size()) inspect_joc(payload.data(), pd);
+            }
+#endif
             decode(payload.data(), payload.size());
         }
     }
@@ -918,6 +1017,9 @@ struct AudioOutput::Impl {
     std::atomic<size_t> carrier_offset{0};
     bool offline = false;           // open_offline: no device, render_offline() pulls
     bool fake = false;              // NFS_AUDIO_FAKE_DEVICE: drained by fake_thread at the device rate
+#ifdef NFS_JOC_LIVE
+    uint32_t trace_id = 0;          // FakeRx ID shared with the writer and DirectSound
+#endif
     std::atomic<bool> fake_run{false};
     std::thread fake_thread;
     std::unique_ptr<FakeRx> rx;     // the fake TV's receiver (fake_tv.log)
@@ -974,6 +1076,9 @@ struct AudioOutput::Impl {
     Ring<float> fq{1u << 18};       // Pcm51 / Stereo samples
     Ring<uint8_t> bq{1u << 18};     // DolbyDigital / DolbyDigitalPlus bytes (IEC 61937 as s16le stereo)
     Ac3Spdif ac3;
+#ifdef NFS_JOC_LIVE
+    bool want_joc = false;
+#endif
     TrueHdMat thd;
     std::vector<uint8_t> bursts;
 
@@ -1007,10 +1112,27 @@ struct AudioOutput::Impl {
     }
     void take_bytes(uint8_t *dst, size_t want) {
         if (!dst || !want) return;
-        std::lock_guard<std::mutex> g(lock);
-        size_t have = bq.take(dst, want);
-        memset(dst + have, 0, want - have);
-        consumed(have, want);
+#ifdef NFS_JOC_LIVE
+        uint64_t start = trace_id ? joc_trace_stamp() : 0;
+        size_t before = 0, after = 0;
+        uint64_t locked = 0, end = 0;
+#endif
+        size_t have;
+        {
+            std::lock_guard<std::mutex> g(lock);
+#ifdef NFS_JOC_LIVE
+            if (start) { locked = joc_trace_stamp(); before = bq.size(); }
+#endif
+            have = bq.take(dst, want);
+            memset(dst + have, 0, want - have);
+            consumed(have, want);
+#ifdef NFS_JOC_LIVE
+            if (start) { after = bq.size(); end = joc_trace_stamp(); }
+#endif
+        }
+#ifdef NFS_JOC_LIVE
+        JOC_AT(DRAIN, trace_id, start, end, want, have, want - have, before, after, locked - start);
+#endif
     }
     void take_floats(float *dst, size_t want) {
         if (!dst || !want) return;
@@ -1020,6 +1142,13 @@ struct AudioOutput::Impl {
         consumed(have * sizeof(float), want * sizeof(float));
     }
     bool open_encoder() {
+#ifdef NFS_JOC_LIVE
+        if (want_joc && mode == OutputMode::DolbyDigitalPlus) {
+            // A DirectSound write can contain up to 8192 samples plus a partial frame.
+            bursts.reserve(6 * Ac3Spdif::kEac3BurstBytes);
+            return rate == 48000 && ac3.open_joc();
+        }
+#endif
         return rate == 48000 && (mode == OutputMode::TrueHd ? thd.open()
                                  : mode == OutputMode::DolbyDigitalPlus ? ac3.open_eac3() : ac3.open());
     }
@@ -1208,6 +1337,17 @@ bool AudioOutput::Impl::open_fake() {
     if (passthrough) { ++g_fake_hogs; g_devices_gen.fetch_add(1, std::memory_order_relaxed); }
     last_callback = now_ns();
     rx.reset(new FakeRx(mode, rate, channels, device_name(on)));
+#ifdef NFS_JOC_LIVE
+    if (joc_trace_active()) trace_id = rx->id;
+    if (mode == OutputMode::DolbyDigitalPlus && ac3.joc()) {
+        rx->check_joc = true;
+        if (const char *dir = getenv("BOOT_DIAG")) {
+            std::string path = std::string(dir) + "/fake_joc_" + std::to_string(rx->id) + ".eac3";
+            rx->joc_file = fopen(path.c_str(), "wb");
+            if (rx->joc_file) setvbuf(rx->joc_file, nullptr, _IONBF, 0);
+        }
+    }
+#endif
     fake_run = true;
     fake_thread = std::thread([this] {
         std::vector<uint8_t> sink;
@@ -1225,7 +1365,13 @@ bool AudioOutput::Impl::open_fake() {
             callback_begin();
             if (bitstream()) take_bytes(sink.data(), sink.size());
             else take_floats((float *)sink.data(), frames * (size_t)channels);
+#ifdef NFS_JOC_LIVE
+            uint64_t rx_started = trace_id ? joc_trace_stamp() : 0;
+#endif
             rx->receive(sink.data(), sink.size());
+#ifdef NFS_JOC_LIVE
+            JOC_SPAN(RX, trace_id, rx_started, sink.size(), 0, 0, 0, 0, 0);
+#endif
         }
     });
     fprintf(stderr, "media: fake device: open %s %d Hz on \"%s\"%s\n", output_mode_name(mode), rate,
@@ -1334,6 +1480,9 @@ void AudioOutput::close() {
     d->offline = false;
     if (d->fake) {
         d->stop_fake();
+#ifdef NFS_JOC_LIVE
+        d->trace_id = 0;
+#endif
         d->rx.reset();
         if (d->passthrough) { --g_fake_hogs; g_fake_unhog_ns = mono_ns(); g_devices_gen.fetch_add(1, std::memory_order_relaxed); }
         fprintf(stderr, "media: fake device: close %s on \"%s\"\n", output_mode_name(d->mode), device_name(d->opened_on).c_str());
@@ -1350,17 +1499,62 @@ void AudioOutput::close() {
     }
 }
 
+#ifdef NFS_JOC_LIVE
+void AudioOutput::enable_joc() { d->want_joc = true; }
+bool AudioOutput::joc() const { return d->mode == OutputMode::DolbyDigitalPlus && d->ac3.joc(); }
+uint32_t AudioOutput::joc_trace_id() const { return d->trace_id; }
+
+void AudioOutput::write(const float *pcm51, size_t frames) { write(pcm51, frames, nullptr); }
+void AudioOutput::write(const float *pcm51, size_t frames, const JocLiveSample *scene) {
+    uint64_t trace_write = d->trace_id ? joc_trace_stamp() : 0;
+#else
 void AudioOutput::write(const float *pcm51, size_t frames) {
+#endif
     if (d->rx) d->rx->input(pcm51, frames);   // the fake TV compares what it decodes with this
     if (d->bitstream()) {           // Dolby Digital (Plus), TrueHD: encode outside the lock the device callback takes
         d->bursts.clear();
         int64_t started = d->diag ? now_ns() : 0;
+#ifdef NFS_JOC_LIVE
+        uint64_t push = trace_write ? joc_trace_stamp() : 0;
+        size_t pending = push ? pending_frames() : 0;
+#ifdef JOC_UNDERRUN_TEST
+        if (push) {
+            void joc_underrun_test_delay();
+            joc_underrun_test_delay();
+        }
+#endif
+#endif
         if (d->mode == OutputMode::TrueHd) d->thd.push(pcm51, frames, d->bursts);
+#ifdef NFS_JOC_LIVE
+        else d->ac3.push(pcm51, frames, d->bursts, scene);
+#else
         else d->ac3.push(pcm51, frames, d->bursts);
+#endif
         uint64_t elapsed = d->diag ? (uint64_t)(now_ns() - started) : 0;
-        std::lock_guard<std::mutex> g(d->lock);
-        if (d->diag) d->stats.encode_max_ns = std::max(d->stats.encode_max_ns, elapsed);
-        d->bq.put(d->bursts.data(), d->bursts.size());
+#ifdef NFS_JOC_LIVE
+        uint64_t pushed = push ? joc_trace_stamp() : 0;
+        size_t pending_after = push ? pending_frames() : 0;
+        uint64_t wait = push ? joc_trace_stamp() : 0, locked = 0, enqueued = 0;
+        size_t before = 0, after = 0;
+#endif
+        {
+            std::lock_guard<std::mutex> g(d->lock);
+#ifdef NFS_JOC_LIVE
+            if (wait) { locked = joc_trace_stamp(); before = d->bq.size(); }
+#endif
+            if (d->diag) d->stats.encode_max_ns = std::max(d->stats.encode_max_ns, elapsed);
+            d->bq.put(d->bursts.data(), d->bursts.size());
+#ifdef NFS_JOC_LIVE
+            if (wait) { enqueued = joc_trace_stamp(); after = d->bq.size(); }
+#endif
+        }
+#ifdef NFS_JOC_LIVE
+        uint32_t id = d->trace_id;
+        JOC_AT(WRITE, id, trace_write, push, frames, 0, 0, 0, 0, 0);
+        JOC_AT(PUSH, id, push, pushed, frames, pending, pending_after, d->bursts.size(), joc(), 0);
+        JOC_AT(RING_WAIT, id, wait, locked, 0, 0, 0, 0, 0, 0);
+        JOC_AT(ENQUEUE, id, locked, enqueued, d->bursts.size(), before, after, pending_after, frames, 0);
+#endif
         return;
     }
     std::vector<float> st;          // the downmix is built outside the lock the device callback takes
@@ -1409,6 +1603,11 @@ std::string AudioOutput::describe() const {
         return d->offline ? "Dolby TrueHD 5.1 (lossless, 24-bit, MAT in IEC 61937 at 768 kHz, offline sink)"
                           : "Dolby TrueHD 5.1 (lossless, 24-bit, MAT in IEC 61937 passthrough to the device at 768 kHz)";
     case OutputMode::DolbyDigitalPlus:
+#ifdef NFS_JOC_LIVE
+        if (joc())
+            return d->offline ? "Dolby Digital Plus JOC (E-AC-3 640 kbit/s, IEC 61937 at 192 kHz, offline sink)"
+                              : "Dolby Digital Plus JOC (E-AC-3 640 kbit/s, IEC 61937 passthrough to the device at 192 kHz)";
+#endif
         return d->offline ? "Dolby Digital Plus 5.1 (E-AC-3 1024 kbit/s, IEC 61937 at 192 kHz, offline sink)"
                           : "Dolby Digital Plus 5.1 (E-AC-3 1024 kbit/s, IEC 61937 passthrough to the device at 192 kHz)";
     default: return d->offline ? "Dolby Digital 5.1 (AC-3 640 kbit/s, IEC 61937, offline sink)"

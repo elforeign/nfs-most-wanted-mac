@@ -34,6 +34,8 @@ HARNESS = r'''
 uint8_t *G;
 enum { SELF = 0x00100000, SLOW = 0x1111, FAST = 0x2222 };
 static int mode;   // 0 fill, 1 drain
+static int sim_hz;
+int pacing_sim_hz(void) { return sim_hz; }
 // Stock OnTask: the pursuit task (+0x4C) caches the increment, the rate-1 task (+0x50)
 // adds it and clamps the meter at 0.
 void f_00443BA0_orig(Cpu *c) {
@@ -106,8 +108,9 @@ static void run_blend(int hz, int torque) {
 }
 int main(int argc, char **argv) {
     G = calloc(1, 0x01000000);
-    int hz = atoi(argv[1]), which = atoi(argv[2]);
-    if (which < 2) run_busted(hz, which); else run_blend(hz, which - 2);
+    sim_hz = atoi(argv[1]);
+    int which = atoi(argv[2]);
+    if (which < 2) run_busted(sim_hz, which); else run_blend(sim_hz, which - 2);
     return 0;
 }
 '''
@@ -123,10 +126,10 @@ def build(tmp):
     return exe
 
 
-def run(exe, hz, which, on):
+def run(exe, hz, which, setting=None):
     env = {'PATH': '/usr/bin:/bin'}
-    if on:
-        env['NFS_SIMRATE_BUSTED'] = env['NFS_SIMRATE_ENGINEAUDIO'] = '1'
+    if setting is not None:
+        env['NFS_SIMRATE_BUSTED'] = env['NFS_SIMRATE_ENGINEAUDIO'] = setting
     t, bits = subprocess.run([str(exe), str(hz), str(which)], capture_output=True, text=True, env=env,
                              check=True).stdout.split()
     return float(t), bits
@@ -146,14 +149,17 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         exe = build(Path(tmp))
         for which, label in enumerate(NAMES):
-            r = {(hz, on): run(exe, hz, which, on) for hz in (60, 120) for on in (False, True)}
-            repeat = abs(run(exe, 60, which, True)[0] - r[60, True][0])
-            ident = r[60, True] == r[60, False]
-            on = r[120, True][0] / r[60, True][0] - 1
-            off = r[120, False][0] / r[60, False][0] - 1
-            print(f'{label}: 60 Hz {r[60, False][0]:.4f} s, 120 Hz off {r[120, False][0]:.4f} s ({off:+.1%}, '
-                  f'must FAIL), 120 Hz on {r[120, True][0]:.4f} s ({on:+.2%}), 60 on == off {ident}, repeat {repeat:.2f}')
-            ok &= abs(on) <= LIMIT and abs(off) > LIMIT and ident and repeat == 0
+            r = {(hz, setting): run(exe, hz, which, setting)
+                 for hz in (60, 120) for setting in (None, '0', '1')}
+            native = r[60, '0']
+            repeat = abs(run(exe, 60, which)[0] - native[0])
+            ident = r[60, None] == r[60, '1'] == native
+            on = r[120, None][0] / native[0] - 1
+            off = r[120, '0'][0] / native[0] - 1
+            print(f'{label}: 60 Hz {native[0]:.4f} s, 120 Hz off {r[120, "0"][0]:.4f} s ({off:+.1%}, '
+                  f'must FAIL), 120 Hz default {r[120, None][0]:.4f} s ({on:+.2%}), '
+                  f'60 default == on == off {ident}, repeat {repeat:.2f}')
+            ok &= abs(on) <= LIMIT and abs(off) > LIMIT and ident and repeat == 0 and r[120, None] == r[120, '1']
     print('busted_engineaudio_test:', 'PASS' if ok else 'FAIL')
     return 0 if ok else 1
 

@@ -10,9 +10,10 @@
 #include "simrate_all.h"
 
 static int engineaudio_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) enabled = simrate_fix_enabled("NFS_SIMRATE_ENGINEAUDIO");
-    return enabled;
+    int pacing_sim_hz(void);
+    static int setting = SIMRATE_UNREAD;
+    if (setting == SIMRATE_UNREAD) setting = simrate_fix_setting("NFS_SIMRATE_ENGINEAUDIO");
+    return simrate_enabled(setting, pacing_sim_hz());
 }
 
 // Old-value weight for this pass, or 0 for the stock blend.

@@ -8,6 +8,8 @@ linear control 394.653288 lb-ft (error 14.887741, tolerance 0.0001).
 Use --linear-control to prove the off-grid torque check rejects the old path.
 Axle brake table: 56/56 within 0.01 lb-ft (max 0.004883). The
 --zero-speed-brakes control passes 14/56 (max 2453.44 lb-ft, exit 1).
+S5 road-speed cutoff throttle, original -> fixed: 1.000000 -> 0.000000
+at 291.45 km/h, through the shared MW ECU fixture.
 """
 
 import ctypes as ct
@@ -26,7 +28,7 @@ from setup_kit import car_performance, uc_attrib
 from setup_kit.car_convert import FitAttributes, hash32, read_vpak
 from setup_kit.input_paths import input_path
 from test_car_performance import FIELDS, Record, layout, ref
-from test_ps_performance import torque_hook_library
+from test_ps_performance import check_road_speed_limiter, ecu_library, torque_hook_library
 
 
 def original_vault(data):
@@ -378,6 +380,9 @@ def main(donor_only=False, linear_control=False, brake_control=False):
                     assert lib.car_performance_read(handle.fileno(), hash32(car.lower()),
                                                     hash32(donor.lower()), ct.byref(production_record)) == 0
                 production_record.source = 2
+                if car == 'AUD_S5_STK_08':
+                    limits = source.raw(uc_attrib.TUNING, uc_attrib.stock_key(source, car), 'SPEED_LIMITER')
+                    check_road_speed_limiter(ecu_library(work), lib, production_record, native, car, donor, limits)
                 matched, _ = compare(lib, source, native, row, production_record, True, verify_source=car not in siblings)
                 if matched:
                     production.append(car)

@@ -137,9 +137,11 @@ void f_006484E0(Cpu *c) {
         fprintf(stderr, "boot: sim at %d Hz%s\n", hz, source);
         if (simrate_preset_120())
             fprintf(stderr, "boot: MW 120 Hz preset: tire=%d launch=%d brake=%d busted=%d engineaudio=%d simclock=%d (replays)\n",
-                    simrate_tire_hz != 0, simrate_launch_enabled(),
-                    simrate_fix_enabled("NFS_SIMRATE_BRAKE"), simrate_fix_enabled("NFS_SIMRATE_BUSTED"),
-                    simrate_fix_enabled("NFS_SIMRATE_ENGINEAUDIO"), simrate_replay_clock_enabled());
+                    simrate_tire_hz != 0, simrate_enabled(simrate_launch_setting(), hz),
+                    simrate_enabled(simrate_fix_setting("NFS_SIMRATE_BRAKE"), hz),
+                    simrate_enabled(simrate_fix_setting("NFS_SIMRATE_BUSTED"), hz),
+                    simrate_enabled(simrate_fix_setting("NFS_SIMRATE_ENGINEAUDIO"), hz),
+                    simrate_enabled(simrate_replay_clock_setting(), hz));
     }
     MF32(c->esp + 4) = 1.0f / (float)sim_hz;
     f_006484E0_orig(c);

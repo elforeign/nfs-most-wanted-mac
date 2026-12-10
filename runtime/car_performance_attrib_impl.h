@@ -9,20 +9,21 @@ typedef struct PerformanceAllocation {
 } PerformanceAllocation;
 static PerformanceAllocation *performance_allocations;
 
-typedef struct PerformanceTorque {
-    struct PerformanceTorque *next;
+typedef struct PerformanceLayout {
+    struct PerformanceLayout *next;
     uint32_t vault, layout;
     const CarPerformance *record;
-} PerformanceTorque;
-static PerformanceTorque *performance_torques;
-static PerformanceTorque *performance_brake_curves;
+} PerformanceLayout;
+static PerformanceLayout *performance_torques;
+static PerformanceLayout *performance_brake_curves;
+static PerformanceLayout *performance_road_limiters;
 int car85_has_brake_curves;
 
-static void performance_bind_curve(PerformanceTorque **head,uint32_t vault,uint32_t layout,
+static void performance_bind_curve(PerformanceLayout **head,uint32_t vault,uint32_t layout,
                                    const CarPerformance *record) {
-    PerformanceTorque *p=malloc(sizeof *p);
+    PerformanceLayout *p=malloc(sizeof *p);
     if (!p) fail("performance curve bookkeeping");
-    *p=(PerformanceTorque){*head,vault,layout,record};
+    *p=(PerformanceLayout){*head,vault,layout,record};
     *head=p;
 }
 
@@ -47,9 +48,9 @@ static uint32_t performance_alloc(uint32_t vault, uint32_t size) {
     return p->address;
 }
 
-static void performance_release_curves(PerformanceTorque **head,uint32_t vault) {
-    for (PerformanceTorque **next=head; *next;) {
-        PerformanceTorque *p=*next;
+static void performance_release_curves(PerformanceLayout **head,uint32_t vault) {
+    for (PerformanceLayout **next=head; *next;) {
+        PerformanceLayout *p=*next;
         if (p->vault!=vault) { next=&p->next; continue; }
         *next=p->next;
         free(p);
@@ -59,6 +60,7 @@ static void performance_release_curves(PerformanceTorque **head,uint32_t vault) 
 static void performance_release(uint32_t vault) {
     performance_release_curves(&performance_torques,vault);
     performance_release_curves(&performance_brake_curves,vault);
+    performance_release_curves(&performance_road_limiters,vault);
     car85_has_brake_curves=performance_brake_curves!=NULL;
     for (PerformanceAllocation **next=&performance_allocations; *next;) {
         PerformanceAllocation *p=*next;
@@ -85,7 +87,7 @@ const CarPerformance *car85_brake_curves(uint32_t instance,uint32_t layout) {
     uint32_t collection=M32(instance+4);
     if (!collection || M32(collection+0x18)!=layout) return NULL;
     uint32_t original=performance_layout_origin(instance,layout);
-    for (PerformanceTorque *p=performance_brake_curves;p;p=p->next)
+    for (PerformanceLayout *p=performance_brake_curves;p;p=p->next)
         if (p->layout==layout || p->layout==original) return p->record;
     return NULL;
 }
@@ -96,7 +98,7 @@ void f_00672FE0(Cpu *c) {
     if (!performance_torques) { f_00672FE0_orig(c); return; }
     uint32_t engine=M32(c->esp+4), layout=M32(engine+8);
     uint32_t original=performance_layout_origin(engine,layout);
-    for (PerformanceTorque *p=performance_torques;p;p=p->next) {
+    for (PerformanceLayout *p=performance_torques;p;p=p->next) {
         if (p->layout!=layout && p->layout!=original) continue;
         float torque;
         if (car_performance_torque(p->record,G+layout,MF32(c->esp+8),&torque)) {
@@ -153,6 +155,37 @@ static void performance_link(Cpu *c, Source *owner, uint32_t ld, Addition *a,
     }
     uint32_t match=own_fit_entry(owner->ld,ld,spec.key,REFSPEC);
     M32(match+4)=copy;
+}
+
+static void performance_bind_road_limiter(uint32_t vault,uint32_t layout,
+                                         const CarPerformance *record,const char *name) {
+    if ((record->source==CAR_PERFORMANCE_PROSTREET && !strcmp(name,"DBR9")) ||
+        (record->source==CAR_PERFORMANCE_UNDERCOVER && !strcmp(name,"AUD_S5_STK_08")))
+        performance_bind_curve(&performance_road_limiters,vault,layout,record);
+}
+
+/* MW's DoECU reads GetSpeedometer, which Physics::Info::Speedometer
+ * (0066C610) caps at the onset before the ECU can apply the ramp. */
+void f_00692840(Cpu *c) {
+    if (performance_road_limiters) {
+        uint32_t engine=c->ecx, layout=M32(engine+0x14c);
+        uint32_t original=performance_layout_origin(engine+0x144,layout);
+        uint32_t vehicle=M32(engine+0x48);
+        for (PerformanceLayout *p=performance_road_limiters;p;p=p->next) {
+            if (p->layout!=layout && p->layout!=original) continue;
+            if (!layout || !vehicle || M32(vehicle)!=0x008AA828u) break;
+            if ((int32_t)M32(engine+0x84)>1 && M16(layout+0x2e)==2 && M16(layout+0x30)==4) {
+                float onset=MF32(layout+0x34)*0.44703f, width=MF32(layout+0x38)*0.44703f;
+                // IVehicle::GetAbsoluteSpeed (00688190), in m/s.
+                float excess=MF32(vehicle+0x74)-onset;
+                if (onset>0 && width>0 && excess>0)
+                    MF32(engine+0x8c)*=1.0f-fminf(excess/width,1.0f);
+            }
+            c->esp+=4;
+            return;
+        }
+    }
+    f_00692840_orig(c);
 }
 
 static int apply_performance(Cpu *c,Source *owner,uint32_t ld,uint32_t lay,Addition *a) {

@@ -216,6 +216,7 @@
 00730460    streaming.c: TrackStreamer::SwitchZones (diagnostics: needed set and pool per switch)
 007317A0    streaming.c: TrackStreamer::BlockUntilLoadingComplete (ahead: the start's look-ahead set loads behind the loading screen)
 0056FDB0    padprompts.c: FE mouse pointer draw (hidden while the controller is the active input)
+005B0B20    padprompts.c: FEngine::ProcessMouseForPackage (suppress parked-pointer hover during controller input)
 004F1EC0    x360audio.c: NFSMixMaster::CreateMainMainMap (diagnostic line: which mix map loads)
 004B57E0    x360audio.c: SFXCTL_Tunnel::SetCurrentReverbType (tunnel reverb hold + diagnostic line: tunnel reverb type and fade)
 004C5C00    x360audio.c: SFXCTL_Tunnel::UpdateIsInTunnel (tunnel reverb hold: leave vs other callers, hold expiry)
@@ -331,6 +332,7 @@
 00752B60    car85.c: LoadedCar model hashes (RideInfo model namespace)
 00678CE0    car_performance_attrib_impl.h: keep estimated top speed within the imported ECU cutoff
 00672FE0    car_performance_attrib_impl.h: source torque spline for owned engine layouts
+00692840    car_performance_attrib_impl.h: source ECU uses road speed for the DBR9 and S5
 006794E0    car_performance_attrib_impl.h: original all-car bounds preserve source rating order
 00683EB0    car_performance_attrib_impl.h: diagnostics for normalized added-car ratings
 00755800    car85.c: CarRenderInfo parts (RideInfo model namespace)

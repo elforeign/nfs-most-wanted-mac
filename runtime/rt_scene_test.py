@@ -17,6 +17,8 @@ Fixture sources rt_world.m, rt_world.h and tools_snapshot/rt_world.py.
 Beam ray-map rows: on a 1000 m sag the tap one row above a road receiver leaves
 the receiver plane's 2.5 cm lift (a false shadow) from 54.0 m with 384 rows;
 the earlier 96 rows gives 25.4 m and fails the 50 m limit.
+PT reprojection on a stationary map camera: 0/32400 wrong history pixels
+with the clip-space transform and 13601/32400 with the original round trip.
 """
 from array import array
 from pathlib import Path
@@ -226,6 +228,76 @@ def check_path_still_reader(out):
     print('PASS PT-4 still reader rejects a bright median and clipped pavement', flush=True)
 
 
+def check_path_reprojection(out):
+    source = (RT / 'rt_path.m').read_text()
+    helper = re.search(r'^static simd_float4x4 path_reprojection\(.*?^}', source, re.M | re.S)[0]
+    shader = re.search(r'^" (float4 old=.*?;)\\n"$', source, re.M)[1]
+    original = 'float4 old=k.previous*h;'
+    assert hashlib.sha256(original.encode()).hexdigest() == (
+        'b7192b3a943d9dae2519418c750a390ffc7bdb699db58aeef9dfd3fe46abb8ed')
+    assert 'f.frame.clip_to_previous = path_reprojection(projection,f.reset ? projection : last_projection);' in source
+    fixture = out / 'path-reprojection.cc'
+    fixture.write_text(r'''
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <simd/simd.h>
+using simd::float4;
+using simd::float4x4;
+
+''' + helper + r'''
+
+int main(int argc, char **) {
+    const simd_float3 eye = {260,4520,234};
+    const simd_float3 look = simd_normalize(simd_float3{.9f,.3f,-.15f});
+    const simd_float3 right = simd_normalize(simd_cross(simd_float3{0,0,1},look));
+    const simd_float3 up = simd_cross(look,right);
+    const simd_float4x4 view = {{{
+        right.x,up.x,look.x,0
+    },{
+        right.y,up.y,look.y,0
+    },{
+        right.z,up.z,look.z,0
+    },{
+        -simd_dot(right,eye),-simd_dot(up,eye),-simd_dot(look,eye),1
+    }}};
+    const float z_scale = 10000.f/9999.5f;
+    const simd_float4x4 projection = {{{1.13f,0,0,0},{0,2,0,0},{0,0,z_scale,1},{0,0,-.5f*z_scale,0}}};
+    const simd_float4x4 vp = simd_mul(projection,view);
+    const struct {
+        float4x4 previous, inverse, clip_to_previous;
+    } k = {float4x4(vp),float4x4(simd_inverse(vp)),float4x4(path_reprojection(vp,vp))};
+    simd_float4x4 shift = matrix_identity_float4x4;
+    shift.columns[3].x = .02f;
+    const float4 moved = float4x4(path_reprojection(vp,simd_mul(shift,vp)))*float4{0,0,.98f,1};
+    if (fabsf(moved.x/moved.w-.02f)*960.f>.05f) return 2;
+    unsigned misplaced = 0;
+    for (unsigned y=0;y<1080;y+=8) for (unsigned x=0;x<1920;x+=8) {
+        const float4 clip_position = {2.f*(x+.5f)/1920-1.f,1.f-2.f*(y+.5f)/1080,.98f,1.f};
+        float4 projected;
+        if (argc>1) {
+            const float4 h = k.inverse*clip_position;
+            ''' + original + r'''
+            projected = old;
+        } else {
+            ''' + shader + r'''
+            projected = old;
+        }
+        const float dx = (projected.x/projected.w-clip_position.x)*960.f;
+        const float dy = (projected.y/projected.w-clip_position.y)*540.f;
+        misplaced += fabsf(dx)>=.5f || fabsf(dy)>=.5f;
+    }
+    printf("%u/32400 stationary history lookups address the wrong pixel\n",misplaced);
+    return misplaced != 0;
+}
+''')
+    binary = out / 'path-reprojection'
+    run(['clang++', '-O2', '-std=c++17', fixture, '-o', binary])
+    fixed = run([binary]).strip()
+    broken = run([binary, 'original'], expected=1).strip()
+    print(f'PASS PT history reprojection: {fixed}. Original: {broken}.', flush=True)
+
+
 def main():
     private = ROOT / 'recomp/private_runtime'
     if not (private / 'game_rt_scene.h').exists() or not (private / 'features/rt_scene.json').exists():
@@ -235,6 +307,7 @@ def main():
     proof = []
     with tempfile.TemporaryDirectory(prefix='rt-scene-') as temp:
         out = Path(temp)
+        check_path_reprojection(out)
         check_path_hit_reader(out)
         check_path_still_reader(out)
         env = dict(os.environ, NFS_RT1='0', NFS_RT_VEHICLES='0')

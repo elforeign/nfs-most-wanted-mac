@@ -43,7 +43,7 @@ struct Setting {
     int category;                     // SET_PICTURE...
     int order;                        // position in category (ascending, ties by id); Audio Xbox 360 group: 60..90 (Reverb 65)
     const char *label;
-    const char *help;                 // one line shown under the list for the selected item
+    const char *help;                 // shown under the list for the selected item, wrapped (about two lines)
     SettingType type;
     const char *const *choices;       // toggle/choice labels (toggle default {"Off", "On"})
     const char *const *values;        // the saved / switch value of each choice (NULL: the label, lowercased)
@@ -60,6 +60,8 @@ struct Setting {
     int live_env;                     // a change is exported to `env` before `apply` runs (the code reads the switch while running)
     void (*apply)(int value);         // live change (game thread); SET_TEXT: submit on Enter; NULL for restart-only settings
     int (*get)(void);                 // the live value when it can change elsewhere (NULL: the registry's copy)
+    const char *(*needs)(void);       // NULL, or the reason this row has no effect now ("Needs ..."): the menu dims it and shows the reason above its help; it stays changeable
+    void (*export_extra)(int value);  // restart row mapped to a second switch: called at start-up with a saved non-default value, after `env` is exported
     int derived;                     // getter summarizes other rows; apply is a command, not a round-trip value
     void (*value_text)(char *buf, int n);   // SET_INFO / SET_ACTION: the value column (NULL: none)
     // ---- filled in by the registry ----

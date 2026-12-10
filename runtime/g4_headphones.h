@@ -5,6 +5,7 @@
 #include <vecLib/vDSP.h>
 #include "g4_hrir.h"
 #include "g4_acoustics.h"
+#include "g4_headtrack.h"
 
 enum {
     HEAD_OBJECTS = 12, HEAD_SLOTS = 256, HEAD_CHUNK = 256, HEAD_QUANTUM = 128,
@@ -52,7 +53,7 @@ typedef struct HeadRoom HeadRoom;
 
 typedef struct {
     FFTSetup fft;
-    HeadEntry *entries, *reflections;
+    HeadEntry *entries, *directions;
     HeadRoom *room;
     float up[HEAD_UP][RESAMPLE_TAPS], down[HEAD_UP][RESAMPLE_TAPS];
     float fractional[DELAY_PHASES + 1][DELAY_TAPS];
@@ -62,6 +63,7 @@ typedef struct {
     float bed_src[2][RESAMPLE_TAPS - 1], return_src[2][RESAMPLE_TAPS];
     uint64_t source_next, output_next, drift, switches;
     unsigned most_objects;
+    HeadTracking *tracking;
 } Headphones;
 
 static void head_fft(FFTSetup setup, const float *signal, HeadSpectrum *spectrum) {
@@ -101,29 +103,39 @@ static bool head_prepare_entry(FFTSetup fft, const HrirMesh *mesh, unsigned *fac
     return true;
 }
 
+static bool head_prepare_directions(Headphones *mix, const HrirMesh *mesh, unsigned face) {
+    HeadEntry *entries = calloc(HEAD_ROOM_AZIMUTHS * HEAD_ROOM_ELEVATIONS, sizeof *entries);
+    if (!entries) return false;
+    const double circle = 6.2831853071795864769;
+    for (unsigned el = 0; el < HEAD_ROOM_ELEVATIONS; ++el) {
+        double elevation = (el / (double)(HEAD_ROOM_ELEVATIONS - 1) - .5) * (circle / 2);
+        for (unsigned az = 0; az < HEAD_ROOM_AZIMUTHS; ++az)
+            if (!head_prepare_entry(mix->fft, mesh, &face, az * (circle / HEAD_ROOM_AZIMUTHS), elevation,
+                                    mix->fractional, &entries[el * HEAD_ROOM_AZIMUTHS + az])) {
+                free(entries);
+                return false;
+            }
+    }
+    mix->directions = entries;
+    return true;
+}
+
 static bool headphones_init(Headphones *mix, const char *path, bool early) {
     HrirMesh mesh = hrir_load(path);
     if (!mesh.face_count) return false;
     mix->entries = calloc(HEAD_BINS, sizeof *mix->entries);
     mix->fft = vDSP_create_fftsetup(HEAD_FFT_LOG2, kFFTRadix2);
-    if (early) mix->reflections = calloc(HEAD_ROOM_AZIMUTHS * HEAD_ROOM_ELEVATIONS, sizeof *mix->reflections);
-    bool valid = mix->entries && mix->fft && (!early || mix->reflections);
+    bool valid = mix->entries && mix->fft;
     head_fractional_table(mix->fractional);
     const double circle = 6.2831853071795864769;
     unsigned face = 0;
     for (unsigned bin = 0; valid && bin < HEAD_BINS; ++bin)
         valid = head_prepare_entry(mix->fft, &mesh, &face, bin * (circle / HEAD_BINS), 0,
                                    mix->fractional, &mix->entries[bin]);
-    for (unsigned el = 0; early && valid && el < HEAD_ROOM_ELEVATIONS; ++el) {
-        double elevation = (el / (double)(HEAD_ROOM_ELEVATIONS - 1) - .5) * (circle / 2);
-        for (unsigned az = 0; valid && az < HEAD_ROOM_AZIMUTHS; ++az)
-            valid = head_prepare_entry(mix->fft, &mesh, &face, az * (circle / HEAD_ROOM_AZIMUTHS),
-                                       elevation, mix->fractional, &mix->reflections[el * HEAD_ROOM_AZIMUTHS + az]);
-    }
+    if (early && valid) valid = head_prepare_directions(mix, &mesh, face);
     hrir_free(&mesh);
     if (!valid) {
         free(mix->entries);
-        free(mix->reflections);
         if (mix->fft) vDSP_destroy_fftsetup(mix->fft);
         return false;
     }
@@ -141,6 +153,17 @@ static bool headphones_init(Headphones *mix, const char *path, bool early) {
     return true;
 }
 
+static bool headphones_track(Headphones *mix, const char *path, HeadTracking *tracking) {
+    if (!mix->directions) {
+        HrirMesh mesh = hrir_load(path);
+        bool valid = mesh.face_count && head_prepare_directions(mix, &mesh, 0);
+        hrir_free(&mesh);
+        if (!valid) return false;
+    }
+    mix->tracking = tracking;
+    return true;
+}
+
 static void head_lerp(const float *a, const float *b, float weight, float *out, unsigned count) {
     vDSP_vintb(a, 1, b, 1, &weight, out, 1, count);
 }
@@ -153,21 +176,63 @@ static void head_kernel_lerp(const HeadKernel *a, const HeadKernel *b, float wei
     }
 }
 
-static void head_direction(Headphones *mix, HeadLane *lane, const HeadStem *stem, bool fresh) {
-    if (!fresh && lane->bearing == stem->bearing && lane->distance == stem->distance &&
-        lane->lateral == stem->lateral) return;
-    if (!fresh) head_kernel_lerp(&lane->from, &lane->to, (float)lane->fade / HEAD_FADE, &lane->from);
-    unsigned index = stem->bearing * HEAD_BINS;
-    const HeadEntry *a = &mix->entries[index >> 16];
-    const HeadEntry *b = &mix->entries[((index >> 16) + 1) % HEAD_BINS];
-    float weight = (index & 65535) * (1.f / 65536);
-    head_kernel_lerp(&a->kernel, &b->kernel, weight, &lane->to);
-    if (stem->distance > 0) {
-        double energy[2], gains[2];
+static void head_filter_pair(const HeadEntry *a, const HeadEntry *b, float weight, HeadKernel *out,
+                             double energy[2]) {
+    head_kernel_lerp(&a->kernel, &b->kernel, weight, out);
+    if (energy)
         for (unsigned ear = 0; ear < 2; ++ear)
             energy[ear] = a->energy[ear] + weight * (b->energy[ear] - a->energy[ear]);
-        head_near_gains(energy, stem->lateral * sin(stem->bearing * (6.2831853071795864769 / 65536)),
-                        stem->distance, gains);
+}
+
+static void head_horizontal_filter(const Headphones *mix, unsigned bearing, HeadKernel *out, double energy[2]) {
+    unsigned index = bearing * HEAD_BINS;
+    const HeadEntry *a = &mix->entries[index >> 16];
+    const HeadEntry *b = &mix->entries[((index >> 16) + 1) % HEAD_BINS];
+    head_filter_pair(a, b, (index & 65535) * (1.f / 65536), out, energy);
+}
+
+static void head_grid_row(const Headphones *mix, unsigned row, double az, HeadKernel *out, double energy[2]) {
+    unsigned low = (unsigned)az % HEAD_ROOM_AZIMUTHS, high = (low + 1) % HEAD_ROOM_AZIMUTHS;
+    const HeadEntry *entries = mix->directions + row * HEAD_ROOM_AZIMUTHS;
+    head_filter_pair(&entries[low], &entries[high], (float)(az - floor(az)), out, energy);
+}
+
+static void head_grid_filter(const Headphones *mix, double bearing, double elevation, bool detailed_horizon,
+                             HeadKernel *out, double energy[2]) {
+    double az = (bearing - 360 * floor(bearing / 360)) * (HEAD_ROOM_AZIMUTHS / 360.0);
+    double el = fmin(1, fmax(0, elevation / 3.141592653589793 + .5)) * (HEAD_ROOM_ELEVATIONS - 1);
+    unsigned low = (unsigned)el, high = low < HEAD_ROOM_ELEVATIONS - 1 ? low + 1 : low;
+    unsigned horizon = (HEAD_ROOM_ELEVATIONS - 1) / 2;
+    HeadKernel a, b;
+    double ea[2], eb[2];
+    if (detailed_horizon && low == horizon)
+        head_horizontal_filter(mix, (uint16_t)lround(bearing * (65536.0 / 360)), &a, ea);
+    else head_grid_row(mix, low, az, &a, energy ? ea : NULL);
+    if (detailed_horizon && high == horizon)
+        head_horizontal_filter(mix, (uint16_t)lround(bearing * (65536.0 / 360)), &b, eb);
+    else head_grid_row(mix, high, az, &b, energy ? eb : NULL);
+    float weight = (float)(el - low);
+    head_kernel_lerp(&a, &b, weight, out);
+    if (energy)
+        for (unsigned ear = 0; ear < 2; ++ear) energy[ear] = ea[ear] + weight * (eb[ear] - ea[ear]);
+}
+
+static void head_direction(Headphones *mix, HeadLane *lane, unsigned bearing, float distance, float lateral,
+                           bool fresh, bool turned) {
+    if (!fresh && !turned && lane->bearing == bearing && lane->distance == distance && lane->lateral == lateral) return;
+    if (!fresh) head_kernel_lerp(&lane->from, &lane->to, (float)lane->fade / HEAD_FADE, &lane->from);
+    double azimuth = bearing * (360.0 / 65536), elevation = 0, right = 0;
+    unsigned rotated_bearing = bearing;
+    if (head_tracking_rotated(mix->tracking)) {
+        head_tracking_angles(mix->tracking, &azimuth, &elevation, &right);
+        rotated_bearing = (uint16_t)lround(azimuth * (65536.0 / 360));
+    } else if (distance > 0) right = sin(bearing * (6.2831853071795864769 / 65536));
+    double energy[2], gains[2];
+    if (elevation)
+        head_grid_filter(mix, azimuth, elevation, true, &lane->to, distance > 0 ? energy : NULL);
+    else head_horizontal_filter(mix, rotated_bearing, &lane->to, distance > 0 ? energy : NULL);
+    if (distance > 0) {
+        head_near_gains(energy, lateral * right, distance, gains);
         for (unsigned ear = 0; ear < 2; ++ear) {
             const float gain = (float)gains[ear];
             vDSP_vsmul(lane->to.prefix[ear], 1, &gain, lane->to.prefix[ear], 1, HEAD_PREFIX);
@@ -176,9 +241,9 @@ static void head_direction(Headphones *mix, HeadLane *lane, const HeadStem *stem
         }
     }
     if (fresh) lane->from = lane->to;
-    lane->bearing = stem->bearing;
-    lane->distance = stem->distance;
-    lane->lateral = stem->lateral;
+    lane->bearing = bearing;
+    lane->distance = distance;
+    lane->lateral = lateral;
     lane->fade = fresh ? HEAD_FADE : 0;
 }
 
@@ -202,6 +267,15 @@ static void head_convolve(Headphones *mix, const float *history, const HeadSpect
         vDSP_vsma(z.realp + (offset + 1) / 2, 1, &scale, out + odd, 2, out + odd, 2, (count + 1 - odd) / 2);
     if (count > !odd)
         vDSP_vsma(z.imagp + offset / 2, 1, &scale, out + !odd, 2, out + !odd, 2, (count + odd) / 2);
+}
+
+static void head_filter_fade(float *out, const float *old, unsigned progress, unsigned count) {
+    unsigned fade = HEAD_FADE - progress;
+    if (fade > count) fade = count;
+    for (unsigned i = 0; i < fade; ++i) {
+        float t = (progress + i + 1) * (1.f / HEAD_FADE);
+        out[i] = old[i] + t * (out[i] - old[i]);
+    }
 }
 
 static uint64_t head_output_index(uint64_t source) {
@@ -270,7 +344,8 @@ static void head_rank(Headphones *mix) {
         if (!lane->generation) continue;
         lane->wanted = wanted[lane->slot] && incumbent[lane->slot];
         if (lane->wanted) {
-            head_direction(mix, lane, &mix->stems[lane->slot], false);
+            const HeadStem *stem = &mix->stems[lane->slot];
+            head_direction(mix, lane, stem->bearing, stem->distance, stem->lateral, false, false);
         } else if (tails && !mix->stems[lane->slot].power && lane->quiet < HEAD_FFT && lane->mix) {
             --tails;
             lane->wanted = true;
@@ -288,7 +363,7 @@ static void head_rank(Headphones *mix) {
         HeadLane *lane = &mix->lanes[free];
         const HeadStem *stem = &mix->stems[slot];
         *lane = (HeadLane){.slot = slot, .generation = stem->generation, .wanted = true};
-        head_direction(mix, lane, stem, true);
+        head_direction(mix, lane, stem->bearing, stem->distance, stem->lateral, true, false);
         ++mix->switches;
     }
 }
@@ -337,6 +412,7 @@ static void head_quantum(Headphones *mix, uint64_t frame, unsigned offset, unsig
         down[i] = (HeadPoint){(unsigned)(index + 1 - start), (unsigned)(tick % HEAD_DOWN) * HEAD_UP / HEAD_DOWN};
     }
     memset(headphones, 0, 2 * HEAD_QUANTUM * sizeof(float));
+    bool turned = mix->tracking && head_tracking_advance(mix->tracking, count);
     unsigned active = 0;
     for (unsigned j = 0; j < HEAD_OBJECTS; ++j) {
         HeadLane *lane = &mix->lanes[j];
@@ -344,6 +420,7 @@ static void head_quantum(Headphones *mix, uint64_t frame, unsigned offset, unsig
         ++active;
         HeadStem *stem = &mix->stems[lane->slot];
         bool present = stem->generation == lane->generation;
+        if (turned) head_direction(mix, lane, lane->bearing, lane->distance, lane->lateral, !lane->mix, true);
         memmove(lane->history, lane->history + count, (HEAD_FFT - count) * sizeof(float));
         const float *mono = present ? stem->mono + offset : NULL;
         float shadowed[HEAD_QUANTUM];
@@ -357,12 +434,7 @@ static void head_quantum(Headphones *mix, uint64_t frame, unsigned offset, unsig
             head_convolve(mix, lane->history, &signal, &lane->to, ear, signal_new, count);
             if (lane->fade < HEAD_FADE) {
                 head_convolve(mix, lane->history, &signal, &lane->from, ear, signal_old, count);
-                unsigned fade = HEAD_FADE - lane->fade;
-                if (fade > count) fade = count;
-                for (unsigned i = 0; i < fade; ++i) {
-                    float t = (lane->fade + i + 1) * (1.f / HEAD_FADE);
-                    signal_new[i] = signal_old[i] + t * (signal_new[i] - signal_old[i]);
-                }
+                head_filter_fade(signal_new, signal_old, lane->fade, count);
             }
             for (unsigned i = 0; i < count; ++i)
                 headphones[ear][i] += signal_new[i] * head_weight(lane, i + 1);

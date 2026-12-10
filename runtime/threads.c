@@ -15,6 +15,10 @@
 
 #include "host.h"
 #include "server_loader.h"
+#ifdef NFS_JOC_LIVE
+#include "../media/joc/underrun_trace.h"
+static uint64_t gil_held_stamp;
+#endif
 
 // ---------------- GIL ----------------
 static uint32_t cur_tid_diag(void);
@@ -34,10 +38,17 @@ volatile uint64_t gil_main_wait_since;         // host_ticks when the game threa
 volatile void *gil_main_wait_site;             // its caller (pacing, present, gil_yield, ...)
 static void gil_acquire_locked_at(void *site) {
     uint64_t t = next_ticket++;
+#ifdef NFS_JOC_LIVE
+    uint64_t trace_wait = t != serving ? joc_trace_stamp() : 0;
+#endif
     int watch = diag_on && !guest_worker && t != serving;
     if (watch) { gil_main_wait_site = site; gil_main_wait_since = host_ticks(); }
     while (t != serving) pthread_cond_wait(&gil_cv, &gm);
     held_since = host_ticks();
+#ifdef NFS_JOC_LIVE
+    gil_held_stamp = joc_trace_stamp();
+    JOC_AT(GIL_WAIT, 0, trace_wait, gil_held_stamp, cur_tid_diag(), (uintptr_t)site, guest_worker, 0, 0, 0);
+#endif
     if (diag_on) {
         my_rec.tid = cur_tid_diag();
         my_rec.th = pthread_self();
@@ -63,6 +74,13 @@ static int iowake_on(void) {
     return on;
 }
 static void gil_release_locked(void) {
+#ifdef NFS_JOC_LIVE
+    if (gil_held_stamp) {
+        uint64_t end = joc_trace_stamp();
+        if (end && end - gil_held_stamp >= joc_trace_delta(1000000))
+            JOC_AT(GIL_HOLD, 0, gil_held_stamp, end, cur_tid_diag(), guest_worker, 0, 0, 0, 0);
+    }
+#endif
     ++serving;
     pthread_cond_broadcast(&gil_cv);
     if (io_note) { io_note = 0; ++io_seq; pthread_cond_broadcast(&io_cv); }
@@ -126,6 +144,9 @@ void gil_maybe_yield(Cpu *c) {
 static void wait_change(uint64_t deadline) {
     pthread_mutex_lock(&gm);
     uint64_t seq = change_seq;
+#ifdef NFS_JOC_LIVE
+    uint64_t trace_wait = guest_worker ? joc_trace_stamp() : 0;
+#endif
     gil_release_locked();
     while (seq == change_seq) {
         if (deadline) {
@@ -144,6 +165,9 @@ static void wait_change(uint64_t deadline) {
             pthread_cond_wait(&obj_cv, &gm);
         }
     }
+#ifdef NFS_JOC_LIVE
+    JOC_SPAN(WORKER_WAIT, 0, trace_wait, cur_tid_diag(), 0, deadline, 0, 0, 0);
+#endif
     gil_acquire_locked();
     pthread_mutex_unlock(&gm);
 }
@@ -272,6 +296,9 @@ static void wait_until(int (*pred)(void *arg, uint64_t *wake), void *arg, uint64
         uint64_t now = host_ticks();
         if (wake && now >= wake) break;
         uint64_t seq = change_seq;
+#ifdef NFS_JOC_LIVE
+        uint64_t trace_wait = guest_worker ? joc_trace_stamp() : 0;
+#endif
         gil_release_locked();
         while (seq == change_seq) {
             if (wake) {
@@ -287,6 +314,9 @@ static void wait_until(int (*pred)(void *arg, uint64_t *wake), void *arg, uint64
                 pthread_cond_wait(&obj_cv, &gm);
             }
         }
+#ifdef NFS_JOC_LIVE
+        JOC_SPAN(WORKER_WAIT, 0, trace_wait, cur_tid_diag(), my_wait()->h[0], wake, 1, 0, 0);
+#endif
         gil_acquire_locked();
     }
     pthread_mutex_unlock(&gm);

@@ -42,7 +42,7 @@ enum { PATH_RADIANCE, PATH_NORMAL, PATH_MOTION, PATH_ALBEDO, PATH_SPECULAR, PATH
        PATH_HISTORY_0, PATH_HISTORY_1, PATH_GUIDE_0, PATH_GUIDE_1, PATH_TEXTURES };
 
 typedef struct {
-    simd_float4x4 inverse, view, previous;
+    simd_float4x4 inverse, view, clip_to_previous;
     simd_float4 sun, sunlight, sky, lamp_origin;
     simd_uint4 grid; // seed, held proof frame, world mask, car mask
     simd_float4 surface; // road wetness, textured materials, omit reflected cars, capture mode
@@ -58,7 +58,7 @@ static const char path_msl[] = RT_BOUNCE_MATERIAL_MSL
 NIGHT_LAMP_RADIANCE_MSL
 #endif
 "struct PathFrame {\n"
-" float4x4 inverse,view,previous;\n"
+" float4x4 inverse,view,clip_to_previous;\n"
 " float4 sun,sunlight,sky,lamp_origin;\n"
 " uint4 grid;\n"
 " float4 surface;\n"
@@ -271,13 +271,14 @@ NIGHT_LAMP_RADIANCE_MSL
 " uint material=k.surface.y ? min((v.x>>24)&7u,PT_RASTER) : 0u;\n"
 " bool glass=material==PT_GLASS;\n"
 " if(glass)d=float(v.y>>10)/4194303.f;\n"
-" float4 h=k.inverse*float4(clip,d,1); float3 x=h.xyz/h.w;\n"
+" float4 clip_position=float4(clip,d,1);\n"
+" float4 h=k.inverse*clip_position; float3 x=h.xyz/h.w;\n"
 " float3 n=float3(0,0,1),albedo=1;\n"
 " half4 stable=half4(raster.read(input_pixel).rgb,0);\n"
 " half3 indirect=0,reference_indirect=0;\n"
 " float3 spec=0; float material_roughness=1.f; uint2 ids=0;\n"
 " float3 sun=0,local=0,emission=0;\n"
-" float4 old=k.previous*h;\n"
+" float4 old=k.clip_to_previous*clip_position;\n"
 " float2 mv=0;\n"
 " bool primary=d<1.f && isfinite(d) && gb_class(v) && all(isfinite(x));\n"
 " if(primary && material!=PT_RASTER) {\n"
@@ -436,6 +437,19 @@ static unsigned held_frames;
 static uint64_t held_at_frame;
 static simd_float4x4 held_camera;
 static simd_float2 lamp_origin;
+
+// F10 rows: whether this Mac can show the ray-tracing rows (M3 or later) and the path-tracing row (also macOS 26 and the MetalFX denoiser).
+int rt_menu_ray_tracing(void) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    return device && rt_scene_supported(device) && device.supportsRaytracingFromRender;
+}
+int rt_menu_path_tracing(void) {
+    if (@available(macOS 26.0,*)) {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        return rt_menu_ray_tracing() && [MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device];
+    }
+    return 0;
+}
 
 int rt_path_requested(void) {
     static int enabled = -1;
@@ -913,6 +927,22 @@ static void path_encode(id<MTLCommandBuffer> cb,const void *bytes,size_t size,NS
     }];
 }
 
+static simd_float4x4 path_reprojection(simd_float4x4 current,simd_float4x4 previous) {
+    if (!memcmp(&current,&previous,sizeof current)) return matrix_identity_float4x4;
+    // Cancel the world translation in double precision before the GPU applies
+    // the transform. The float round trip can move a stationary sample by a texel.
+    simd_double4x4 current64, previous64;
+    for (unsigned i=0;i<4;++i) {
+        current64.columns[i] = __builtin_convertvector(current.columns[i],simd_double4);
+        previous64.columns[i] = __builtin_convertvector(previous.columns[i],simd_double4);
+    }
+    simd_double4x4 relative = simd_mul(previous64,simd_inverse(current64));
+    simd_float4x4 result;
+    for (unsigned i=0;i<4;++i)
+        result.columns[i] = __builtin_convertvector(relative.columns[i],simd_float4);
+    return result;
+}
+
 static id<MTLTexture> path_scene(id<MTLTexture> raster,id<MTLTexture> depth,id<MTLTexture> surface,
                                 uint32_t platform) {
     static uint64_t last_frame = UINT64_MAX;
@@ -944,7 +974,7 @@ static id<MTLTexture> path_scene(id<MTLTexture> raster,id<MTLTexture> depth,id<M
     if (!simd_all(isfinite(eye))) return nil;
     f.reset = last_frame+1 != frame_serial || simd_distance_squared(eye,last_eye)>36 ||
               simd_dot(direction,last_direction)<.90f;
-    f.frame.previous = f.reset ? projection : last_projection;
+    f.frame.clip_to_previous = path_reprojection(projection,f.reset ? projection : last_projection);
     f.frame.grid = (simd_uint4){(uint32_t)frame_serial,0,RT_WORLD_DIRECTIONAL_MASK,0xff};
     float wetness = 0;
 #if NFS_GAME == NFS_GAME_MW

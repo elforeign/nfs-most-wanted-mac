@@ -512,11 +512,25 @@ void rt_bounce_bind(id<MTLRenderCommandEncoder> encoder,const float fixup[2]) {
         simd_float4x4 vp;
         if (rt_scene_primary_view(&view)) {
             memcpy(&vp,view.vp,sizeof vp);
+#if NFS_GAME == NFS_GAME_PRIVATE
+            simd_double4x4 wide;
+            for (unsigned i=0;i<4;++i)
+                wide.columns[i]=__builtin_convertvector(vp.columns[i],simd_double4);
+            wide=simd_inverse(wide);
+            // The perspective eye maps to clip (0,0,z,0). Cancel its
+            // translation in double precision before taking pixel derivatives.
+            simd_double4 eye=wide.columns[2]/wide.columns[2].w;
+            for (unsigned i=0;i<4;++i)
+                receiver.inverse.columns[i]=__builtin_convertvector(
+                    wide.columns[i]-eye*wide.columns[i].w,simd_float4);
+            receiver.eye=__builtin_convertvector(eye,simd_float4);
+#else
             receiver.inverse=simd_inverse(vp);
             // The near point of the center ray differs from the eye by its
             // small near distance, enough to pick the same receiver face.
             simd_float4 near=receiver.inverse.columns[3];
             receiver.eye=near/near.w;
+#endif
             float sx=2.f/dev.viewport[2], sy=-2.f/dev.viewport[3];
             receiver.raster=(simd_float4){sx,sy,-1.f-sx*dev.viewport[0]-fixup[0],
                                               1.f-sy*dev.viewport[1]-fixup[1]};
@@ -527,6 +541,9 @@ void rt_bounce_bind(id<MTLRenderCommandEncoder> encoder,const float fixup[2]) {
     }
     [encoder setFragmentBuffer:probe_grid offset:0 atIndex:29];
     [encoder setFragmentBytes:&receiver length:sizeof receiver atIndex:30];
+#if NFS_GAME == NFS_GAME_PRIVATE
+    [encoder setVertexBytes:&receiver.inverse length:sizeof receiver.inverse atIndex:27];
+#endif
 }
 
 // The patch points below are decoded instructions or the corresponding named
@@ -550,7 +567,9 @@ static BOOL bounce_fields(NSMutableString *s,NSString *type,BOOL luma) {
     if (end.location==NSNotFound) return NO;
     NSString *fields=@"    float3 bounce_fill [[user(bounce_fill)]];\n"
                        "    float3 bounce_response [[user(bounce_response)]];\n";
-    if (luma) fields=[fields stringByAppendingString:@"    float2 bounce_luma [[user(bounce_luma)]];\n"];
+    if (luma) fields=[fields stringByAppendingString:
+        @"    float2 bounce_luma [[user(bounce_luma)]];\n"
+         "    float3 bounce_normal [[user(bounce_normal)]];\n"];
     [s insertString:fields atIndex:end.location];
     return YES;
 }
@@ -605,7 +624,8 @@ static BOOL patch_carbon_car_vertex(NSMutableString *s,uint64_t hash) {
     return insert_before(s,@"static void sm_body(",@(evaluation)) &&
         insert_after(s,@"static void sm_body(",@"constant float4 *bounce_sh_fill, ") &&
         insert_after(s,@"    sm_body(",@"bounce_sh_fill, ") &&
-        insert_after(s,@"constant SmVSAux &aux [[buffer(19)]]",@", constant float4 *bounce_sh_fill [[buffer(26)]]") &&
+        insert_after(s,@"constant SmVSAux &aux [[buffer(19)]]",
+            @", constant float4 *bounce_sh_fill [[buffer(26)]], constant float4x4 &bounce_inverse [[buffer(27)]]") &&
         insert_after(s,@"float4 psize;",@" float3 bounce_fill,bounce_response; float2 bounce_luma;") &&
         insert_before(s,slot,[NSString stringWithFormat:
             @"    float3 bn=si.v[1].xyz,bf=bounce_sh(bounce_sh_fill,bn);\n"
@@ -615,8 +635,14 @@ static BOOL patch_carbon_car_vertex(NSMutableString *s,uint64_t hash) {
             @"    float by=dot(bf,float3(.2125f,.7154f,.0721f));\n"
              "    so.bounce_luma=float2(%@,%@);\n",luma_fill,luma_response]) &&
         bounce_fields(s,@"SmVSStageOut",YES) &&
-        insert_before(s,@"    return r;\n}",@"    r.bounce_fill=so.bounce_fill; r.bounce_response=so.bounce_response;\n"
-                                             "    r.bounce_luma=so.bounce_luma;\n");
+        // c10..13 are the part's world-view-projection rows. The receiver
+        // inverse cancels the camera transform for this rigid normal direction.
+        insert_before(s,@"    return r;\n}",
+            @"    r.bounce_fill=so.bounce_fill; r.bounce_response=so.bounce_response;\n"
+             "    r.bounce_luma=so.bounce_luma;\n"
+             "    float3 n=si.v[1].xyz;\n"
+             "    float4 clip_n=float4(dot(c[10].xyz,n),dot(c[11].xyz,n),dot(c[12].xyz,n),dot(c[13].xyz,n));\n"
+             "    r.bounce_normal=(bounce_inverse*clip_n).xyz;\n");
 }
 #endif
 
@@ -690,7 +716,11 @@ static BOOL bounce_fragment_signature(NSMutableString *s) {
     if (close.location==NSNotFound) return NO;
     [s insertString:@", const device BounceProbe *bounce_grid [[buffer(29)]], constant BounceReceiver &bounce_k [[buffer(30)]]"
         atIndex:close.location];
-    const char *math="#include <metal_stdlib>\nusing namespace metal;\n" RT_BOUNCE_GATHER_MSL;
+    const char *math="#include <metal_stdlib>\nusing namespace metal;\n"
+#if NFS_GAME == NFS_GAME_PRIVATE
+        "#define BOUNCE_CARBON 1\n"
+#endif
+        RT_BOUNCE_GATHER_MSL;
     [s insertString:@(math) atIndex:0];
     return YES;
 }
@@ -712,30 +742,29 @@ static BOOL patch_bounce_fragment(NSMutableString *s,unsigned kind) {
         // Compute the receiver derivatives outside the tagged-road branch.
         if (!bounce_fields(s,@"SmPSStageIn",NO) ||
             !insert_before(s,@"    sm_body(si, so,",[sample stringByAppendingString:
-                @"    si.col[0].rgb+=c3.w*(c3.rgb*pi.bounce_response-pi.bounce_fill);\n"]) ||
+                @"    si.col[0].rgb+=c3.w*max(c3.rgb*pi.bounce_response-pi.bounce_fill,0.f);\n"]) ||
             !insert_after(s,@"static void sm_body(",@"float4 c3, ") ||
             !insert_after(s,@"    sm_body(",@"c3, ")) return NO;
         NSRange anchor=[s rangeOfString:@"// mul r18.xyz, r20, c21"];
         if (anchor.location==NSNotFound) return NO;
         NSRange line=[s lineRangeForRange:anchor];
         line=[s lineRangeForRange:NSMakeRange(NSMaxRange(line),0)];
-        [s insertString:@"        r18.rgb=mix(r18.rgb,c3.rgb,c3.w);\n" atIndex:NSMaxRange(line)];
+        [s insertString:@"        r18.rgb+=c3.w*max(c3.rgb-r18.rgb,0.f);\n" atIndex:NSMaxRange(line)];
         return YES;
     }
     if (kind==RT_BOUNCE_CAR) {
         if (!bounce_fields(s,@"SmPSStageIn",YES)) return NO;
-        return insert_before(s,@"    sm_body(si, so,",[sample stringByAppendingString:
-            @"    si.col[0].rgb+=c3.w*(c3.rgb*pi.bounce_response-pi.bounce_fill);\n"
-             "    si.col[1].w+=c3.w*(dot(c3.rgb,float3(.2125f,.7154f,.0721f))*pi.bounce_luma.y-pi.bounce_luma.x);\n"]);
+        return insert_before(s,@"    sm_body(si, so,",
+            @"    float4 c3=bounce_car_pixel(pi.pos,pi.bounce_normal,bounce_grid,bounce_k);\n"
+             "    si.col[0].rgb+=c3.w*max(c3.rgb*pi.bounce_response-pi.bounce_fill,0.f);\n"
+             "    si.col[1].w+=c3.w*max(dot(c3.rgb,float3(.2125f,.7154f,.0721f))*pi.bounce_luma.y-pi.bounce_luma.x,0.f);\n");
     }
 #endif
-    NSString *light = @"    si.col[0].rgb+=c3.w*(c3.rgb*pi.bounce_response-pi.bounce_fill);\n";
+    // Black probe misses carry no sky irradiance or baked lamp lighting.
+    NSString *light = @"    si.col[0].rgb+=c3.w*max(c3.rgb*pi.bounce_response-pi.bounce_fill,0.f);\n";
 #if NFS_GAME == NFS_GAME_MW
-    if (kind==RT_BOUNCE_WORLD) {
-        // The probe traces local bounce hits. Its black misses carry no sky
-        // irradiance, so retain the forward ambient wherever it is brighter.
-        light = @"    si.col[0].rgb+=c3.w*max(c3.rgb*pi.bounce_response-pi.bounce_fill,0.f);\n";
-    }
+    if (kind!=RT_BOUNCE_WORLD)
+        light = @"    si.col[0].rgb+=c3.w*(c3.rgb*pi.bounce_response-pi.bounce_fill);\n";
 #endif
     if (!bounce_fields(s,@"SmPSStageIn",NO)) return NO;
     return insert_before(s,@"    sm_body(si, so,",[sample stringByAppendingString:light]);

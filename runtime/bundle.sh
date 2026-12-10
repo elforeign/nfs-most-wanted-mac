@@ -158,6 +158,9 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+if [ "$GAME" = mw ]; then
+    plutil -insert NSMotionUsageDescription -string "Use headphone motion to keep racing sounds aligned with the view as you turn your head." "$APP/Contents/Info.plist"
+fi
 if [ -n "$INSTANCE_ID" ]; then
     plutil -insert NFSInstanceID -string "$INSTANCE_ID" "$APP/Contents/Info.plist"
     plutil -insert NFSProfile -string Combined "$APP/Contents/Info.plist"

@@ -178,6 +178,7 @@ for s in data["sources"]:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     shutil.copy(base(s), dest)
 PY
+    "$PYTHON" -I "$OUT/public/tools/setup_kit/check_setup_licenses.py" "$APP/Contents/Resources" "$OUT/public"
     # Build from exactly the reviewed source payload and unchanged pinned tarball.
     # No development outputs or game inputs enter the independent library set.
     mkdir -p "$OUT/public/third_party/dl"

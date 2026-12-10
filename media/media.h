@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+struct JocLiveSample;
+
 namespace media {
 
 // Channel order used everywhere here (and by the game's Snd engine in mode 3): FL FR FC LFE BL BR.
@@ -71,6 +73,11 @@ class Ac3Spdif {
     bool open(int bitrate = 640000);                 // AC-3
     bool open_eac3(int bitrate = kEac3BitRate);      // E-AC-3
     bool eac3() const;
+#ifdef NFS_JOC_LIVE
+    bool open_joc();
+    bool joc() const;
+    void push(const float *pcm, size_t frames, std::vector<uint8_t> &out, const JocLiveSample *scene);
+#endif
     size_t burst_bytes() const;                      // kBurstBytes or kEac3BurstBytes
     size_t pending_frames() const;                   // pushed but not yet in a burst (< 1536)
     // Feed interleaved 6-channel float (FL FR FC LFE BL BR) at 48 kHz; complete bursts are appended to out.
@@ -147,6 +154,12 @@ class AudioOutput {
     void close();
     // Interleaved 6-channel float input at the open rate (mode conversion happens here).
     void write(const float *pcm51, size_t frames);
+#ifdef NFS_JOC_LIVE
+    void write(const float *pcm51, size_t frames, const JocLiveSample *scene);
+    void enable_joc();
+    bool joc() const;
+    uint32_t joc_trace_id() const;
+#endif
     size_t queued_frames() const;
     int minimum_queue_frames() const;   // PCM: current two device periods plus safety offset; atomic input-rate frames
     // Cumulative BOOT_DIAG byte/callback totals, queue depth now, and shortage callbacks since the previous read.

@@ -2,10 +2,11 @@
 """bundle.sh --boot/--game selection: each game's app holds the chosen executable, guide and plist texts.
 
 Number: count of wrong facts across the cases (executable Mach-O UUID against the file given, guide SHA-256 against the
-game's guide, copyright line names the game, unknown --game exits 2). Correct script: 0. Broken control (a bundle.sh
-copy that ignores --boot/--game): 4 wrong facts (Carbon executable, guide, copyright, unknown game accepted).
+game's guide, copyright, motion usage description, unknown --game exits 2). Correct script: 0. Broken control (a
+bundle.sh copy that ignores --boot/--game): 5 wrong facts (Carbon executable, guide, copyright, motion key, unknown game).
 Needs the built runtime/boot and recomp/out/carbon/boot_carbon next to this checkout (exit 3 without them)."""
 import hashlib, os, subprocess, sys, tempfile
+import plistlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MW = os.path.join(HERE, "boot")
@@ -43,8 +44,14 @@ def wrong_facts(script):
                 bad.append(game + " executable")
             if sha(os.path.join(app, "Resources", "Guide.md")) != sha(os.path.join(HERE, "docs", guide)):
                 bad.append(game + " guide")
-            if title not in open(os.path.join(app, "Info.plist")).read():
+            with open(os.path.join(app, "Info.plist"), "rb") as f:
+                info = plistlib.load(f)
+            if title not in info.get("NSHumanReadableCopyright", ""):
                 bad.append(game + " copyright")
+            motion = info.get("NSMotionUsageDescription")
+            should_have_motion = game == "mw"
+            if bool(isinstance(motion, str) and motion.strip()) != should_have_motion:
+                bad.append(game + " motion usage description")
         r = build(script, t, "--game", "bogus")
         if r.returncode != 2:
             bad.append("unknown game exit %d" % r.returncode)

@@ -1491,6 +1491,7 @@ void f_006794E0_orig(Cpu *c);
 void f_00683EB0_orig(Cpu *c);
 void f_00678CE0_orig(Cpu *c);
 void f_00672FE0_orig(Cpu *c);
+void f_00692840_orig(Cpu *c);
 #include "car_performance_attrib_impl.h"
 
 static void append_collection_as(Cpu *c, Source *s, uint32_t layout_size, int vehicle, Addition *a,
@@ -1507,8 +1508,10 @@ static void append_collection_as(Cpu *c, Source *s, uint32_t layout_size, int ve
     uint32_t lay=performance_layout ? performance_alloc(vault,layout_size) : gmalloc(layout_size);
     memcpy(G + ld, G + src, bytes);
     memcpy(G + lay, performance_layout ? performance_layout : G + M32(src + 0x1C), layout_size);
-    if (performance_layout && cls==car_performance_links[CAR_PERFORMANCE_ENGINE_LINK].key)
+    if (performance_layout && cls==car_performance_links[CAR_PERFORMANCE_ENGINE_LINK].key) {
         performance_bind_torque(vault,lay,&a->performance);
+        performance_bind_road_limiter(vault,lay,&a->performance,a->name);
+    }
     if (performance_layout && cls==car_performance_links[CAR_PERFORMANCE_BRAKES_LINK].key)
         performance_bind_brakes(vault,lay,&a->performance);
     M32(ld) = key; M32(ld + 0x1C) = lay;

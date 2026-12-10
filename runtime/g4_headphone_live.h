@@ -3,6 +3,8 @@
 
 _Static_assert(MAX_FRAMES == HEAD_CHUNK && MAX_SLOTS == HEAD_SLOTS, "Snd block limits");
 static Headphones *headphones;
+static HeadPose headphone_pose;
+static HeadTracking headphone_tracking = {.feed = &headphone_pose, .rotation = {.w = 1}, .target = {.w = 1}};
 static bool headphone_ready, headphone_active, headphone_diagnostics;
 static unsigned headphone_frames;
 static uint64_t headphone_epoch, headphone_last, headphone_live_frames, headphone_last_report;
@@ -58,6 +60,14 @@ static void headphone_init(void) {
         }
         mix->room = room;
         headphones = mix;
+        const char *tracking = getenv("NFS_G4_HEADTRACK");
+        if (tracking && !strcmp(tracking, "1")) {
+            const char *reason = g4_head_motion_prepare();
+            if (!reason && !headphones_track(mix, path, &headphone_tracking))
+                reason = "could not prepare directional filters";
+            if (reason) diag_event("g4 head tracking: %s, using camera-relative audio", reason);
+            else g4_head_motion_start(&headphone_pose);
+        }
         const char *capture = diag_on ? getenv("BOOT_DIAG_G4_CAPTURE") : NULL;
         headphone_diagnostics = headphone_file || (capture && !strcmp(capture, "timing"));
         if (headphone_diagnostics) atexit(headphone_report);
@@ -182,7 +192,8 @@ static void headphone_render(unsigned frames) {
         uint64_t sample = head_output_index(frame);
         unsigned count = (unsigned)((sample + HEAD_QUANTUM) * HEAD_DOWN / HEAD_UP - frame);
         if (count > frames - offset) count = frames - offset;
-        float bed[2][HEAD_QUANTUM], stereo[2][HEAD_QUANTUM];
+        // Keep DSP buffer alignment independent of the caller's stack layout.
+        _Alignas(32) float bed[2][HEAD_QUANTUM], stereo[2][HEAD_QUANTUM];
         for (unsigned i = 0; i < count; ++i) {
             unsigned k = offset + i;
             bed[0][i] = (planes[4][k] + fold * (planes[0][k] + planes[3][k])) * pcm_scale;

@@ -4,7 +4,7 @@ Part 1 replays the burnout start (Burnout::Update 0069EB75..0069EBE3) on the
 recorded first rear-slip samples past 0.5 m/s, M3 GTR race 15.1.1:
 60 Hz 0.254 -> 0.686, 120 Hz 0.186 -> 1.935. k at 120 must be within 1 % of 60.
 Stock (NFS_SIMRATE_LAUNCH off): 0.6947 vs 0.6590, 5.1 % apart, FAIL;
-switch on: 0.6947 vs 0.7000, 0.8 %, pass; 60 Hz identical with the switch on.
+default at 120 Hz: 0.6947 vs 0.7000, 0.8 %, pass; 60 Hz identical in all settings.
 
 Part 2 reads pinned launch traces (7 delays per arm, GO to GO+1.2 s): mean time
 GO -> 10 m/s, 120 vs 60, within max(1 %, 8.3 ms). Broken control, 120 Hz with
@@ -80,10 +80,10 @@ int main(int argc, char **argv) {
 '''
 
 
-def burnout_k(exe, hz, on):
+def burnout_k(exe, hz, setting):
     env = {'PATH': '/usr/bin:/bin'}
-    if on:
-        env['NFS_SIMRATE_LAUNCH'] = '1'
+    if setting is not None:
+        env['NFS_SIMRATE_LAUNCH'] = setting
     out = subprocess.run([str(exe), str(hz), *map(str, SLIPS[hz])], capture_output=True, text=True,
                          env=env, check=True).stdout.split()
     return int(out[0]), float(out[1])
@@ -96,16 +96,17 @@ def part1(source):
         exe = tmp / 'burnout'
         subprocess.run(['clang', '-std=c11', '-O1', '-Werror', '-I', str(RT), '-I', str(RT.parent / 'recomp'),
                         str(tmp / 'harness.c'), str(source), '-o', str(exe)], check=True)
-        results = {(hz, on): burnout_k(exe, hz, on) for hz in SLIPS for on in (False, True)}
+        results = {(hz, setting): burnout_k(exe, hz, setting)
+                   for hz in SLIPS for setting in ('0', None, '1')}
     ok = True
-    for on in (False, True):
-        (c60, k60), (c120, k120) = results[60, on], results[120, on]
+    for setting, label in (('0', 'off'), (None, 'default'), ('1', 'on')):
+        (c60, k60), (c120, k120) = results[60, setting], results[120, setting]
         diff = abs(k120 / k60 - 1)
         verdict = 'pass' if diff <= .01 else 'FAIL'
-        print(f'part 1 switch {"on " if on else "off"}: k 60 {k60:.4f} (count {c60}) 120 {k120:.4f} '
+        print(f'part 1 {label}: k 60 {k60:.4f} (count {c60}) 120 {k120:.4f} '
               f'(count {c120}) {diff:.1%} (limit 1 %) {verdict}')
-        if on:
-            ok &= diff <= .01 and results[60, True] == results[60, False] and c120 == results[120, False][0]
+        if setting != '0':
+            ok &= diff <= .01 and results[60, setting] == results[60, '0'] and c120 == results[120, '0'][0]
         else:
             ok &= diff > .01   # the stock sample must show the gap this check exists for
     return ok

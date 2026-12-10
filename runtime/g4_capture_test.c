@@ -1,13 +1,37 @@
 // Offline execution of the translated MW refill, mixer, gain ramp and PCM
 // converter. The two fixture DSP chains supply fixed buffers at the game ABI.
 #include "g4_capture.c"
+#ifdef NFS_JOC_LIVE
+// This isolated guest fixture has no DirectSound device or diagnostic session.
+uint32_t joc_snd_output(void) { return 0; }
+uint64_t joc_trace_stamp(void) { return 0; }
+void joc_trace_emit(JocTraceEvent event, uint32_t output, uint64_t start, uint64_t end,
+                    uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {}
+#endif
 #include "g4_test_guest.inc"
 
 uint8_t *G;
 const char *diag_dir;
 int diag_on;
-void diag_event(const char *fmt, ...) { (void)fmt; }
+static unsigned motion_checks, motion_starts, motion_fallbacks;
+static HeadPose *motion_fixture;
+
+void diag_event(const char *fmt, ...) {
+    if (!strncmp(fmt, "g4 head tracking:", sizeof "g4 head tracking:" - 1)) ++motion_fallbacks;
+}
 uint64_t host_ticks(void) { return 0; }
+
+const char *g4_head_motion_prepare(void) {
+    ++motion_checks;
+    const char *fixture = getenv("G4_TEST_MOTION");
+    if (fixture && !strcmp(fixture, "scripted")) return NULL;
+    return fixture && !strcmp(fixture, "denied") ? "motion permission unavailable" : "no motion-capable headphones";
+}
+
+void g4_head_motion_start(HeadPose *feed) {
+    ++motion_starts;
+    motion_fixture = feed;
+}
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
@@ -114,6 +138,12 @@ static void render(FILE *out, int mode) {
     refill = mode == 2 ? g4_mutant_refill :
              mode == 1 || mode == 3 || mode >= 5 ? g4_0082049E : f_0082049E_orig;
     for (unsigned block = 0; block < BLOCKS; ++block) {
+        if (motion_fixture) {
+            static HeadCenter center;
+            double half_angle = block * (-.7853981633974483 / (BLOCKS - 1));
+            HeadQuaternion sample = {.z = sin(half_angle), .w = cos(half_angle)};
+            head_pose_publish(motion_fixture, head_motion_relative(&center, sample, block * .02));
+        }
         for (unsigned slot = 0; slot < 2; ++slot) {
             uint32_t record = RENDERS + slot * RENDER_SIZE;
             M8(record + 1) = slot == block % 2;
@@ -277,6 +307,13 @@ static void replay_objects(Trace *t, uint64_t chunk, int ramp) {
     if (voices[t->slot].generation != t->generation)
         voices[t->slot] = (Voice){.generation = t->generation, .handle = t->handle, .root = t->slot,
                                   .owner = {.emitter = t->emitter, .pose = {.flags = POSE_VALID}}};
+#ifdef NFS_JOC_LIVE
+    if (atmos.enabled) {
+        voices[t->slot].owner.family = t->family;
+        memcpy(voices[t->slot].owner.pose.position, t->position, sizeof t->position);
+        memcpy(G + 0x00914430u, t->listener, sizeof t->listener);
+    }
+#endif
     source_frame = chunk;
     Cpu lc = {.esi = record, .eax = t->frames, .ebx = (uint32_t)(t->frame - chunk)};
     uint64_t before = live_routed + live_omitted;
@@ -291,6 +328,16 @@ static void replay_objects(Trace *t, uint64_t chunk, int ramp) {
 
 static void replay_mix(const char *trace_path, const char *native_path, const char *output_path) {
     replay_live = getenv("G4_REPLAY_LIVE") != NULL;
+#ifdef NFS_JOC_LIVE
+    const char *joc_path = getenv("G4_REPLAY_JOC");
+    FILE *joc = joc_path ? fopen(joc_path, "wb") : NULL;
+    CHECK(!joc_path || joc);
+    if (joc) atmos.enabled = replay_live = true;
+    uint64_t begin = 0, limit = UINT64_MAX;
+    const char *extent = getenv("G4_REPLAY_EXTENT");
+    if (extent) CHECK(sscanf(extent, "%llu:%llu", &begin, &limit) == 2 && begin < limit);
+    atmos.epoch = begin;
+#endif
     if (replay_live) {
         live_mode = LIVE_ON;
         M8(0x009C2319u) = CHANNELS;
@@ -327,6 +374,14 @@ static void replay_mix(const char *trace_path, const char *native_path, const ch
             block = t;
             for (unsigned ch = 0; ch < CHANNELS; ++ch) declick += block.dry_from[ch] != 0;
             replay_begin(&c, &block);
+#ifdef NFS_JOC_LIVE
+            if (joc) {
+                bool direct = true;
+                for (unsigned ch = 0; direct && ch < CHANNELS; ++ch)
+                    direct = block.dry_to[ch] == 0x00825957u && !(ch < 3 ? block.position[ch] : block.listener[ch - 3]);
+                atmos_begin(block.frames, direct);
+            }
+#endif
             break;
         case VOICE_DRY:
         case VOICE_RAMP:
@@ -359,8 +414,26 @@ static void replay_mix(const char *trace_path, const char *native_path, const ch
         case MIX_PCM:
             CHECK(t.frames == block.frames && t.frame == frames && t.bytes == t.frames * 2 * CHANNELS);
             replay_finish(&c, &block);
-            CHECK(fwrite(G + PCM, 1, t.bytes, out) == t.bytes);
-            CHECK(fwrite(entry.data, 1, t.bytes, native) == t.bytes);
+#ifdef NFS_JOC_LIVE
+            if (joc) {
+                JocLiveSample samples[MAX_FRAMES];
+                source_frame = frames;
+                atmos_finish(PCM, t.frames);
+                g4_atmos_commit(G + PCM, t.frames, samples);
+                uint64_t first = frames > begin ? frames : begin;
+                uint64_t last = frames + t.frames < limit ? frames + t.frames : limit;
+                if (last > first) {
+                    unsigned offset = (unsigned)(first - frames), n = (unsigned)(last - first);
+                    CHECK(fwrite(samples + offset, sizeof samples[0], n, joc) == n);
+                    CHECK(fwrite(G + PCM + offset * 2 * CHANNELS, 2 * CHANNELS, n, out) == n);
+                    CHECK(fwrite(entry.data + offset * 2 * CHANNELS, 2 * CHANNELS, n, native) == n);
+                }
+            } else
+#endif
+            {
+                CHECK(fwrite(G + PCM, 1, t.bytes, out) == t.bytes);
+                CHECK(fwrite(entry.data, 1, t.bytes, native) == t.bytes);
+            }
             frames += t.frames;
             if (block.player == 6) race += t.frames;
             block.frames = 0;
@@ -370,7 +443,17 @@ static void replay_mix(const char *trace_path, const char *native_path, const ch
             committed += t.frames;
             break;
         case VOICE_OPEN:
+#ifdef NFS_JOC_LIVE
+            if (joc) {
+                if (t.slot < MAX_SLOTS) voices[t.slot].generation = 0;
+                break;
+            }
+            // Fall through for the PCM-only replay.
+#endif
         case VOICE_CLOSE:
+#ifdef NFS_JOC_LIVE
+            if (joc && t.slot < MAX_SLOTS) voices[t.slot].generation = 0;
+#endif
         case RAMP_DUE:
         case VOICE_SPATIAL:
         case BIND_ERROR:
@@ -379,7 +462,13 @@ static void replay_mix(const char *trace_path, const char *native_path, const ch
         default:
             CHECK(0 && "unknown trace record");
         }
+#ifdef NFS_JOC_LIVE
+        if (joc && frames >= limit) break;
+#endif
     }
+#ifdef NFS_JOC_LIVE
+    if (joc) CHECK(!fclose(joc));
+#endif
     CHECK(!ferror(trace) && !fclose(trace) && !fclose(native) && !fclose(out));
     CHECK(frames && dry);
     printf("rendered=%llu race=%llu committed_markers=%llu records=%llu dry=%llu ramps=%llu wet=%llu declick_planes=%llu truncated_tail=%u unfinished_chunk=%u\n",
@@ -448,14 +537,17 @@ int main(int argc, char **argv) {
         CHECK(!fclose(trace_file) && !fclose(pcm_file));
         write_status(1);
     } else if (mode >= 8 && headphones) {
-        printf("headphone_frames=%llu objects=%u drift=%llu\n", (unsigned long long)headphone_live_frames,
-               headphones->most_objects, (unsigned long long)headphones->drift);
+        printf("headphone_frames=%llu objects=%u drift=%llu\n",
+               (unsigned long long)headphone_live_frames, headphones->most_objects,
+               (unsigned long long)headphones->drift);
     } else if (mode >= 5) {
         printf("routed=%llu unrouted=%llu breaks=%llu drift=%llu\n", (unsigned long long)live_routed,
                (unsigned long long)live_unrouted, (unsigned long long)live_breaks,
                (unsigned long long)live_drift_max);
     } else if (mode == 4) verify_records(0);
     else verify_records(mode);
+    if (mode >= 7)
+        printf("motion_checks=%u motion_starts=%u motion_fallbacks=%u\n", motion_checks, motion_starts, motion_fallbacks);
     if (!mode) verify_emitter_binding();
     free(queue);
     free(G);

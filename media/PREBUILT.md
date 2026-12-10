@@ -41,6 +41,13 @@ contains build-machine paths; matching objects are stripped before the source au
 FFmpeg's ordinary source build remains available by
 omitting --release. Its default target follows the installed compiler.
 
+To use modified FFmpeg, run `sh media/build_ffmpeg.sh --release` once to unpack
+the pinned archive, edit the files under `third_party/src/ffmpeg-7.1.1`, and run
+the same command again to install the modified archives. Then run the runtime
+and bundle commands below. To verify the modified libraries offline from the
+same folder, run `sh media/build.sh` and
+`media/mediatest tones dd 0.15 --out /path/to/proof.spdif`.
+
 To make Setup compile from source, remove or rename the optional prebuilt
 folder in its extracted source folder. Setup uses the source path automatically
 when the compiled set is missing, incomplete, incompatible with the shipped

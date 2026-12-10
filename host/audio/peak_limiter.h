@@ -27,8 +27,13 @@ public:
     uint64_t process(float *pcm, size_t frames, bool diag = false) {
         return diag ? process_impl<true>(pcm, frames) : process_impl<false>(pcm, frames);
     }
+#ifdef NFS_JOC_LIVE
+    uint64_t process(float *pcm, size_t frames, bool diag, float *gain) {
+        return diag ? process_impl<true, true>(pcm, frames, gain) : process_impl<false, true>(pcm, frames, gain);
+    }
+#endif
 private:
-    template<bool Diag> uint64_t process_impl(float *pcm, size_t frames) {
+    template<bool Diag, bool Gain = false> uint64_t process_impl(float *pcm, size_t frames, float *gain = nullptr) {
         uint64_t limited = 0;
         const size_t cap = peaks_.size();
         for (size_t i = 0; i < frames; ++i, ++frame_) {
@@ -54,6 +59,7 @@ private:
                 gain_ = std::min(target, release_left_ <= 1 ? 1.0 : gain_ + (1.0 - gain_) / release_left_);
                 if (release_left_ > 1) --release_left_;
             }
+            if constexpr (Gain) gain[i] = (float)gain_;
             limited += gain_ < 1.0;
             if constexpr (Diag) min_gain_ = std::min(min_gain_, gain_);
             float *old = delay_pcm_.data() + pos_ * 6;

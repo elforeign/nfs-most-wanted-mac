@@ -20,21 +20,38 @@ for arg in "$@"; do
 done
 [ "$release" = 0 ] || [ "$mode" = lib ] || { echo '--release requires lib' >&2; exit 2; }
 F=../../third_party/ffmpeg
-mkdir -p build
+archive=build
+joc=
+if [ -n "${NFS_JOC_FFMPEG:-}" ] && [ "${NFS_PUBLIC:-0}" != 1 ] && [ "$release" = 0 ]; then
+    [ "$mode" = lib ] || { echo 'Build the JOC archives with build.sh lib' >&2; exit 2; }
+    F=$NFS_JOC_FFMPEG
+    archive=build/joc
+    joc=-DNFS_JOC_LIVE
+fi
+mkdir -p "$archive"
 CXX="clang++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter"
 [ "$release" = 0 ] || CXX="$CXX -arch arm64 -mmacosx-version-min=14.5"
 $CXX \
-    -c \
+    $joc -c \
     dsound_host.cpp \
-    -o build/dsound_host.o
+    -o "$archive/dsound_host.o"
 $CXX \
     -I"$F/include" \
-    -c \
+    $joc -c \
     ../../media/media.cpp \
-    -o build/media.o
-rm -f build/libhostaudio.a build/libmedia.a
-ar rcs build/libhostaudio.a build/dsound_host.o
-ar rcs build/libmedia.a build/media.o
+    -o "$archive/media.o"
+rm -f "$archive/libhostaudio.a" "$archive/libmedia.a"
+ar rcs "$archive/libhostaudio.a" "$archive/dsound_host.o"
+set -- "$archive/media.o"
+if [ -n "$joc" ]; then
+    $CXX $joc -c ../../media/joc/underrun_trace.cpp -o "$archive/underrun_trace.o"
+    set -- "$@" "$archive/underrun_trace.o"
+    for name in joc_frame joc_oamd joc_encode joc_qmf joc_bits joc_insert; do
+        clang -O3 -std=c11 -I"$F/include" -c "../../media/joc/$name.c" -o "$archive/$name.o"
+        set -- "$@" "$archive/$name.o"
+    done
+fi
+ar rcs "$archive/libmedia.a" "$@"
 if [ "$release" = 1 ]; then
     "${TOOLS_PY:-$(cd ../../.. && pwd)/tools/.venv/bin/python}" -I ../../media/check_libraries.py --group audio
 fi

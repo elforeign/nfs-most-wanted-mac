@@ -419,7 +419,9 @@ with tempfile.TemporaryDirectory(prefix='splitpost-') as tmp:
     for name,source in [('current',SRC.replace('#include "x360_internal.h"','').replace('#include "settings.h"',''))]:
         f=tmp/(name+'-single.c');f.write_text(prefix+source+single_main)
         run(['clang','-x','c','-O1','-w','-I',ROOT/'runtime','-I',ROOT/'recomp','-I',ROOT/'recomp/out',f,'-Wl,-dead_strip','-o',tmp/(name+'-single')])
+        os.environ['NFS_BLUR_SHUTTER']='0'   # the pinned snapshots predate the slow-frame blur lengthening (its fixture frame is 30 fps)
         for mode in range(3):run([tmp/(name+'-single'),mode,tmp/(name+str(mode)+'.snapshot')])
+        del os.environ['NFS_BLUR_SHUTTER']
     for mode,digest in enumerate(snapshot_digests):
         snapshot=(tmp/('current'+str(mode)+'.snapshot')).read_bytes()
         assert len(snapshot)==16777776 and hashlib.sha256(snapshot).hexdigest()==digest,f'port single {mode} changed ({len(snapshot)} bytes)'

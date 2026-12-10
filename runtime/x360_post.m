@@ -444,8 +444,29 @@ static uint32_t dev_call(Cpu *c, int slot, int n, const uint32_t *args) {
     return r;
 }
 
+// Slower-camera-shutter speed blur below 60 fps: the blur step per frame is a fixed UV length, so a slower frame shows
+// less streak per second of motion. k = frame time / (1/60 s), 1 at 60 fps and above (within 5 %: frame-rate jitter
+// of a 60 fps cap), 2 at 30 fps and below, on an exponential average of the frame time so one slow frame barely moves
+// it. NFS_BLUR_SHUTTER=off or 0 keeps the fixed step.
+static float blur_shutter_k(float dt) {
+    float x = dt * 60.0f;
+    return x <= 1.05f ? 1.0f : (x > 2.0f ? 2.0f : x);
+}
+static float blur_shutter_dt(float *avg, float dt) {
+    if (!(dt > 0.0f)) return *avg;
+    if (dt > 0.1f) dt = 0.1f;
+    *avg = *avg > 0.0f ? *avg + 0.05f * (dt - *avg) : dt;
+    return *avg;
+}
+static float blur_shutter(void) {
+    static int on = -1;
+    static float avg;
+    if (on < 0) { const char *e = getenv("NFS_BLUR_SHUTTER"); on = !(e && (!strcmp(e, "0") || !strcasecmp(e, "off"))); }
+    return on ? blur_shutter_k(blur_shutter_dt(&avg, F32(REAL_TIME_ELAPSED))) : 1.0f;
+}
+
 static void x360_log(const X360PostParams *pp, float bbi, float cbi, float pulse, float speedfx, float speed, float step,
-                     float focal, float dof, uint32_t cam, float dt30) {
+                     float focal, float dof, uint32_t cam, float dt30, float shutter) {
     X360PostParams p = *pp;
     if (diag_on) {
         static uint64_t n_frames;
@@ -459,14 +480,14 @@ static void x360_log(const X360PostParams *pp, float bbi, float cbi, float pulse
             char path[1024];
             snprintf(path, sizeof path, "%s/postfx.log", diag_dir);
             if ((f = fopen(path, "w")))
-                fprintf(f, "# frame state sim dt30 measured adapted exposure alpha masked desat bbi cbi pulse speedfx vignette speed step dof focal depthoffield near far bloomscale\n");
+                fprintf(f, "# frame state sim dt30 measured adapted exposure alpha masked desat bbi cbi pulse speedfx vignette speed step dof focal depthoffield near far bloomscale shutter\n");
         }
         if (f) {
             float sim;
             memcpy(&sim, G + 0x009885D8u, 4);
-            fprintf(f, "%llu %u %.4f %.3f %.4f %.4f %.3f %.4f %.4f %.3f %.3f %.3f %.3f %.3f %.3f %.2f %.5f %d %.2f %.2f %.3f %.1f %.2f\n",
+            fprintf(f, "%llu %u %.4f %.3f %.4f %.4f %.3f %.4f %.4f %.3f %.3f %.3f %.3f %.3f %.3f %.2f %.5f %d %.2f %.2f %.3f %.1f %.2f %.3f\n",
                     (unsigned long long)diag_current_frame(), M32(GAMEFLOW_STATE), sim, dt30, measured, adapted, p.exposure, x360_post_alpha, x360_post_masked,
-                    p.desaturation, bbi, cbi, pulse, speedfx, p.vignette, speed, step, p.dof, focal, dof, p.znear, cam ? F32(cam + 0xC0) : 0.0f, p.bloom_scale);
+                    p.desaturation, bbi, cbi, pulse, speedfx, p.vignette, speed, step, p.dof, focal, dof, p.znear, cam ? F32(cam + 0xC0) : 0.0f, p.bloom_scale, shutter);
         }
     }
 }
@@ -774,6 +795,8 @@ static void post_apply(Cpu *c, const X360PostView *view) {    // parameter build
     if (speed > 1.0f && allowed) { b[0] = n[0] - n[2]; b[1] = n[1] - n[2]; b[2] = n[0] + n[2]; b[3] = n[1] + n[2]; }
     float amt = speed > X360E_BLUR_SPEED_MIN ? (speed >= X360E_BLUR_SPEED_FULL ? X360E_BLUR_MAX : fminf((speed - X360E_BLUR_SPEED_MIN) * X360E_BLUR_RAMP, X360E_BLUR_MAX)) : 0.0f;
     float step = (speedfx * X360E_BLUR_FX + X360E_BLUR_BASE) * amt * X360E_BLUR_STEP;
+    float shutter = blur_shutter();
+    step *= shutter;
     // per-tap uv step at the left/top and right/bottom edges: the quad's corners (82224458) step by -i*b
     p.blur[0] = b[0] * step; p.blur[1] = b[1] * step; p.blur[2] = b[2] * step; p.blur[3] = b[3] * step;
     float ramp = fminf(fmaxf(speed * X360E_BLUR_FADE, 0.0f), 1.0f);
@@ -817,7 +840,7 @@ static void post_apply(Cpu *c, const X360PostView *view) {    // parameter build
     if (m >= 0) { measured = m; measured_real = 1; }
     if (!view && !shadow) scene_shot_track(m);
     if (!shadow) { probe_applied(PROBE_POSTFX, 1); mirror_p = p; mirror_have = 1; }
-    if (shadow) { x360_log(&p, bbi, cbi, pulse, speedfx, speed, step, focal, dof, cam, dt30); raindrops_after(c, 0); pc_treatment(c); return; }
+    if (shadow) { x360_log(&p, bbi, cbi, pulse, speedfx, speed, step, focal, dof, cam, dt30, shutter); raindrops_after(c, 0); pc_treatment(c); return; }
     if (view) {
         post_state->pingpong ^= 1;
         raindrops_after(c,1);
@@ -839,7 +862,7 @@ static void post_apply(Cpu *c, const X360PostView *view) {    // parameter build
     c->esp = esp;
     restore_rt(c);
     raindrops_after(c, 1);                                  // lens raindrops: after the composite, as on X360
-    x360_log(&p, bbi, cbi, pulse, speedfx, speed, step, focal, dof, cam, dt30);
+    x360_log(&p, bbi, cbi, pulse, speedfx, speed, step, focal, dof, cam, dt30, shutter);
     c->esp += 8;                                            // ret 4
 }
 void f_006D53D0(Cpu *c) {

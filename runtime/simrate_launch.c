@@ -28,17 +28,13 @@ static float graph_value(uint32_t graph, float x) {
     return 1.0f;
 }
 
-static int launch_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) enabled = simrate_launch_enabled();
-    return enabled;
-}
-
 void f_0069EAC0_orig(Cpu *c);
 void f_0069EAC0(Cpu *c) {
+    static int setting = SIMRATE_UNREAD;
+    if (setting == SIMRATE_UNREAD) setting = simrate_launch_setting();
     uint32_t burnout = c->ecx;
-    int hz = launch_enabled() ? pacing_sim_hz() : 0;
-    int idle = hz > 0 && hz != 60 && M32(burnout) == 0;
+    int hz = pacing_sim_hz();
+    int idle = hz > 0 && hz != 60 && simrate_enabled(setting, hz) && M32(burnout) == 0;
     f_0069EAC0_orig(c);
     // BurnoutFrictionTable 008F8FA8, threshold 008933D4, factor 008AB698.
     if (idle && M32(burnout) != 0)

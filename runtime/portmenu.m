@@ -744,7 +744,8 @@ static int render(void) {
         }
         if (i == sel) { fill(ctx, 18, y, PW - 36, ROW - 2, 7, c_sel); fill(ctx, 18, y + 5, 3, ROW - 12, 1.5, c_accent); }
         else if (i == hover) fill(ctx, 18, y, PW - 36, ROW - 2, 7, c_hover);
-        CGColorRef lc = s->locked ? c_dim : c_text;
+        const char *need = s->needs ? s->needs() : NULL;     // no effect until its dependency is on: dim; the help panel shows the reason above the description
+        CGColorRef lc = s->locked || need ? c_dim : c_text;
         text(ctx, s->label, 32, ty, fnt(0, 15), s->type == SET_INFO ? c_dim : lc, 0);
         double vx = VX + 24;
         int val = value_of(s);
@@ -755,7 +756,7 @@ static int render(void) {
             settings_value_name(s, val, vb, sizeof vb);
             if (s->locked) { w = text(ctx, vb, vx, ty, fnt(0, 15), c_dim, 0); break; }
             if (i == sel || i == hover) { text(ctx, "‹", VX + 4, ty - 2, fnt(0, 18), c_dim, 0); }
-            w = text(ctx, vb, vx, ty, fnt(i == sel ? 1 : 0, 15), c_text, 0);
+            w = text(ctx, vb, vx, ty, fnt(i == sel ? 1 : 0, 15), need ? c_dim : c_text, 0);
             if (i == sel || i == hover) text(ctx, "›", vx + w + 10, ty - 2, fnt(0, 18), c_dim, 0), w += 18;
             break;
         case SET_SLIDER: {
@@ -814,6 +815,9 @@ static int render(void) {
     else if (s && !strcmp(s->id, "graphics.look_preset") && settings_look_state() == PRESET_X360 && settings_look_partial()) {
         wrapped(ctx, "partial: your Xbox 360 files are not installed. Applies the available picture settings, closest to retail.",
                 32, PH - 96, PW - 64, 44, fnt(0, 13), c_amber);
+    } else if (s && s->needs && s->needs()) {   // reason on its own line, the description under it
+        wrapped(ctx, s->needs(), 32, PH - 96, PW - 64, 18, fnt(0, 13), c_amber);
+        if (s->help) wrapped(ctx, s->help, 32, PH - 78, PW - 64, 34, fnt(0, 13), c_dim);
     } else if (s && s->help) {
         wrapped(ctx, s->help, 32, PH - 96, PW - 64, 44, fnt(0, 13), c_dim);
     }

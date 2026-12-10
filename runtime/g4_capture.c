@@ -6,6 +6,11 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <time.h>
+#ifdef NFS_JOC_LIVE
+#include "../media/joc/underrun_trace.h"
+uint32_t joc_snd_output(void);
+static _Thread_local uint64_t stage_ticks;
+#endif
 
 #define VOICE_TABLE 0x009C21F4u
 #define RENDER_TABLE 0x009C2520u
@@ -673,6 +678,9 @@ static void g4_voice_observe(Cpu *c, int ramp) {
     if (frames) spatial_sample(&trace, c->esi);
 }
 
+#ifdef NFS_JOC_LIVE
+#include "../media/joc/g4_atmos.h"
+#endif
 #include "g4_live.h"
 #include "g4_headphone_live.h"
 
@@ -680,12 +688,21 @@ void g4_headphone_prepare(void) {
     static bool checked;
     if (checked) return;
     checked = true;
+#ifdef NFS_JOC_LIVE
+    if (joc_live_requested()) return;
+#endif
     headphone_init();
 }
 
 static void g4_voice_return(Cpu *c, int ramp) {
     g4_voice_observe(c, ramp);
+#ifdef NFS_JOC_LIVE
+    uint64_t stamp = atmos.enabled ? joc_trace_stamp() : 0;
+#endif
     g4_live_dry(c, ramp);
+#ifdef NFS_JOC_LIVE
+    if (stamp) stage_ticks += joc_trace_stamp() - stamp;
+#endif
     headphone_voice(c, ramp);
 }
 static void g4_mix_error(uint32_t site) {
@@ -696,6 +713,19 @@ static void g4_mix_error(uint32_t site) {
 static void g4_mix_start(Cpu *c) {
     unsigned frames = M32(c->ebp + 12);
     if (headphones) headphone_begin(frames);
+#ifdef NFS_JOC_LIVE
+    if (atmos.enabled) {
+        uint64_t stamp = joc_trace_stamp();
+        bool direct = M8(0x009C2319u) == CHANNELS && M8(0x009C231Au) && M16(0x009C2046u) == JOC_SOURCE_RATE;
+        for (unsigned ch = 0; direct && ch < CHANNELS; ++ch) {
+            uint32_t master = M32(0x009C2448u + ch * 4);
+            direct = master && M32(master) == 0x00825957u &&
+                     !M32(master + 8) && !M32(0x009C2460u + ch * 4);
+        }
+        atmos_begin(frames, direct);
+        if (stamp) stage_ticks += joc_trace_stamp() - stamp;
+    }
+#endif
     if (!capture_mix) return;
     if (M8(0x009C2319u) != CHANNELS || !M8(0x009C231Au) || !frames || frames > MAX_FRAMES) {
         g4_mix_error(0x00823151u);
@@ -752,6 +782,13 @@ static void g4_chunk_pcm(Cpu *c, uint32_t frames, uint32_t pcm) {
             enqueue(&trace, headphone_active && headphone_frames == frames ? (const void *)headphone_reference : G + pcm);
         } else g4_mix_error(0x00823485u);
     }
+#ifdef NFS_JOC_LIVE
+    if (M8(0x009C2319u) == CHANNELS && pointer(pcm)) {
+        uint64_t stamp = atmos.enabled ? joc_trace_stamp() : 0;
+        atmos_finish(pcm, frames);
+        if (stamp) stage_ticks += joc_trace_stamp() - stamp;
+    }
+#endif
     headphone_active = false;
     g4_chunk_end(c, frames);
 }
@@ -782,10 +819,26 @@ void f_0082049E(Cpu *c) {
     if (!live_checked) {
         live_checked = 1;
         g4_live_init();
-        g4_headphone_prepare();
+#ifdef NFS_JOC_LIVE
+        if (!atmos.enabled)
+#endif
+            g4_headphone_prepare();
         if (headphones) live_mode = LIVE_OFF;
     }
+#ifdef NFS_JOC_LIVE
+    uint64_t stamp = M32(c->esp) == 0x00820A85u ? joc_trace_stamp() : 0;
+    unsigned frames = stamp ? arg(c, 1) : 0;
+    if (stamp) stage_ticks = 0;
+#endif
     refill(c);
+#ifdef NFS_JOC_LIVE
+    if (stamp) {
+        uint64_t end = joc_trace_stamp();
+        uint32_t id = joc_snd_output();
+        JOC_AT(GUEST_MIX, id, stamp, end, frames, 0, 0, 0, 0, 0);
+        if (atmos.enabled) JOC_AT(STAGE, id, stamp, end, frames, stage_ticks, 0, 0, 0, 0);
+    }
+#endif
 }
 
 void g4_pcm_write(uint32_t p, uint32_t bytes) {

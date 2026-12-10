@@ -1769,9 +1769,16 @@ struct ContentView: View {
     }
 
     var pcStatusLabel: some View {
-        Label(s.pcStatus, systemImage: s.pcOK ? "checkmark.circle.fill" : (s.checking ? "hourglass" : "exclamationmark.triangle.fill"))
-            .foregroundStyle(s.pcOK ? .green : (s.checking ? .secondary : .orange))
-            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 6) {
+            Label(s.pcStatus, systemImage: s.pcOK ? "checkmark.circle.fill" : (s.checking ? "hourglass" : "exclamationmark.triangle.fill"))
+                .foregroundStyle(s.pcOK ? .green : (s.checking ? .secondary : .orange))
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            // A Combined check runs for minutes: name the step and show how far it is.
+            if s.checking, s.world == .combined, !s.state.currentTitle.isEmpty {
+                ProgressView(value: s.state.progress[s.state.currentStage] ?? 0)
+                Text(s.state.currentTitle).font(.callout).foregroundStyle(.secondary)
+            }
+        }
     }
 
     var carbonPCBox: some View {

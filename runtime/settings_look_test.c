@@ -348,6 +348,8 @@ void portmenu_status(const char *fmt, ...) { va_list ap;va_start(ap,fmt);vsnprin
 void carbon_devrows_crew(int v) { (void)v; }
 void carbon_devrows_nitrous(int v) { (void)v; }
 void carbon_devrows_speedbreaker(int v) { (void)v; }
+int rt_menu_ray_tracing(void) { return 1; }
+int rt_menu_path_tracing(void) { return 1; }
 void carbon_lan_menu_host(int v) { (void)v; }
 void carbon_lan_menu_browse(int v) { (void)v; }
 void carbon_lan_menu_leave(int v) { (void)v; }
@@ -465,7 +467,7 @@ int main(int argc,char **argv) {
         CHECK(!s->hidden && (!s->locked || !strcmp(argv[2],"locked")));
     }
     if(failures) { printf("missing/invalid rows=%d\n",failures); return 1; }
-    CHECK(settings_count()==27);
+    CHECK(settings_count()==33);
     Setting *preset=settings_find("graphics.look_preset");
     CHECK(preset && preset->nchoices==3 && preset->derived && preset->own_pref && !*preset->pref);
     CHECK(settings_look_apply(PRESET_X360)==-1);
@@ -498,6 +500,7 @@ int main(int argc,char **argv) {
         settings_set(settings_find("graphics.daynight_hour"),19);
         settings_set(settings_find("graphics.carbon_ao"),1);
         settings_find("graphics.daynight")->boot_value=0;
+        settings_find("graphics.carbon_lamplight")->boot_value=0;   // a restart row since the lamp rows joined the preset
         settings_set(settings_find("graphics.look_preset"),1);
         CHECK(!strcmp(port_status,"Look applied."));
         settings_set(settings_find("graphics.daynight"),1);
@@ -507,6 +510,7 @@ int main(int argc,char **argv) {
         CHECK(!strstr(port_status,"Contact shadows") && !strstr(port_status,"Day-night mode") && !strstr(port_status,"Fixed hour"));
         CHECK(selected(2)==0 && selected(6)==0 && selected(7)==12);
         settings_find("graphics.daynight")->boot_value=1;
+        settings_find("graphics.carbon_lamplight")->boot_value=1;
         settings_set(settings_find("graphics.look_preset"),0);
         CHECK(!strcmp(port_status,"Look applied."));
     } else if(!strcmp(op,"defaults")) {

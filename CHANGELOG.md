@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.14.0
+
+- **Graphics menu:** F10 now lists every graphics addition in its own row, with what it does and its measured frame-rate cost; rows that need another setting say which one. The retail presets turn the additions off.
+- **Motion blur:** below 60 fps it now lengthens like a slower camera shutter, so it looks the same per second at any frame rate. Turn it off with F10 > Longer blur at low fps.
+- **120 Hz displays:** the busted meter, launch, braking and engine sound now run at the same pace as on 60 Hz.
+
 ## 4.13.1
 
 - **Sun shadows:** fixed car sun shadows drawing ghost copies behind the car.

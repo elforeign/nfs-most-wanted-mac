@@ -16,6 +16,9 @@
 #include <string.h>
 
 #include "host.h"
+#ifdef NFS_JOC_LIVE
+#include "../media/joc/underrun_trace.h"
+#endif
 
 #define SECTION_HEADERS 0x009A3BB0u     // ScenerySectionHeaders[n] (CullView 00731B49): -> +4 ScenerySectionHeader*
 #define LOD_OFFSET 0x00903164u          // ScenerySectionLODOffset
@@ -275,7 +278,14 @@ void f_0072DAC0(Cpu *c) {               // TrackStreamer::LoadSection (this, sec
         diag_event("detail: t %.1f load %s (%d) %u KB visible %u", simtime(), name, (int16_t)M16(s + 8),
                    M32(s + 0x18) >> 10, M8(s + 0xB));
     }
+#ifdef NFS_JOC_LIVE
+    uint64_t stamp = joc_trace_stamp();
+    unsigned section = stamp ? M16(s + 8) : 0;
+#endif
     f_0072DAC0_orig(c);
+#ifdef NFS_JOC_LIVE
+    JOC_SPAN(WORLD, 0, stamp, section, 0, 0, 0, 0, 0);
+#endif
 }
 void f_00727EE0_orig(Cpu *c);
 void f_00727EE0(Cpu *c) {               // TrackStreamer::SectionLoadedCallback (this, section)
@@ -285,7 +295,14 @@ void f_00727EE0(Cpu *c) {               // TrackStreamer::SectionLoadedCallback 
         for (int i = 0; i < 8; ++i) name[i] = (char)M8(s + (uint32_t)i);
         diag_event("detail: t %.1f loaded %s (%d) visible %u", simtime(), name, (int16_t)M16(s + 8), M8(s + 0xB));
     }
+#ifdef NFS_JOC_LIVE
+    uint64_t stamp = joc_trace_stamp();
+    unsigned section = stamp ? M16(s + 8) : 0;
+#endif
     f_00727EE0_orig(c);
+#ifdef NFS_JOC_LIVE
+    JOC_SPAN(WORLD, 0, stamp, section, 1, 0, 0, 0, 0);
+#endif
 }
 
 // BOOT_DIAG_DETAIL_AB=1 (with BOOT_DIAG_SIMSHOTS): after each simshot two held passes (pacing.c: no tick, no real

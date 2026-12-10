@@ -97,6 +97,17 @@ def _run(argv):
             raise _error(log.read().decode(errors="replace"))
 
 
+STEPS = 5  # build, gameplay, map, verify, copy; a cache hit starts at the last one
+
+
+def _step(events, stage_id, title, done):
+    """Name the running step and where it sits in the five; no-op without an events sink."""
+    if events is not None:
+        events.current = stage_id
+        events.emit("stage", id=stage_id, title=title)
+        events.progress(done, STEPS)
+
+
 def _python(code, converter, *args):
     return [sys.executable, "-I", "-B", "-c", code, converter, *args]
 
@@ -210,7 +221,7 @@ def _input_view(root, view):
             (target / name).symlink_to(p)
 
 
-def prepare(mw, carbon, output, cache, source, run=None, retained=None):
+def prepare(mw, carbon, output, cache, source, run=None, retained=None, events=None, stage_id="pc"):
     """Return {key, reused, root}; a cache hit invokes zero converters.
 
     Both folders have already passed Setup's executable validation. Index/stream
@@ -218,6 +229,8 @@ def prepare(mw, carbon, output, cache, source, run=None, retained=None):
     are published atomically only after all three serialized checks pass. A
     previously installed world can supply the same verified bytes if the cache
     was cleared.
+
+    events (backend.Events) gets a named step with done/5 progress under stage_id, so the window shows movement.
     """
     from . import backend as b
     from .install import exchange, rename_new
@@ -247,7 +260,11 @@ def prepare(mw, carbon, output, cache, source, run=None, retained=None):
                 _input_view(carbon, sc)
                 world = scratch / "world"
                 def convert(name, *args):
+                    _step(events, stage_id, titles[name], steps[name])
                     run([sys.executable, "-I", "-B", converter / name, *args])
+                titles = {"c1_world.py": "Building the joined world", "gameplay.py": "Joining gameplay",
+                          "minimap.py": "Drawing the map"}
+                steps = {name: i for i, name in enumerate(titles)}
                 shift = tuple(map(str, MODE["shift"]))
                 convert("c1_world.py", "--mw-root", smw / "TRACKS", "--carbon-root", sc / "TRACKS",
                         "--shift", *shift, "--street-lamps", "--out", world)
@@ -255,12 +272,14 @@ def prepare(mw, carbon, output, cache, source, run=None, retained=None):
                         "--out", world / "GLOBAL/gameplay.bin")
                 convert("minimap.py", "--mw", smw, "--carbon", sc, "--layout", MODE["layout"],
                         "--world", world / "TRACKS", "--out", world)
+                _step(events, stage_id, "Verifying the world", 3)
                 run(_python(OUTPUT_CHECK, converter, world, smw, sc, *shift))
                 files = _snapshot(world)
                 if _identity(mw, carbon, source) != identity:
                     raise _error("PC inputs or converter sources changed during preparation")
                 (world / MARKER).write_text(json.dumps({"key": key, "files": files}, sort_keys=True)+"\n")
                 world.rename(entry)
+        _step(events, stage_id, "Using the saved world" if reused else "Copying game files", 4)
         if output.exists():
             if _matches(output, key):
                 if reused and _identity(mw, carbon, source) != identity:

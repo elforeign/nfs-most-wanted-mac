@@ -11,9 +11,8 @@ static int extra_ticks;
 
 // Called when the scheduler chooses or changes its effective rate.
 void simrate_brake_set_hz(int hz) {
-    static int enabled = -1;
-    if (enabled < 0) enabled = simrate_fix_enabled("NFS_SIMRATE_BRAKE");
-    extra_ticks = enabled && hz > 60 ? (int)lround(2.0 * (hz / 60.0 - 1.0)) : 0;
+    extra_ticks = hz > 60 && simrate_enabled(simrate_fix_setting("NFS_SIMRATE_BRAKE"), hz)
+        ? (int)lround(2.0 * (hz / 60.0 - 1.0)) : 0;
 }
 
 typedef struct {

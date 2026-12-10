@@ -11,9 +11,10 @@
 #include "simrate_all.h"
 
 static int busted_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) enabled = simrate_fix_enabled("NFS_SIMRATE_BUSTED");
-    return enabled;
+    int pacing_sim_hz(void);
+    static int setting = SIMRATE_UNREAD;
+    if (setting == SIMRATE_UNREAD) setting = simrate_fix_setting("NFS_SIMRATE_BUSTED");
+    return simrate_enabled(setting, pacing_sim_hz());
 }
 
 // Called by the OnTask hook in place of the stock call.

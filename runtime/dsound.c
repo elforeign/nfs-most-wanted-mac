@@ -10,6 +10,10 @@
 
 #include "../host/audio/dsound_host.h"
 #include "host.h"
+#if defined(NFS_JOC_LIVE) && NFS_GAME == NFS_GAME_MW
+#include "../media/joc/joc_live.h"
+#include "../media/joc/underrun_trace.h"
+#endif
 #if NFS_GAME == NFS_GAME_PRIVATE
 #include "game_audio_policy.h"
 #endif
@@ -76,6 +80,43 @@ static DsObj *obj(uint32_t g) {
 }
 #define THIS obj(arg(c, 0))
 static void *gp(uint32_t a) { return a ? G + a : NULL; }
+
+#if defined(NFS_JOC_LIVE) && NFS_GAME == NFS_GAME_MW
+static _Thread_local uint64_t snd_poll;
+
+uint32_t joc_snd_output(void) {
+    DsObj *b = obj(M32(0x009C22B0u));
+    return b ? ds_device_joc_trace_id(b->dev) : 0;
+}
+
+void joc_snd_probe(Cpu *c, unsigned site) {
+    // Voice routing uses a single looping buffer. These are the real branch
+    // inputs from the translated refill, including the rounded, wrapped target.
+    uint32_t buffer = M32(0x009C22B0u), head = M32(0x009C2298u);
+    uint32_t output = joc_snd_output();
+    uint64_t now = joc_trace_stamp();
+    if (site == JOC_SND_POLL) {
+        JOC_AT(POLL, output, now, now, buffer, snd_poll ? now - snd_poll : 0,
+               head, diag_thread_id(), 0, 0);
+        snd_poll = now;
+        if (M32(0x009C22A8u)) return;
+        JOC_AT(DECISION, output, snd_poll, now, buffer, head, head, JOC_SND_NO_BUFFER, 0, 0);
+    } else if (site == JOC_SND_STATUS) {
+        uint32_t status = M8(c->ebp - 0x10), retries = M32(0x009C22F0u);
+        unsigned why = (status & 2) ? JOC_SND_LOST : (int32_t)retries > 100 ? JOC_SND_TOO_MANY_RETRIES :
+                       (status & 1) ? JOC_SND_REFILL : JOC_SND_STARTING;
+        if (why) JOC_AT(DECISION, output, snd_poll, now, buffer, head, head, why, status, retries);
+    } else if (site == JOC_SND_CURSOR_ERROR) {
+        if ((int32_t)c->eax < 0)
+            JOC_AT(DECISION, output, snd_poll, now, buffer, head, head, JOC_SND_QUERY_FAILED, c->eax, 0);
+    } else {
+        int32_t delta = (int32_t)c->edx, limit = (int32_t)c->esi;
+        unsigned why = delta < 0 && delta > -limit ? JOC_SND_BEHIND_HEAD :
+                       delta > limit ? JOC_SND_TOO_FAR_AHEAD : delta == 0 ? JOC_SND_SAME_HEAD : JOC_SND_REFILL;
+        JOC_AT(DECISION, output, snd_poll, now, buffer, head, c->edi, why, c->edx, c->esi);
+    }
+}
+#endif
 
 // First three calls, then at most one line/second per operation/buffer. Counters include suppressed calls;
 // successful Unlock bytes/age distinguish a running cursor over stale memory from a stalled device clock.
@@ -398,6 +439,9 @@ static int d_Initialize(Cpu *c) { RET((uint32_t)DSERR_ALREADYINITIALIZED, 2); }
 static int b_GetCaps(Cpu *c) { RET((uint32_t)ds_buffer_get_caps(THIS->buf, G + arg(c, 1)), 2); }
 static int b_GetCurrentPosition(Cpu *c) {      // (this, play*, write*)
     DsObj *b = THIS;
+#if defined(NFS_JOC_LIVE) && NFS_GAME == NFS_GAME_MW
+    uint64_t stamp = M32(c->esp) == 0x00820961u ? joc_trace_stamp() : 0;
+#endif
 #if NFS_GAME == NFS_GAME_MW
     uint32_t sys = M32(0x009885E0u), sim = sys ? M32(sys + 0x2C) : 0;
     // Guest state is read under the guest lock, never by the host mixer. Only the startup front end is eligible;
@@ -410,6 +454,10 @@ static int b_GetCurrentPosition(Cpu *c) {      // (this, play*, write*)
     DsResult r = ds_buffer_get_current_position(b->buf, &p, &w);
     if (arg(c, 1)) M32(arg(c, 1)) = p;
     if (arg(c, 2)) M32(arg(c, 2)) = w;
+#if defined(NFS_JOC_LIVE) && NFS_GAME == NFS_GAME_MW
+    JOC_SPAN(CURSOR, ds_device_joc_trace_id(b->dev), stamp,
+             b->guest, p, w, (uint32_t)r, M32(0x009C229Cu), 0);
+#endif
     buf_diag_call(c, b, DA_POLL, r, p, w, 0);
     RET((uint32_t)r, 3);
 }
@@ -428,8 +476,15 @@ static int b_Lock(Cpu *c) {                    // (this, off, bytes, p1*, l1*, p
     DsObj *b = THIS;
     uint32_t o1 = 0, l1 = 0, o2 = 0, l2 = 0;
     int two = arg(c, 5) != 0;
+#if defined(NFS_JOC_LIVE) && NFS_GAME == NFS_GAME_MW
+    uint64_t stamp = M32(c->esp) == 0x00820A7Bu ? joc_trace_stamp() : 0;
+#endif
     if (wd_test_block(b)) { b->wd.locked = 0; RET((uint32_t)DSERR_BUFFERLOST, 8); }
     DsResult r = ds_buffer_lock(b->buf, arg(c, 1), arg(c, 2), arg(c, 7), &o1, &l1, two ? &o2 : NULL, two ? &l2 : NULL);
+#if defined(NFS_JOC_LIVE) && NFS_GAME == NFS_GAME_MW
+    JOC_SPAN(LOCK, ds_device_joc_trace_id(b->dev), stamp, b->guest, arg(c, 1),
+             arg(c, 2), (uint32_t)r, l1, l2);
+#endif
     wd_op(b, DA_LOCK, arg(c, 1), arg(c, 2), r);
     b->wd.locked = r >= 0;
     if (r >= 0) {
@@ -490,7 +545,21 @@ static int b_Unlock(Cpu *c) {                  // (this, p1, l1, p2, l2)
     DsObj *b = THIS;
     uint32_t p1 = arg(c, 1), p2 = arg(c, 3);
     if (wd_test_block(b)) { RET((uint32_t)DSERR_BUFFERLOST, 5); }   // test only: no write reaches the host
-    DsResult r = ds_buffer_unlock(b->buf, p1 ? p1 - b->mem : 0, arg(c, 2), p2 ? p2 - b->mem : 0, arg(c, 4));
+    uint32_t off1 = p1 ? p1 - b->mem : 0, off2 = p2 ? p2 - b->mem : 0;
+    DsResult r;
+#if defined(NFS_JOC_LIVE) && NFS_GAME == NFS_GAME_MW
+    uint64_t stamp = M32(c->esp) == 0x00820AAFu ? joc_trace_stamp() : 0;
+    if (stamp) joc_trace_snd_context(1);
+    if (b->guest == M32(0x009C22B0u) && M8(0x009C2319u) == 6 && g4_atmos_enabled())
+        r = ds_buffer_unlock_joc(b->buf, off1, arg(c, 2), off2, arg(c, 4), g4_atmos_commit);
+    else
+#endif
+        r = ds_buffer_unlock(b->buf, off1, arg(c, 2), off2, arg(c, 4));
+#if defined(NFS_JOC_LIVE) && NFS_GAME == NFS_GAME_MW
+    if (stamp) joc_trace_snd_context(0);
+    JOC_SPAN(UNLOCK, ds_device_joc_trace_id(b->dev), stamp, b->guest, off1,
+             arg(c, 2) + arg(c, 4), (uint32_t)r, off2, arg(c, 4));
+#endif
 #if NFS_GAME == NFS_GAME_MW
     extern int g4_pcm_active;
     void g4_pcm_write(uint32_t, uint32_t);
@@ -575,7 +644,12 @@ int win32_dsound(Cpu *c, const char *fn) {
         DsObj *d = new_obj(1, vt_ds);
         M32(arg(c, 1)) = 0;
         if (!d) RET((uint32_t)DSERR_OUTOFMEMORY, 3);
-        DsResult r = ds_device_create(&cfg, &d->dev);
+        DsResult r;
+#if defined(NFS_JOC_LIVE) && NFS_GAME == NFS_GAME_MW
+        if (joc_live_requested()) r = ds_device_create_joc(&cfg, &d->dev);
+        else
+#endif
+            r = ds_device_create(&cfg, &d->dev);
         if (boot_trace) fprintf(stderr, "      DirectSoundCreate -> %08X\n", (uint32_t)r);
         if (r < 0) { release_obj(d, M32(c->esp)); RET((uint32_t)r, 3); }
         d->device_order = ++device_order;

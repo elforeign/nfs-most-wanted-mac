@@ -9,6 +9,9 @@
 // lookahead). So both move in real time, the play cursor is what is being heard, and the game may write anywhere
 // outside [play, write) - exactly the DirectSound contract.
 #include "dsound_host.h"
+#ifdef NFS_JOC_LIVE
+#include "../../media/joc/joc_live.h"
+#endif
 #include "peak_limiter.h"
 
 #include <algorithm>
@@ -34,6 +37,9 @@
 #endif
 
 #include "../../media/media.h"
+#ifdef NFS_JOC_LIVE
+#include "../../media/joc/underrun_trace.h"
+#endif
 
 namespace {
 
@@ -218,6 +224,10 @@ struct DsDevice;
 
 struct PcmBacking {
     uint8_t *samples = nullptr;
+#ifdef NFS_JOC_LIVE
+    std::unique_ptr<JocLiveSample[]> joc;
+    bool has_joc = false;
+#endif
     unsigned refs = 1;   // live handles sharing the backing, under DsDevice::m
     ~PcmBacking() { free(samples); }
 };
@@ -251,6 +261,11 @@ struct DsBuffer {
 
 struct DsDevice {
     DsConfig cfg{};
+#ifdef NFS_JOC_LIVE
+    bool want_joc = false;
+    std::vector<JocLiveSample> joc_block;
+    std::atomic<uint32_t> trace_output{0};
+#endif
     unsigned id = 0;                   // for the log: 1, 2, ... in creation order
     Clock::time_point underrun_logged; // the last underrun log line (at most one a second)
     std::mutex m;
@@ -500,6 +515,9 @@ void decode(const DsBuffer &b, int64_t start, size_t count, float *dst) {
     }
 }
 
+#ifdef NFS_JOC_LIVE
+#include "../../media/joc/dsound_joc.h"
+#endif
 // Mixes up to n output frames of b into out (interleaved 6-ch, accumulated). Returns the frames produced; fewer than
 // n means a one-shot buffer reached its end.
 size_t mix_buffer(DsDevice &d, DsBuffer &b, float *out, size_t n) {
@@ -532,6 +550,11 @@ size_t mix_buffer(DsDevice &d, DsBuffer &b, float *out, size_t n) {
             }
         }
     }
+#ifdef NFS_JOC_LIVE
+    uint64_t objects = b.backing->has_joc ? joc_trace_stamp() : 0;
+    joc_mix_buffer(d, b, m);
+    JOC_SPAN(OBJECTS, d.trace_output.load(std::memory_order_relaxed), objects, m, b.idx, 0, 0, 0, 0);
+#endif
     for (size_t r = 0; r < b.routes.size(); ++r) {
         const int src = b.routes[r].src, o = b.routes[r].out;
         float g0 = b.gain_cur[r], g1 = b.gain_tgt[r];
@@ -606,6 +629,10 @@ DsTimedMixBlock timed_block(DsDevice &d, size_t n) {
 void mix_block(DsDevice &d, size_t n, std::vector<uint32_t> &events) {
     d.block.assign(n * kOut, 0.0f);
     float *out = d.block.data();
+#ifdef NFS_JOC_LIVE
+    const bool joc = !d.joc_block.empty() && d.cfg.mode == DS_OUT_DOLBY_DIGITAL_PLUS;
+    if (joc) std::fill_n(d.joc_block.begin(), n, JocLiveSample{});
+#endif
     for (DsBuffer *b : d.buffers) {
         if (b->primary || b->state != State::Playing) continue;
         size_t got = mix_buffer(d, *b, out, n);
@@ -631,6 +658,9 @@ void mix_block(DsDevice &d, size_t n, std::vector<uint32_t> &events) {
             for (int c = 0; c < kOut; ++c) peak = std::max(peak, std::fabs(out[f * kOut + c]));
             if (peak > PeakLimiter::threshold) {
                 float gain = PeakLimiter::threshold / peak;
+#ifdef NFS_JOC_LIVE
+                if (joc) joc_scale(d.joc_block[f], gain);
+#endif
                 for (int c = 0; c < kOut; ++c) out[f * kOut + c] *= gain;
             }
         }
@@ -696,7 +726,16 @@ void mixer_thread(DsDevice *dp) {
     const bool diag = getenv("BOOT_DIAG") && *getenv("BOOT_DIAG");
     auto chain_at = Clock::now();
     while (d.running.load(std::memory_order_relaxed)) {
+#ifdef NFS_JOC_LIVE
+        uint64_t follow = d.cfg.sink == DS_SINK_DEVICE ? joc_trace_stamp() : 0;
+        uint32_t previous = d.trace_output.load(std::memory_order_relaxed);
+#endif
         if (d.cfg.sink == DS_SINK_DEVICE) follow_output(d);   // may change the output, its mode and the mix rate
+#ifdef NFS_JOC_LIVE
+        uint32_t output = follow && d.out ? d.out->joc_trace_id() : 0;
+        if (output != previous) d.trace_output.store(output, std::memory_order_relaxed);
+        JOC_SPAN(FOLLOW, output, follow, previous, d.id, d.cfg.mode, 0, 0, 0);
+#endif
         const double rate = d.cfg.mix_rate;
         uint64_t lag;
         bool wall, dd;
@@ -705,8 +744,14 @@ void mixer_thread(DsDevice *dp) {
         media::AudioCallbackStats chain;
         size_t pending = 0;
         DsTimedMixBlock timing{};
+#ifdef NFS_JOC_LIVE
+        uint64_t wait = follow ? joc_trace_stamp() : 0;
+#endif
         {
             std::lock_guard<std::mutex> g(d.m);
+#ifdef NFS_JOC_LIVE
+            JOC_SPAN(MIX_WAIT, output, wait, d.id, 0, 0, 0, 0, 0);
+#endif
             if (d.cfg.sink == DS_SINK_DEVICE && !bitstream(d.cfg.mode)) output_latency(d);
             wall = d.cfg.sink == DS_SINK_NULL || d.detached;
             dd = !wall && bitstream(d.cfg.mode);
@@ -730,10 +775,18 @@ void mixer_thread(DsDevice *dp) {
                 if (chain.zero_callbacks && d.primed) note_underrun(d, chain.zero_callbacks);
             }
             if (lag >= (uint64_t)d.cfg.latency_frames) d.primed = true;
+#ifdef NFS_JOC_LIVE
+            uint64_t decision = wait ? joc_trace_stamp() : 0;
+            JOC_AT(LAG, output, decision, decision, chain.queue_bytes, pending, d.cfg.latency_frames,
+                   lag < (uint64_t)d.cfg.latency_frames ? n : 0, d.primed, wall);
+#endif
             if (lag < (uint64_t)d.cfg.latency_frames) {
                 timing = timed_block(d, n);
                 mix_block(d, n, events);
                 pcm.assign(d.block.begin(), d.block.end());
+#ifdef NFS_JOC_LIVE
+                JOC_SPAN(MIX, output, decision, n, d.id, 0, 0, 0, 0);
+#endif
             }
         }
         if (chain_due) {
@@ -746,9 +799,20 @@ void mixer_thread(DsDevice *dp) {
             chain_at = now;
         }
         if (lag < (uint64_t)d.cfg.latency_frames) {
+#ifdef NFS_JOC_LIVE
+            uint64_t delivery = follow ? joc_trace_stamp() : 0;
+#endif
             deliver(d, pcm.data(), n, events, timing);
+#ifdef NFS_JOC_LIVE
+            JOC_SPAN(DELIVER, output, delivery, n, d.id, 0, 0, 0, 0);
+#endif
             if (!wall) {
-                d.out->write(d.cfg.mute_device ? zeros.data() : pcm.data(), n);
+#ifdef NFS_JOC_LIVE
+                if (d.out->joc() && !d.cfg.mute_device)
+                    d.out->write(pcm.data(), n, d.joc_block.data());
+                else
+#endif
+                    d.out->write(d.cfg.mute_device ? zeros.data() : pcm.data(), n);
                 size_t q = d.out->queued_frames();
                 std::lock_guard<std::mutex> g(d.m);
                 uint64_t lag2 = q + (dd ? d.out->pending_frames() : 0);
@@ -759,7 +823,14 @@ void mixer_thread(DsDevice *dp) {
         }
         double ahead = (double)(lag - d.cfg.latency_frames) + n / 2.0;
         double sec = std::min(0.005, std::max(0.0005, ahead / rate));
+#ifdef NFS_JOC_LIVE
+        uint64_t sleeping = follow ? joc_trace_stamp() : 0;
+        uint64_t wake = sleeping ? sleeping + joc_trace_delta((uint64_t)(sec * 1e9)) : 0;
+#endif
         std::this_thread::sleep_for(std::chrono::duration<double>(sec));
+#ifdef NFS_JOC_LIVE
+        JOC_SPAN(WAKE, output, wake, sleeping, d.id, 0, 0, 0, 0);
+#endif
     }
 }
 
@@ -769,8 +840,12 @@ media::OutputMode media_mode(DsOutputMode m) {
          : m == DS_OUT_DOLBY_DIGITAL_PLUS ? media::OutputMode::DolbyDigitalPlus
          : m == DS_OUT_TRUEHD ? media::OutputMode::TrueHd : media::OutputMode::Pcm51;
 }
-std::unique_ptr<media::AudioOutput> open_output(DsOutputMode mode, int rate) {
+std::unique_ptr<media::AudioOutput> open_output(DsOutputMode mode, int rate, const DsDevice *d = nullptr) {
+    (void)d;
     std::unique_ptr<media::AudioOutput> out(new media::AudioOutput);
+#ifdef NFS_JOC_LIVE
+    if (d && d->want_joc && mode == DS_OUT_DOLBY_DIGITAL_PLUS) out->enable_joc();
+#endif
     if (!out->open(media_mode(mode), rate)) {
         DSLOG("AudioOutput::open failed (mode %d, %d Hz)", (int)mode, rate);
         return nullptr;
@@ -879,7 +954,8 @@ void park_output(DsDevice &d) {
 // doesn't fit is closed; *closed_dev is then its device if it was a passthrough (macOS may not have moved the default
 // output back to it yet), else 0.
 std::unique_ptr<media::AudioOutput> take_parked(const DsConfig &cfg, int fixed_rate, DsOutputMode *mode, int *rate,
-                                                unsigned *from, uint32_t *closed_dev) {
+                                                unsigned *from, uint32_t *closed_dev, bool joc = false) {
+    (void)joc;
     Parked p;
     {
         Shared &sh = shared();
@@ -892,6 +968,10 @@ std::unique_ptr<media::AudioOutput> take_parked(const DsConfig &cfg, int fixed_r
     const char *no = nullptr;
     if (cfg.sink != DS_SINK_DEVICE) no = "the new device has no output";
     else if (cfg.auto_mode ? !p.auto_mode : p.mode != cfg.mode) no = "the new device wants another mode";
+#ifdef NFS_JOC_LIVE
+    else if (p.out->joc() != (joc && cfg.mode == DS_OUT_DOLBY_DIGITAL_PLUS))
+        no = "the new device wants another E-AC-3 encoder";
+#endif
     else if (fixed_rate && !bitstream(p.mode) && p.rate != fixed_rate) no = "the new device wants another rate";
     else if (p.out->stalled(0.5)) no = "it stopped taking audio";
     else if (p.out->exclusive() ? !media::device_alive(p.out->device()) : p.out->device() != media::default_output_device())
@@ -951,7 +1031,7 @@ void open_in_background(DsDevice &d, uint32_t released_device = 0) {
             mode = ds_mode(media::preferred_output_mode(&why, d.passthrough_failures < 3));
         }
         int rate = output_rate(d, mode);
-        auto out = open_output(mode, rate);
+        auto out = open_output(mode, rate, &d);
         if (bitstream(mode)) {
             // Passthrough failing (a TV that is still waking up, the device held by another app): retry it for a few
             // seconds, then play PCM rather than nothing.
@@ -961,7 +1041,7 @@ void open_in_background(DsDevice &d, uint32_t released_device = 0) {
             else if (++d.passthrough_failures >= 3) {
                 mode = mode != DS_OUT_DOLBY_DIGITAL ? ds_mode(media::preferred_output_mode(nullptr, false)) : DS_OUT_STEREO;
                 rate = output_rate(d, mode);
-                out = open_output(mode, rate);
+                out = open_output(mode, rate, &d);
                 why += std::string("; passthrough refused, ") + mode_label(mode) + " instead";
             }
         }
@@ -1116,9 +1196,9 @@ void set_mix_rate(DsDevice &d, int rate) {
     stop_thread(d);
     if (d.cfg.sink == DS_SINK_DEVICE && !d.detached) {
         if (d.out) d.out->close();
-        d.out = open_output(d.cfg.mode, rate);
+        d.out = open_output(d.cfg.mode, rate, &d);
         if (!d.out) {
-            d.out = open_output(d.cfg.mode, d.cfg.mix_rate);
+            d.out = open_output(d.cfg.mode, d.cfg.mix_rate, &d);
             if (!d.out) detach(d, "the output device went away");    // follow_output reopens it
             else {
                 // The fallback reopened at the old rate, but its previous queue was still abandoned.
@@ -1190,17 +1270,38 @@ int ds_peak_limiter_enabled(void) {
     return g_limiter.load(std::memory_order_relaxed) != 0 && !g_movie_playing.load(std::memory_order_relaxed);
 }
 
-void ds_device_limit_game_mix(DsDevice *d, float *pcm6, size_t frames, int rate) {
-    if (!d || !pcm6 || rate < 8000 || rate > 192000) return;
+static unsigned limit_game_mix(DsDevice *d, float *pcm6, size_t frames, int rate,
+                               float *gain, int *reset) {
+    (void)gain; (void)reset;
+    if (!d || !pcm6 || rate < 8000 || rate > 192000) return 0;
     std::lock_guard<std::mutex> g(d->m);
     d->source_limiter = true;
-    if (!ds_peak_limiter_enabled()) { d->limiter_on = false; return; }
+    if (!ds_peak_limiter_enabled()) { d->limiter_on = false; return 0; }
     unsigned generation = g_limiter_generation.load(std::memory_order_relaxed);
     if (d->limiter_generation != generation) { d->limiter_on = false; d->limiter_generation = generation; }
-    if (!d->limiter_on || d->limiter.rate() != rate) d->limiter.reset(rate);
+    bool restart = !d->limiter_on || d->limiter.rate() != rate;
+    if (restart) d->limiter.reset(rate);
     d->limiter_on = true;
+#ifdef NFS_JOC_LIVE
+    if (gain) {
+        *reset = restart;
+        d->limited += d->limiter.process(pcm6, frames, d->diag, gain) * kOut;
+        return d->limiter.delay();
+    }
+#endif
     d->limited += d->limiter.process(pcm6, frames, d->diag) * kOut;
+    return 0;
 }
+
+void ds_device_limit_game_mix(DsDevice *d, float *pcm6, size_t frames, int rate) {
+    limit_game_mix(d, pcm6, frames, rate, nullptr, nullptr);
+}
+
+#ifdef NFS_JOC_LIVE
+unsigned ds_device_limit_game_mix_joc(DsDevice *d, float *pcm6, size_t frames, int rate, float *gain, int *reset) {
+    return limit_game_mix(d, pcm6, frames, rate, gain, reset);
+}
+#endif
 
 void ds_device_launch_reopen_tick(DsDevice *d, int paused) {
     if (!d) return;
@@ -1244,7 +1345,13 @@ void ds_config_default(DsConfig *cfg) {
     if (const char *e = getenv("NFS_AUDIO_RATE")) cfg->mix_rate = atoi(e);
 }
 
-DsResult ds_device_create(const DsConfig *cfg_in, DsDevice **out) {
+#ifdef NFS_JOC_LIVE
+uint32_t ds_device_joc_trace_id(const DsDevice *dev) {
+    return dev->trace_output.load(std::memory_order_relaxed);
+}
+#endif
+
+static DsResult create_device(const DsConfig *cfg_in, DsDevice **out, bool joc) {
     if (!out) return DSERR_INVALIDPARAM;
     *out = nullptr;
     int unset = -1;
@@ -1263,6 +1370,10 @@ DsResult ds_device_create(const DsConfig *cfg_in, DsDevice **out) {
     if (cfg.sink == DS_SINK_DEVICE && bitstream(cfg.mode) && cfg.mix_rate != 48000) return DSERR_BADFORMAT;
     auto *d = new DsDevice;
     d->cfg = cfg;
+#ifdef NFS_JOC_LIVE
+    d->want_joc = joc && cfg.mode == DS_OUT_DOLBY_DIGITAL_PLUS;
+    if (d->want_joc) d->joc_block.resize(cfg.block_frames);
+#endif
     d->follow_rate = !fixed_rate;
     d->want_mode = cfg.mode;
     d->choice_gen = g_choice_gen.load();             // the choice this config was made with
@@ -1301,7 +1412,7 @@ DsResult ds_device_create(const DsConfig *cfg_in, DsDevice **out) {
     int kept_rate = 0;
     unsigned from = 0;
     uint32_t closed_dev = 0;
-    if (auto kept = take_parked(d->cfg, fixed_rate, &kept_mode, &kept_rate, &from, &closed_dev)) {
+    if (auto kept = take_parked(cfg, fixed_rate, &kept_mode, &kept_rate, &from, &closed_dev, joc)) {
         d->out = std::move(kept);
         d->cfg.mode = kept_mode;
         if (!d->cfg.auto_mode) d->want_mode = kept_mode;
@@ -1324,7 +1435,7 @@ DsResult ds_device_create(const DsConfig *cfg_in, DsDevice **out) {
             }
         }
         d->devgen = d->pending_gen = media::output_devices_generation();
-        d->out = open_output(d->cfg.mode, d->cfg.mix_rate);
+        d->out = open_output(d->cfg.mode, d->cfg.mix_rate, d);
         if (d->out) ds_log("device %u created: output %s (%s)", d->id, out_text(*d->out, d->cfg.mix_rate).c_str(), why.c_str());
         else {
             d->detached = true;                    // follow_output keeps trying; the game gets a working device
@@ -1339,6 +1450,16 @@ DsResult ds_device_create(const DsConfig *cfg_in, DsDevice **out) {
     *out = d;
     return DS_OK;
 }
+
+DsResult ds_device_create(const DsConfig *cfg, DsDevice **out) {
+    return create_device(cfg, out, false);
+}
+
+#ifdef NFS_JOC_LIVE
+DsResult ds_device_create_joc(const DsConfig *cfg, DsDevice **out) {
+    return create_device(cfg, out, true);
+}
+#endif
 
 void ds_device_release(DsDevice *d) {
     if (!d) return;
@@ -1459,6 +1580,13 @@ DsResult ds_device_create_buffer(DsDevice *d, uint32_t flags, uint32_t bytes, co
     auto pcm = std::make_unique<PcmBacking>();
     pcm->samples = static_cast<uint8_t *>(malloc(b->bytes));
     if (!pcm->samples) return DSERR_OUTOFMEMORY;
+#ifdef NFS_JOC_LIVE
+    if (d->want_joc && b->fmt.channels == JOC_SCENE_CORE && !b->fmt.is_float &&
+        b->fmt.bits == 16 && b->fmt.rate == 44100 && b->nframes <= 65536) {
+        pcm->joc.reset(new (std::nothrow) JocLiveSample[b->nframes]{});
+        if (!pcm->joc) return DSERR_OUTOFMEMORY;
+    }
+#endif
     b->committed = pcm->samples;
     memcpy(b->committed, b->mem, b->bytes);
     b->freq = (uint32_t)b->fmt.rate;
@@ -1502,7 +1630,8 @@ DsResult ds_device_duplicate_buffer(DsDevice *d, DsBuffer *src, DsBuffer **out) 
     return DS_OK;
 }
 
-DsResult ds_device_render(DsDevice *d, float *pcm, size_t frames) {
+static DsResult render_device(DsDevice *d, float *pcm, size_t frames, JocLiveSample *scene) {
+    (void)scene;
     if (!d || (!pcm && frames)) return DSERR_INVALIDPARAM;
     if (d->cfg.sink != DS_SINK_MANUAL) return DSERR_INVALIDCALL;
     std::vector<uint32_t> events;
@@ -1516,6 +1645,9 @@ DsResult ds_device_render(DsDevice *d, float *pcm, size_t frames) {
             timing = timed_block(*d, n);
             mix_block(*d, n, events);
             chunk.assign(d->block.begin(), d->block.end());
+#ifdef NFS_JOC_LIVE
+            if (scene) std::copy_n(d->joc_block.data(), n, scene + done);
+#endif
         }
         memcpy(pcm + done * kOut, chunk.data(), n * kOut * sizeof(float));
         deliver(*d, chunk.data(), n, events, timing);
@@ -1523,6 +1655,17 @@ DsResult ds_device_render(DsDevice *d, float *pcm, size_t frames) {
     }
     return DS_OK;
 }
+
+DsResult ds_device_render(DsDevice *d, float *pcm, size_t frames) {
+    return render_device(d, pcm, frames, nullptr);
+}
+
+#ifdef NFS_JOC_LIVE
+DsResult ds_device_render_joc(DsDevice *d, float *pcm, size_t frames, JocLiveSample *scene) {
+    if (!d || d->joc_block.empty() || !scene) return DSERR_INVALIDPARAM;
+    return render_device(d, pcm, frames, scene);
+}
+#endif
 
 DsResult ds_device_get_stats(DsDevice *d, DsStats *s) {
     if (!d || !s) return DSERR_INVALIDPARAM;
@@ -1694,16 +1837,66 @@ DsResult ds_buffer_lock(DsBuffer *b, uint32_t offset, uint32_t bytes, uint32_t f
     return DS_OK;
 }
 
-DsResult ds_buffer_unlock(DsBuffer *b, uint32_t off1, uint32_t len1, uint32_t off2, uint32_t len2) {
+static DsResult unlock_buffer(DsBuffer *b, uint32_t off1, uint32_t len1, uint32_t off2, uint32_t len2
+#ifdef NFS_JOC_LIVE
+                              , JocCopy copy
+#endif
+) {
     if (DsResult r = check_live(b)) return r;
     if (b->primary) return DSERR_INVALIDCALL;
     if ((uint64_t)off1 + len1 > b->bytes || (len2 && (uint64_t)off2 + len2 > b->bytes)) return DSERR_INVALIDPARAM;
-    std::lock_guard<std::mutex> g(b->dev->m);
-    if (b->lost) return DSERR_BUFFERLOST;
-    if (len1) memcpy(b->committed + off1, b->mem + off1, len1);
-    if (len2) memcpy(b->committed + off2, b->mem + off2, len2);
+#ifdef NFS_JOC_LIVE
+    uint64_t wait = joc_trace_in_snd_unlock() ? joc_trace_stamp() : 0;
+    uint64_t locked = 0, copied = 0, committed = 0;
+#endif
+    {
+        std::lock_guard<std::mutex> g(b->dev->m);
+#ifdef NFS_JOC_LIVE
+        if (wait) locked = joc_trace_stamp();
+#endif
+        if (b->lost) {
+#ifdef NFS_JOC_LIVE
+            JOC_AT(UNLOCK_WAIT, ds_device_joc_trace_id(b->dev), wait, locked,
+                   off1, len1 + len2, (uint32_t)DSERR_BUFFERLOST, 0, 0, 0);
+#endif
+            return DSERR_BUFFERLOST;
+        }
+        if (len1) memcpy(b->committed + off1, b->mem + off1, len1);
+        if (len2) memcpy(b->committed + off2, b->mem + off2, len2);
+#ifdef NFS_JOC_LIVE
+        if (wait) copied = joc_trace_stamp();
+        if (copy) b->backing->has_joc = true;
+        if (b->backing->has_joc) {
+            joc_commit(b, off1, len1, copy);
+            joc_commit(b, off2, len2, copy);
+            if (wait) committed = joc_trace_stamp();
+        }
+#endif
+    }
+#ifdef NFS_JOC_LIVE
+    if (wait) {
+        uint32_t output = ds_device_joc_trace_id(b->dev);
+        JOC_AT(UNLOCK_WAIT, output, wait, locked, off1, len1 + len2, 0, 0, 0, 0);
+        JOC_AT(PCM_COPY, output, locked, copied, off1, len1 + len2, 0, 0, 0, 0);
+        if (committed) JOC_AT(COMMIT, output, copied, committed, off1, len1 + len2, copy != nullptr, 0, 0, 0);
+    }
+#endif
     return DS_OK;
 }
+
+DsResult ds_buffer_unlock(DsBuffer *b, uint32_t off1, uint32_t len1, uint32_t off2, uint32_t len2) {
+#ifdef NFS_JOC_LIVE
+    return unlock_buffer(b, off1, len1, off2, len2, nullptr);
+#else
+    return unlock_buffer(b, off1, len1, off2, len2);
+#endif
+}
+
+#ifdef NFS_JOC_LIVE
+DsResult ds_buffer_unlock_joc(DsBuffer *b, uint32_t off1, uint32_t len1, uint32_t off2, uint32_t len2, JocCopy copy) {
+    return unlock_buffer(b, off1, len1, off2, len2, copy);
+}
+#endif
 
 DsResult ds_buffer_play(DsBuffer *b, uint32_t flags) {
     if (DsResult r = check_live(b)) return r;

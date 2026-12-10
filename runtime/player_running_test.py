@@ -19,6 +19,7 @@
 
 
 
+
 """
 import os
 import shutil
@@ -33,18 +34,11 @@ ROOT = Path(__file__).resolve().parent
 SCRIPT = (ROOT / 'player_running.sh').read_text()
 SUFFIX = '/qwfake/NFSMW.app/Contents/MacOS/NFSMW'
 CSUFFIX = '/qwfake/NFS Carbon Native.app/Contents/MacOS/NFSCarbon'
+COMBINED_SUFFIX = '/qwfake/NFS Most Wanted + Carbon Native.app/Contents/MacOS/NFSCombined'
 
 
-def make_game(d):
-    g = Path(d) / 'qwfake/NFSMW.app/Contents/MacOS/NFSMW'
-    g.parent.mkdir(parents=True)
-    shutil.copy('/bin/sleep', g)
-    subprocess.run(['codesign', '-f', '-s', '-', str(g)], capture_output=True)
-    return g
-
-
-def make_carbon(d):
-    g = Path(d) / 'qwfake/NFS Carbon Native.app/Contents/MacOS/NFSCarbon'
+def make_app(d, suffix):
+    g = Path(d + suffix)
     g.parent.mkdir(parents=True)
     shutil.copy('/bin/sleep', g)
     subprocess.run(['codesign', '-f', '-s', '-', str(g)], capture_output=True)
@@ -60,18 +54,15 @@ def spawn(cmd, orphan):
 
 
 def reported(d, script_text):
-    sp = Path(d) / 'port/runtime/player_running.sh'
-    sp.parent.mkdir(parents=True, exist_ok=True)
-    sp.write_text(script_text)
-    env = dict(os.environ, NFS_RUNS=f'{d}/runs', PLAYER_RUNNING_GAME=SUFFIX, PLAYER_RUNNING_CARBON=CSUFFIX)
-    return subprocess.run(['sh', str(sp)], capture_output=True, text=True, env=env).returncode == 0
+    return run_script(d, script_text).returncode == 0
 
 
 def run_script(d, script_text):
     sp = Path(d) / 'port/runtime/player_running.sh'
     sp.parent.mkdir(parents=True, exist_ok=True)
     sp.write_text(script_text)
-    env = dict(os.environ, NFS_RUNS=f'{d}/runs', PLAYER_RUNNING_GAME=SUFFIX, PLAYER_RUNNING_CARBON=CSUFFIX)
+    env = dict(os.environ, NFS_RUNS=f'{d}/runs', PLAYER_RUNNING_GAME=SUFFIX, PLAYER_RUNNING_CARBON=CSUFFIX,
+               PLAYER_RUNNING_COMBINED=COMBINED_SUFFIX)
     return subprocess.run(['sh', str(sp)], capture_output=True, text=True, env=env)
 
 
@@ -82,10 +73,10 @@ def stop(pid):
         pass
 
 
-def cases(script_text):
+def cases(script_text, *, combined=False):
     bad = []
     with tempfile.TemporaryDirectory() as d:
-        game = make_game(d)
+        game = make_app(d, SUFFIX)
         (Path(d) / 'runs/slots').mkdir(parents=True)
         pids = []
         try:
@@ -117,7 +108,7 @@ def cases(script_text):
             if reported(d, script_text):
                 bad.append('stopped game')
             # Carbon app (installed or Desktop copy): a process named NFSCarbon inside an .app bundle
-            cg = make_carbon(d)
+            cg = make_app(d, CSUFFIX)
             p = spawn(f"'{cg}' 60", True); pids.append(p); time.sleep(0.5)
             if not reported(d, script_text):
                 bad.append('carbon game')
@@ -132,6 +123,28 @@ def cases(script_text):
             if reported(d, script_text):
                 bad.append('carbon argv-only')
             stop(p)
+            if combined:
+                g = make_app(d, COMBINED_SUFFIX)
+                p = spawn(f"'{g}' 60", False); pids.append(p); time.sleep(0.3)
+                r = run_script(d, script_text)
+                reported_pid, _, reported_path = r.stdout.rstrip().partition(' ')
+                if r.returncode != 0 or reported_pid != str(p) or not reported_path.endswith(COMBINED_SUFFIX):
+                    bad.append('combined game')
+                slot = Path(d) / 'runs/slots/999996'
+                slot.write_text(f'run {p}\n')
+                if reported(d, script_text):
+                    bad.append('combined launcher slot')
+                stop(p); os.waitpid(p, 0)
+                pids.remove(p)
+                slot.unlink()
+                quoting = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)', str(g)])
+                p = quoting.pid
+                pids.append(p); time.sleep(0.3)
+                if reported(d, script_text):
+                    bad.append('combined argv-only')
+                stop(p)
+                quoting.wait()
+                pids.remove(p)
             # marker folder of the player's own launcher
             mk = Path(d) / 'runs/player'
             mk.mkdir()
@@ -154,7 +167,7 @@ def cases(script_text):
     return bad
 
 
-good = cases(SCRIPT)
+good = cases(SCRIPT, combined=True)
 OLD = '#!/bin/sh\n[ -n "$(pgrep -fl NFSMW.app/Contents/MacOS 2>/dev/null)" ]\n'
 obad = cases(OLD)
 nofilter = SCRIPT.replace('case "$ours" in *" $p "*) continue;; esac', ':')
@@ -166,11 +179,11 @@ assert PPID_LINE in SCRIPT
 launchd = SCRIPT.replace(PPID_LINE, '        [ "$(ps -p "$p" -o ppid= 2>/dev/null | tr -d " ")" = 1 ] || continue\n' + PPID_LINE)
 lbad = cases(launchd)
 # the script before the Carbon rule: only NFSMW is looked for
-nocarbon = SCRIPT.replace("pgrep -x 'NFSMW|NFSCarbon'", 'pgrep -x NFSMW')
+nocarbon = SCRIPT.replace("pgrep -x 'NFSMW|NFSCarbon|NFSCombined'", 'pgrep -x NFSMW')
 assert nocarbon != SCRIPT
 cbad = cases(nocarbon)
 print(f'player_running no-Carbon copy: {len(cbad)} failed cases {cbad}')
-print(f'player_running good script: {12 - len(good)}/10 cases' + (f' FAILED {good}' if good else ''))
+print(f'player_running good script: {15 - len(good)}/15 cases' + (f' FAILED {good}' if good else ''))
 print(f'player_running old-pattern copy: {len(obad)} failed cases {obad}')
 print(f'player_running launchd-parent copy: {len(lbad)} failed cases {lbad}')
 print(f'player_running filter-removed copy: {len(fbad)} failed cases {fbad}')

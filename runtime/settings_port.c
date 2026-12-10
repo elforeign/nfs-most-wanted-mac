@@ -88,8 +88,9 @@ static Setting s_look = {.id = "graphics.look_preset", .category = SET_PICTURE, 
 static Setting s_look_data = {.id = "graphics.look_data", .type = SET_CHOICE, .hidden = 1,
     .choices = (const char *const[]){"PC", "X360"}, .values = (const char *const[]){"pc", "x360"},
     .nchoices = 2, .env = "NFS_VISUALLOOK", .restart = 1};
-static Setting s_look_contact = {.id = "graphics.look_contact_shadows", .type = SET_TOGGLE, .hidden = 1,
-    .def = 1, .env = "NFS_SSAO", .live_env = 1, .apply = live_picture_apply_reload};
+static Setting s_look_contact = {.id = "graphics.look_contact_shadows", .category = SET_PICTURE, .order = 52, .label = "Contact shadows",
+    .help = "Soft shading where objects meet the ground and walls. Up to 1 ms GPU. Ray-traced sun shadows replace it in races.",
+    .type = SET_TOGGLE, .def = 1, .env = "NFS_SSAO", .live_env = 1, .apply = live_picture_apply_reload};
 static Setting s_look_smoke = {.id = "graphics.look_soft_smoke", .type = SET_TOGGLE, .hidden = 1,
     .def = 1, .env = "NFS_SOFT_SMOKE", .live_env = 1, .apply = live_picture_apply_reload};
 static Setting s_look_fog = {.id = "graphics.look_fog", .type = SET_CHOICE, .hidden = 1,
@@ -129,6 +130,104 @@ HEAD(h_wsurf, "world.h_surfaces", SET_WORLD, 48, "Surfaces and weather", "Materi
 HEAD(h_wdet, "world.h_detail", SET_WORLD, 108, "Detail and textures", "How far detail reaches and which texture sets load.");
 HEAD(h_career, "gameplay.h_career", SET_GAMEPLAY, 5, "Career", "Rules of your career and the game's start-up.");
 HEAD(h_cheats, "gameplay.h_cheats", SET_GAMEPLAY, 100, "Changes your save", "These change what your save contains.");
+
+// ---------------- World and Cars: ray tracing, night lighting, headlights, car mirror ----------------
+// Restart rows: each only sets the NFS_* switch that carries it (settings.h). The ray-tracing rows are hidden on a
+// Mac without ray tracing from render shaders (M3 or later); one info row says why. A `needs` callback dims a row
+// whose dependency is off and shows the reason as its help.
+int rt_menu_ray_tracing(void);               // rt_path.m
+int rt_menu_path_tracing(void);
+static const char *const kBin[] = {"0", "1"};
+static const char *const kBounce[] = {"Off", "Screen", "World probes"}, *const kBounceV[] = {"off", "1", "off"};
+static int env_off(const char *name) {
+    const char *e = getenv(name);
+    return e && (!strcmp(e, "0") || !strcasecmp(e, "off"));
+}
+static int clock_off(void) {
+    const char *w = getenv("NFS_WORLD_LIGHTING");
+    return env_off("NFS_DAYNIGHT") && !(w && !strcmp(w, "neutral-d65"));
+}
+static int path_on(void) { return settings_get("graphics.path_trace") == 1; }
+static const char *need_replaced(void) { return path_on() ? "Path tracing replaces this" : NULL; }
+static const char *need_clock(void) { return clock_off() ? "Needs Day-night lighting" : NULL; }
+static const char *need_lamp_shadows(void) {
+    return need_replaced() ? need_replaced() : settings_get("graphics.rt_shadows") == 0 ? "Needs Ray-traced lamp shadows" : NULL;
+}
+static const char *need_any_shadows(void) {
+    return need_replaced() ? need_replaced() :
+        settings_get("graphics.rt_shadows") == 0 && settings_get("graphics.rt_sun_shadows") == 0 ? "Needs Ray-traced lamp or sun shadows" : NULL;
+}
+// World probes trace the world ray scene, which the lamp or sun shadows build; Screen builds its own.
+static const char *need_bounce(void) {
+    return need_replaced() ? need_replaced() : need_clock() ? need_clock() :
+        settings_get("graphics.rt_bounce") == 2 && settings_get("graphics.rt_shadows") == 0 &&
+        settings_get("graphics.rt_sun_shadows") == 0 ? "Needs Ray-traced lamp or sun shadows" : NULL;
+}
+static const char *need_path(void) {
+    return clock_off() ? "Needs Day-night lighting" : settings_get("graphics.antialiasing") > 0 ? "Needs Anti-aliasing Off" :
+           settings_get("graphics.hdr_output") != 1 ? "Needs HDR output Off" : NULL;
+}
+static const char *need_beam(void) {
+    return clock_off() ? "Needs Day-night lighting" : settings_get("graphics.headlight_projection") == 0 ? "Needs Projected headlights" : NULL;
+}
+static const char *need_lamp_cars(void) {
+    return clock_off() ? "Needs Day-night lighting" : settings_get("graphics.daynight_lamps") == 0 ? "Needs Street-lamp light pools" : NULL;
+}
+// Bounce light: Screen is NFS_RT_GI, World probes is NFS_RT_BOUNCE (alternatives); the second switch is exported at start-up.
+static void bounce_export(int v) { if (v == 2) setenv("NFS_RT_BOUNCE", "1", 1); }
+#define RTROW(var, id_, cat, ord, text, helptext, envname, def_, needsfn) static Setting var = {.id = id_, .category = cat, .order = ord, \
+    .label = text, .help = helptext, .type = SET_TOGGLE, .values = kBin, .def = def_, .env = envname, .restart = 1, .needs = needsfn}
+HEAD(h_rt, "world.h_rt", SET_WORLD, 150, "Ray tracing", "Needs an M3 or later Mac. Each change needs a restart.");
+HEAD(h_exp, "world.h_experimental", SET_WORLD, 160, "Experimental", "Heavy, still being tuned; may change. Needs restart.");
+static void rt_info(char *buf, int n) { snprintf(buf, (size_t)n, "needs a Mac with an M3 chip or later"); }
+static Setting s_rt_info = {.id = "world.rt_info", .category = SET_WORLD, .order = 151, .label = "Ray tracing", .type = SET_INFO, .pref = "",
+    .value_text = rt_info, .hidden = 1};
+RTROW(s_rt_shadows, "graphics.rt_shadows", SET_WORLD, 151, "Ray-traced lamp shadows",
+    "Headlights and street lamps cast exact shadows at night. About 5 fps at 4K at night (115 to 110). Needs restart.", "NFS_RT_SHADOWS", 1, need_replaced);
+RTROW(s_rt_sun, "graphics.rt_sun_shadows", SET_WORLD, 152, "Ray-traced sun shadows",
+    "Sharp, accurate sun and moon shadows with contact shading under objects. About 9 fps at 4K at night (119 to 110); GPU +1.1 ms by day. Needs restart.", "NFS_RT_SUN_SHADOWS", 1, need_replaced);
+RTROW(s_car_shadows, "graphics.car_shadows", SET_WORLD, 153, "Car contact shadows",
+    "Cars darken the ground under and beside them from the sun, lamps and headlights. About 6 fps at 4K at night (116 to 110). Needs restart.", "NFS_CAR_SHADOWS", 1, need_any_shadows);
+RTROW(s_rt_road, "graphics.rt_road", SET_WORLD, 154, "Ray-traced wet roads",
+    "Wet roads reflect the true scene in place of the screen-space copy. About 19 fps at 4K in night rain (107 to 88). Needs restart.", "NFS_RT_ROAD_REFLECTIONS", 0, need_lamp_shadows);
+static Setting s_rt_bounce = {.id = "graphics.rt_bounce", .category = SET_WORLD, .order = 161, .label = "Bounce light",
+    .help = "Light bounces off nearby walls and roads onto everything around them. Screen: about 5 fps at 4K (110 to 105). World probes: about 12 fps (110 to 98). Needs restart.",
+    .type = SET_CHOICE, .choices = kBounce, .values = kBounceV, .nchoices = 3, .def = 0, .env = "NFS_RT_GI", .restart = 1,
+    .export_extra = bounce_export, .needs = need_bounce};
+RTROW(s_rt_paint, "graphics.rt_paint", SET_WORLD, 162, "Ray-traced paint reflections",
+    "Your car's paint reflects the real street around it. About 26 fps at 4K at night (110 to 84). Needs restart.", "NFS_RT_PAINT_REFLECTIONS", 0, need_any_shadows);
+RTROW(s_path, "graphics.path_trace", SET_WORLD, 163, "Path tracing",
+    "Full path-traced lighting in races, rebuilt to 4K with MetalFX. Cuts frame rate by more than half (120 to 48 fps at 4K). Single player, SDR, Anti-aliasing off. Needs restart.", "NFS_PATH_TRACE", 0, need_path);
+RTROW(s_blur_shutter, "graphics.blur_shutter", SET_PICTURE, 91, "Longer blur at low fps",
+    "Below 60 fps, motion blur lengthens like a slower camera shutter (up to 2x at 30 fps). 60 fps and up look the same. No fps cost. Needs restart.", "NFS_BLUR_SHUTTER", 1, NULL);
+RTROW(s_lamps, "graphics.daynight_lamps", SET_WORLD, 41, "Street-lamp light pools",
+    "Street lamps throw warm pools of light on the road and walls at night. About 2 fps at 4K (112 to 110). Needs restart.", "NFS_DAYNIGHT_LAMPS", 1, need_clock);
+RTROW(s_streaks, "graphics.flare_streaks", SET_WORLD, 42, "Lamp streaks",
+    "Lamps stretch into light trails as you drive fast at night. No measurable fps cost. Needs restart.", "NFS_FLARE_STREAKS", 1, need_clock);
+RTROW(s_traffic_lights, "graphics.traffic_headlights", SET_WORLD, 43, "Traffic headlights on road",
+    "Other cars light the road ahead of them at night. No measurable fps cost. Needs restart.", "NFS_TRAFFIC_HEADLIGHTS", 1, need_clock);
+static const char *const kCarGround[] = {"Retail", "True"};
+static Setting s_car_ground = {.id = "graphics.car_ground_mirror", .category = SET_WORLD, .order = 91, .label = "Wet-road car reflection",
+    .help = "True mirrors your car about the road under it; Retail mirrors it about its own body, which floats the reflection. No fps cost. Needs restart.",
+    .type = SET_CHOICE, .choices = kCarGround, .values = kBin, .nchoices = 2, .def = 1, .env = "NFS_ROAD_REFLECTION_CAR_GROUND", .restart = 1};
+RTROW(s_beam, "graphics.headlight_projection", SET_CARS, 38, "Projected headlights",
+    "Your low beams light the road, walls and cars ahead like real lamps. About 10 fps at 4K at night (120 to 110). Needs restart.", "NFS_HEADLIGHT_PROJECTION", 1, NULL);
+RTROW(s_auto_beam, "graphics.auto_beam", SET_CARS, 39, "Automatic high beam",
+    "Raises the high beam on dark empty roads and dips it for traffic, lamps and tunnels. About 4 fps at 4K at night (114 to 110). Needs restart.", "NFS_AUTO_BEAM", 1, need_beam);
+RTROW(s_lamp_cars, "graphics.lamp_reflections", SET_CARS, 41, "Street-lamp light on cars",
+    "Street lamps light and highlight car paint; trees fade above each lamp. About 2 fps at 4K (112 to 110). Needs restart.", "NFS_LAMP_REFLECTIONS", 1, need_lamp_cars);
+RTROW(s_local_light, "graphics.car_locallight", SET_CARS, 42, "Nearby lights colour cars",
+    "Signs and scenery lights tint cars driving past them. No measurable cost. Needs restart.", "NFS_CAR_LOCALLIGHT", 1, need_clock);
+static void register_gfx_rows(void) {
+    int rt = rt_menu_ray_tracing(), path = rt_menu_path_tracing();
+    Setting *rt_rows[] = {&s_rt_shadows, &s_rt_sun, &s_car_shadows, &s_rt_road, &s_rt_bounce, &s_rt_paint};
+    for (unsigned i = 0; i < sizeof rt_rows / sizeof *rt_rows; ++i) rt_rows[i]->hidden = !rt;
+    s_path.hidden = !path;
+    s_rt_info.hidden = rt;
+    REG(h_rt); REG(h_exp); REG(s_rt_info); REG(s_rt_shadows); REG(s_rt_sun); REG(s_car_shadows); REG(s_rt_road); REG(s_rt_bounce);
+    REG(s_rt_paint); REG(s_blur_shutter); REG(s_path); REG(s_lamps); REG(s_streaks); REG(s_traffic_lights); REG(s_car_ground); REG(s_beam);
+    REG(s_auto_beam); REG(s_lamp_cars); REG(s_local_light);
+}
 
 #include "cash_cheat.h"
 HEAD(h_cash, "gameplay.h_cash", SET_GAMEPLAY, 130, "Add cash", "One-shot career cash awards, saved with your profile as usual.");
@@ -726,6 +825,7 @@ __attribute__((constructor)) static void settings_port_register(void) {
             kMirrorExposure[k] = x360_label;
         }
     }
+    register_gfx_rows();
     REG(s_look); REG(h_out); REG(h_x360snd); REG(h_pad); REG(h_rumble); REG(h_steer); REG(h_wl); REG(h_wsurf); REG(h_wdet); REG(h_career); REG(h_cheats);
     REG(s_window); REG(s_fullscreen); REG(s_notch); REG(s_overlay); REG(s_clip_resolution); REG(s_cliprec); REG(s_clips_open); REG(s_lan);
     REG(s_stream_heading); REG(s_stream_key); REG(s_stream_forget); REG(s_stream_go); REG(s_stream_stop); REG(s_stream_status);

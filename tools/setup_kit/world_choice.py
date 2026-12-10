@@ -242,7 +242,7 @@ def execute(choice, sources, args):
     events = b.Events(args.events, io.BytesIO())
     events.stage("pc")
     with b.cancellation(), b.exclusive(paths.work / ".setup.lock"):
-        combined_world.prepare(mw, carbon, output, cache, b.ROOT)
+        combined_world.prepare(mw, carbon, output, cache, b.ROOT, events=events)
     events.progress()
     return 0
 

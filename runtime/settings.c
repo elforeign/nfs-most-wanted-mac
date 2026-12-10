@@ -137,6 +137,7 @@ static void load(Setting *s) {
         char buf[64];
         value_str(s, s->value, buf, sizeof buf);
         if (buf[0]) setenv(s->env, buf, 1);
+        if (s->export_extra) s->export_extra(s->value);
     }
 }
 
@@ -295,6 +296,10 @@ static const struct { const char *id, *pc, *x360; } kLook[] = {
     {"graphics.daynight", "off", "off"},
     {"graphics.daynight_mode", "game", "game"},
     {"graphics.daynight_hour", "12", "12"},
+    {"graphics.carbon_rt_sun", "off", "off"},
+    {"graphics.carbon_rt_bounce", "off", "off"},
+    {"graphics.carbon_path_trace", "off", "off"},
+    {"graphics.carbon_lamplight", "off", "off"},
 #else
     {"graphics.postfx", "pc", "x360"},
     {"graphics.tone_curve", "pc", "x360"},
@@ -351,6 +356,24 @@ static const struct { const char *id, *pc, *x360; } kLook[] = {
     {"graphics.tunnel_shadows", "pc", "keep"},
     {"cars.traffic_pilot", "off", "off"},
     {"graphics.look_later_textures", "off", "off"},
+    // Port additions with a row: both retail looks show the game without them; Port keeps each row's default.
+    // One block, so the retail values can be flipped back in one edit.
+    {"graphics.blur_shutter", "0", "0"},
+    {"graphics.rt_shadows", "off", "off"},
+    {"graphics.rt_sun_shadows", "off", "off"},
+    {"graphics.car_shadows", "off", "off"},
+    {"graphics.rt_road", "off", "off"},
+    {"graphics.rt_bounce", "off", "off"},
+    {"graphics.rt_paint", "off", "off"},
+    {"graphics.path_trace", "off", "off"},
+    {"graphics.daynight_lamps", "off", "off"},
+    {"graphics.flare_streaks", "off", "off"},
+    {"graphics.traffic_headlights", "off", "off"},
+    {"graphics.car_ground_mirror", "0", "0"},        // retail mirrors the car body
+    {"graphics.headlight_projection", "off", "off"},
+    {"graphics.auto_beam", "off", "off"},
+    {"graphics.lamp_reflections", "off", "off"},
+    {"graphics.car_locallight", "off", "off"},
 #endif
 };
 #define NLOOK (int)(sizeof kLook / sizeof *kLook)

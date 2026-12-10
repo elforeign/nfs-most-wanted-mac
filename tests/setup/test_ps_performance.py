@@ -16,6 +16,8 @@ The same check fails with the round-two layouts and uncapped estimate.
 Race ECU multiplier (limit 0.002, five speeds per car):
 McLaren F1 max error 0.0000423, absolute cutoff control 0.9995835.
 BMW M3 E92 max error 0.0000020, absolute cutoff control 0.9935897.
+Road-speed cutoff throttle, original -> fixed: DBR9 0.999984 -> 0.000000
+at 289.84 km/h. The control uses the translated, capped MW speedometer.
 """
 import ctypes as ct
 import json
@@ -43,63 +45,143 @@ DONOR_SLOTS = {
 
 
 def ecu_library(work):
-    # Compile the translated ECU and its direct callees from the MW build.
+    # Use both retail paths as shipped, including the indicated-speed cap.
     translated = []
     for shard, address in ((0, '00401D70'), (5, '00452940'),
-                           (30, '006269B0'), (37, '00692840')):
+                           (30, '006269B0'), (34, '0066C610'),
+                           (37, '00692640'), (37, '00692840')):
         path = ROOT / f'recomp/out/speed_{shard:02d}.c'
-        match = re.search(rf'^void f_{address}\(Cpu[^\n]*\n.*?^}}', path.read_text(), re.M | re.S)
+        match = re.search(rf'^void f_{address}(?:_orig)?\(Cpu[^\n]*\n.*?^}}', path.read_text(), re.M | re.S)
         assert match, (path.name, address)
-        translated.append(match[0])
+        function = match[0]
+        if address == '00692840':
+            function = re.sub(r'^void f_00692840(?:_orig)?\(', 'void f_00692840_orig(', function)
+        translated.append(function)
+    header = (ROOT / 'runtime/car_performance_attrib_impl.h').read_text()
+    production = header[header.index('typedef struct PerformanceAllocation'):header.index('static void performance_link')]
+    production += header[header.index('static void performance_bind_road_limiter'):header.index('static int apply_performance')]
     harness = r'''
 #include "runtime.h"
+#include "car_performance.h"
 #include <assert.h>
+#include <stdlib.h>
+#include <strings.h>
 
 static uint8_t memory[0x9205e4];
 uint8_t *G = memory;
-enum { RACER = 0x200, ENGINE = 0x400, VTABLE = 0x500, STACK = 0x100 };
-enum { GET_GEAR = 1, GET_SPEED };
+enum { RACER = 0x500, ENGINE = 0x800, VTABLE = 0x900, STACK = 0x400 };
+enum { VEHICLE = 0xa00, TRANSMISSION = 0xb00, TIRES = 0xc00, BLEND = 0xd00, PARENT = 0xe00, BLENDED_ENGINE = 0xf00 };
+enum { GET_GEAR = 1, GET_SPEED, GET_TUNINGS };
+enum { PVEHICLE_VTABLE = 0x8aa828 };
 static float vehicle_speed;
 
+void f_00692640(Cpu *c);
+void f_00692840_orig(Cpu *c);
+static void fail(const char *message) { (void)message; abort(); }
+static uint32_t gmalloc(uint32_t size) { (void)size; abort(); }
+static void gfree(uint32_t address) { (void)address; abort(); }
+void f_00672FE0_orig(Cpu *c) { (void)c; abort(); }
+
 void dispatch(Cpu *c, uint32_t target) {
+    if (target==GET_TUNINGS) {
+        assert(c->ecx==VEHICLE);
+        c->eax=0;
+        c->esp+=4;
+        return;
+    }
     assert(c->ecx == RACER + 0x4c);
     switch (target) {
-        case GET_GEAR: c->eax = 2; break;
-        case GET_SPEED: x87_push(c, vehicle_speed); break;
+        case GET_GEAR: c->eax = M32(RACER+0x84); break;
+        case GET_SPEED:
+            if (M32(RACER+0x48)) { f_00692640(c); return; }
+            x87_push(c, vehicle_speed);
+            break;
         default: assert(0);
     }
     c->esp += 4;
 }
 
 TRANSLATED
+PRODUCTION
 
-float probe_ecu(const void *engine, float speed) {
-    const float throttle = 0.75f;
+static void init_racer(const void *engine, float speed, unsigned gear) {
     memcpy(G + ENGINE, engine, 0x60);
     M32(RACER + 0x14c) = ENGINE;
+    M32(RACER + 0x148) = 0;
+    M8(RACER + 0x154) = 0;
     M32(RACER + 0x4c) = VTABLE;
+    M32(RACER + 0x84) = gear;
     M32(VTABLE + 4) = GET_GEAR;
     M32(VTABLE + 0x18) = GET_SPEED;
-    MF32(RACER + 0x8c) = throttle;
+    MF32(RACER + 0x8c) = 0.75f;
     // Retail MW constants referenced by DoECU.
     MF32(0x890958) = 0.44703f;
     MF32(0x890968) = 0.0f;
     MF32(0x89096c) = 1.0f;
     vehicle_speed = speed;
+}
+
+static float run_ecu(void (*ecu)(Cpu *)) {
     Cpu cpu = {.ecx = RACER, .esp = STACK, .cw = 0x37f};
-    f_00692840(&cpu);
+    ecu(&cpu);
     assert(cpu.esp == STACK + 4 && cpu.top == 0);
-    return MF32(RACER + 0x8c) / throttle;
+    return MF32(RACER + 0x8c) / 0.75f;
+}
+
+float probe_ecu(const void *engine, float speed) {
+    M32(RACER + 0x48) = 0;
+    init_racer(engine,speed,2);
+    return run_ecu(f_00692840_orig);
+}
+
+float probe_road_ecu(const CarPerformance *record,const char *name,const void *engine,
+                     float speed,unsigned gear,unsigned blended,unsigned original) {
+    init_racer(engine,speed,gear);
+    M32(RACER + 0x48) = VEHICLE;
+    M32(VEHICLE) = PVEHICLE_VTABLE;
+    MF32(VEHICLE + 0x74) = speed;
+    M32(PVEHICLE_VTABLE + 0xcc) = GET_TUNINGS;
+    M32(RACER + 0x160) = TRANSMISSION;
+    M32(RACER + 0x174) = TIRES;
+    M16(TRANSMISSION) = M16(TRANSMISSION + 2) = 3;
+    M16(TRANSMISSION + 4) = 4;
+    MF32(TRANSMISSION + 0x10) = MF32(TRANSMISSION + 0x80) = 1;
+    MF32(TIRES + 0x30) = MF32(TIRES + 0x34) = 26; // 0.3302 m radius.
+    float idle=MF32(ENGINE + 0x5c), redline=MF32(ENGINE + 0x58);
+    MF32(RACER + 0xf4) = idle*0.10471976f + speed*(redline-idle)/(0.3302f*redline);
+    MF32(0x890dc4) = 0.01f;
+    MF32(0x897188) = 0.002f;
+    MF32(0x8a9388) = 0.0254f;
+    MF32(0x8933d4) = 0.5f;
+    MF32(0x8a9398) = 0.10471976f;
+    MF32(0x8a9394) = 9.549296f;
+    if (blended) {
+        M32(RACER+0x148) = BLEND;
+        M32(RACER+0x14c) = BLENDED_ENGINE;
+        M8(RACER+0x154) = 1;
+        M32(BLEND+0x10) = PARENT;
+        M32(PARENT+0x18) = ENGINE;
+        memcpy(G+BLENDED_ENGINE,engine,0x60);
+    }
+    performance_bind_road_limiter(1,ENGINE,record,name);
+    float multiplier=run_ecu(original ? f_00692840_orig : f_00692840);
+    performance_release(1);
+    assert(!performance_road_limiters);
+    return multiplier;
 }
 '''
     path = work / 'ecu.c'
-    path.write_text(harness.replace('TRANSLATED', '\n\n'.join(translated)))
+    path.write_text(harness.replace('TRANSLATED', '\n\n'.join(translated)).replace('PRODUCTION', production))
     binary = work / 'ecu.dylib'
     subprocess.run(['clang', '-std=c11', '-Wno-parentheses-equality', '-dynamiclib',
-                    '-I', str(ROOT / 'recomp'), str(path), '-o', str(binary)], check=True)
+                    '-I', str(ROOT / 'recomp'), '-I', str(ROOT / 'runtime'),
+                    str(path), str(ROOT / 'runtime/car_performance.c'), '-o', str(binary)], check=True)
     lib = ct.CDLL(str(binary))
     lib.probe_ecu.argtypes = [ct.c_void_p, ct.c_float]
     lib.probe_ecu.restype = ct.c_float
+    lib.probe_road_ecu.argtypes = [ct.POINTER(Record), ct.c_char_p, ct.c_void_p, ct.c_float,
+                                  ct.c_uint, ct.c_uint, ct.c_uint]
+    lib.probe_road_ecu.restype = ct.c_float
     return lib
 
 
@@ -123,6 +205,28 @@ def check_speed_limiter(ecu, source, car, engine):
     tolerance = 0.002
     assert all(error <= tolerance for error in errors), (car, speeds, actual, expected)
     assert max(broken_errors) > tolerance, (car, speeds, broken, expected)
+
+
+def check_road_speed_limiter(ecu, lib, record, native, car, donor, limits):
+    stock = layout(native, 'engine', ref(native, hash32(donor.lower()), 'engine', '<'), 0x60)
+    engine = ct.create_string_buffer(stock)
+    lib.car_performance_layout(ct.byref(record), 0, False, stock, stock, engine)
+    onset, cutoff = (mph * ct.c_float(0.44703).value for mph in struct.unpack('<2f', limits))
+
+    def probe(name, speed, gear=2, blended=False, original=False):
+        return ecu.probe_road_ecu(ct.byref(record), name.encode(), engine, speed, gear, blended, original)
+
+    at_cutoff = cutoff + 0.001
+    actual = probe(car, at_cutoff)
+    broken = probe(car, at_cutoff, original=True)
+    print(f'Road-speed ECU {car}: throttle at {cutoff*3.6:.2f} km/h cutoff {actual:.6f}, original {broken:.6f}')
+    assert actual == 0 and broken >= 0.998
+    assert abs(probe(car, (onset + cutoff) / 2, blended=True) - 0.5) <= 0.002
+    assert probe(car, 100 / 3.6) == probe(car, 100 / 3.6, original=True) == 1
+    assert probe(car, at_cutoff, gear=1) == 1
+    for other in ('EUROPA', 'MR2', 'BMWM3E92'):
+        assert probe(other, 100 / 3.6) == probe(other, 100 / 3.6, original=True) == 1
+        assert probe(other, at_cutoff) == broken
 
 
 def rating_inputs(lib, source, mw, rows, work):
@@ -160,6 +264,7 @@ def rating_inputs(lib, source, mw, rows, work):
     ecu = ecu_library(work)
     check_speed_limiter(ecu, source, 'MCLARENF1', engine)
     check_speed_limiter(ecu, source, 'BMWM3E92', stock_layout('BMWM3E92', 'engine'))
+    return ecu
 
 
 def reference_torque(source, vehicle, idle, limit, rpms=None):
@@ -439,7 +544,7 @@ def main():
                                               ct.c_void_p, ct.c_void_p, ct.c_void_p]
         lib.car_performance_clamp_top_speed.argtypes = [ct.c_void_p, ct.c_float]
         lib.car_performance_clamp_top_speed.restype = ct.c_float
-        rating_inputs(lib, source, mw, rows, work)
+        ecu = rating_inputs(lib, source, mw, rows, work)
         hook = torque_hook_library(work)
         lib.car_performance_torque.argtypes = [ct.POINTER(Record), ct.c_void_p, ct.c_float,
                                                ct.POINTER(ct.c_float)]
@@ -514,6 +619,9 @@ def main():
             refused = malformed_splines(lib, work, output, car, donor)
             actual_sidecars = ps_attrib.sidecars(source_bytes, donor_bytes, car, donor)
             actual_record = read(actual_sidecars['PERFORMANCE.BIN'])
+            if car == 'DBR9':
+                check_road_speed_limiter(ecu, lib, actual_record, mw, car, donor,
+                                         source.raw('vehicle', vehicle, 'SPEED_LIMITER'))
             matched, _ = native_inputs(lib, source, mw, row, actual_record, True,
                                       verify_kits=car not in siblings)
             if matched:

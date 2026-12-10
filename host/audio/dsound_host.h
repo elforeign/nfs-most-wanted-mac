@@ -183,6 +183,9 @@ void ds_device_limit_game_mix(DsDevice *dev, float *pcm6, size_t frames, int sou
 /* Launch-only one-shot, checked by guest cursor polls with the current pause/loading state. Safe on any thread.
  * Requests the shared Audio-menu reopen after 1.5 s; expires after 5 s. NFS_AUDIO_LAUNCH_REOPEN=0 disables it. */
 void ds_device_launch_reopen_tick(DsDevice *dev, int paused);
+#ifdef NFS_JOC_LIVE
+uint32_t ds_device_joc_trace_id(const DsDevice *dev);
+#endif
 /* Output changes (device created/released, output opened, kept across a device re-creation, closed, device changes,
  * underruns) are logged to stderr as "dsound: ..." lines and also passed to fn (NULL: none), from any thread. */
 void ds_set_log(void (*fn)(const char *line));

@@ -100,6 +100,7 @@ typedef struct {
     double wet[WET_RING][CHANNELS];
     uint64_t voice_frames, obstructed_frames, wet_frames, queries;
 } Acoustics;
+typedef struct ObjectExport ObjectExport;
 typedef struct {
     const Layout *layout;
     Pan pan[SLOTS];
@@ -109,6 +110,7 @@ typedef struct {
     unsigned reference_max_error;
     Acoustics *acoustics;
     Binaural *binaural;
+    ObjectExport *objects;
 } Renderer;
 typedef struct {
     SwrContext *resampler;
@@ -179,7 +181,11 @@ static bool positioned(const Trace *trace) {
 }
 
 enum { PLAYER_GINSU = 1, COP_SIREN = 2, PLAYER_SECONDARY = 3, PLAYER_BANK = 4,
-       OPPONENT_ENGINE = 5, COP_ENGINE = 6, COLLISION_STITCH = 9, COLLISION_SCRAPE = 10 };
+       OPPONENT_ENGINE = 5, COP_ENGINE = 6, ROTOR = 8, COLLISION_STITCH = 9, COLLISION_SCRAPE = 10 };
+
+#ifdef JOC_OBJECT_EXPORT
+#include "../media/joc/g4_objects.h"
+#endif
 
 static void prepare_scene(Renderer *renderer, const Mix *mix) {
     Acoustics *a = renderer->acoustics;
@@ -208,6 +214,9 @@ static void prepare_scene(Renderer *renderer, const Mix *mix) {
     if (update_acoustic_scene(a->mesh, &a->scene, listener, a->player, have_player, &a->player_zone)) {
         ++a->epoch;
         memset(a->wet, 0, sizeof a->wet);
+#ifdef JOC_OBJECT_EXPORT
+        if (renderer->objects) memset(renderer->objects->wet, 0, sizeof renderer->objects->wet);
+#endif
         if (renderer->binaural) binaural_cut(renderer->binaural, frame);
     }
 }
@@ -244,7 +253,10 @@ static AcousticVoice *acoustic_voice(Renderer *renderer, const Trace *trace, uin
                             forward.x * arrival.x + forward.y * arrival.y) * (180.0 / 3.141592653589793);
         if (renderer->binaural)
             reflection_angles(&a->scene, source, arrival, bearing, &tap.bearing, &tap.elevation);
-        else pan_gains(renderer->layout, bearing, tap.pan);
+        else {
+            tap.bearing = bearing;
+            pan_gains(renderer->layout, bearing, tap.pan);
+        }
     }
     double wet_before = voice->tap.gain;
     voice->old_tap = voice->tap;
@@ -265,23 +277,29 @@ static AcousticVoice *acoustic_voice(Renderer *renderer, const Trace *trace, uin
     return voice;
 }
 
-static void add_tap(Acoustics *a, const Tap *tap, uint64_t frame, double sample, unsigned channels) {
+static void add_tap(Renderer *renderer, const Tap *tap, uint64_t frame, double sample) {
+    Acoustics *a = renderer->acoustics;
     unsigned delay = (unsigned)tap->delay;
     double fraction = tap->delay - delay;
     unsigned first = (frame + delay) % WET_RING;
     unsigned second = (first + 1) % WET_RING;
-    for (unsigned ch = 0; ch < channels; ++ch) {
+    for (unsigned ch = 0; ch < renderer->layout->channels; ++ch) {
         double wet = sample * tap->gain * tap->pan[ch];
         a->wet[first][ch] += wet * (1 - fraction);
         a->wet[second][ch] += wet * fraction;
     }
+#ifdef JOC_OBJECT_EXPORT
+    if (renderer->objects) {
+        objects_reflection(renderer->objects, tap, first, sample * tap->gain * (1 - fraction));
+        objects_reflection(renderer->objects, tap, second, sample * tap->gain * fraction);
+    }
+#endif
 }
 
 static double apply_acoustics(Renderer *renderer, AcousticVoice *voice, uint64_t frame,
                               double dry, bool audible, bool score,
                               BinauralVoice *early, BinauralVoice *old_early) {
     Acoustics *a = renderer->acoustics;
-    unsigned channels = renderer->layout->channels;
     double mix = 1 - voice->transition / 512.0;
     if (voice->transition) --voice->transition;
     if (renderer->binaural) {
@@ -289,8 +307,8 @@ static double apply_acoustics(Renderer *renderer, AcousticVoice *voice, uint64_t
         if (old_early && mix < 1)
             binaural_sample(renderer->binaural, old_early, frame, dry * (1 - mix) * voice->old_tap.gain);
     } else {
-        if (dry && voice->tap.gain && mix) add_tap(a, &voice->tap, frame, dry * mix, channels);
-        if (dry && voice->old_tap.gain && mix < 1) add_tap(a, &voice->old_tap, frame, dry * (1 - mix), channels);
+        if (dry && voice->tap.gain && mix) add_tap(renderer, &voice->tap, frame, dry * mix);
+        if (dry && voice->old_tap.gain && mix < 1) add_tap(renderer, &voice->old_tap, frame, dry * (1 - mix));
     }
 
     double direct = acoustic_shadow(&voice->shadow, voice->path.obstruction, dry, audible);
@@ -434,6 +452,9 @@ static void add_dry(Renderer *renderer, Planes *planes, const Block *block,
     const Trace *trace = &block->trace;
     bool ramp = trace->kind == RAMP;
     Pan *pan = positioned(trace) ? start_pan(renderer, trace, trace->frame + in) : NULL;
+#ifdef JOC_OBJECT_EXPORT
+    int slot = pan && renderer->objects ? objects_voice_slot(renderer->objects, trace) : -1;
+#endif
     Energy *energy = pan && score ? voice_energy(renderer, trace) : NULL;
     Binaural *binaural = pan ? renderer->binaural : NULL;
     BinauralVoice *head = binaural && trace->frame + in + count > binaural->warmup
@@ -469,6 +490,9 @@ static void add_dry(Renderer *renderer, Planes *planes, const Block *block,
             double mono = binaural ? copysign(sqrt(horizontal), block->samples[in + i]) : scale;
             double direct = acoustic ? apply_acoustics(renderer, acoustic, trace->frame + in + i,
                                                        mono, audible, score, early, old_early) : mono;
+#ifdef JOC_OBJECT_EXPORT
+            if (slot >= 0) objects_direct(renderer->objects, slot, out + i, direct, gains);
+#endif
             if (head) binaural_sample(binaural, head, trace->frame + in + i, direct);
             for (unsigned ch = 0; ch < renderer->layout->channels; ++ch) {
                 object[ch] = scale * gains[ch];
@@ -492,6 +516,12 @@ static void add_dry(Renderer *renderer, Planes *planes, const Block *block,
 static void render_slice(Renderer *renderer, const Mix *mix, unsigned offset, unsigned count,
                          bool score, Planes *planes, float *output) {
     memset(planes, 0, sizeof *planes);
+#ifdef JOC_OBJECT_EXPORT
+    if (renderer->objects) {
+        memset(renderer->objects->removed, 0, sizeof renderer->objects->removed);
+        memset(renderer->objects->stems, 0, sizeof renderer->objects->stems);
+    }
+#endif
     if (renderer->acoustics && !offset) prepare_scene(renderer, mix);
     for (unsigned ch = 0; ch < NATIVE; ++ch) {
         float tail = mix->start.from[wave_to_ea[ch]];
@@ -525,6 +555,9 @@ static void render_slice(Renderer *renderer, const Mix *mix, unsigned offset, un
     }
     for (unsigned i = 0; i < count; ++i) {
         double *wet = renderer->acoustics ? renderer->acoustics->wet[(mix->start.frame + offset + i) % WET_RING] : NULL;
+#ifdef JOC_OBJECT_EXPORT
+        if (wet && renderer->objects) objects_flush_wet(renderer->objects, mix->start.frame + offset + i, i);
+#endif
         for (unsigned ch = 0; ch < renderer->layout->channels; ++ch) {
             double sample = planes->split[ch][i];
             if (wet) {
@@ -675,7 +708,7 @@ static void wave_write(const Wave *wave, const char *path, double master) {
 }
 
 static Wave render_trace(const char *path, const Layout *layout, uint64_t start, uint64_t frames,
-                         const CollisionMesh *mesh, FILE *log, Binaural *binaural) {
+                         const CollisionMesh *mesh, FILE *log, Binaural *binaural, ObjectExport *objects) {
     FILE *input = fopen(path, "rb");
     require(input != NULL, "could not open trace");
     char magic[8];
@@ -694,7 +727,7 @@ static Wave render_trace(const char *path, const Layout *layout, uint64_t start,
             binaural->warmup = start > WET_RING + HEAD_TAIL ? start - WET_RING - HEAD_TAIL : 0;
         }
     }
-    Renderer renderer = {.layout = layout, .binaural = binaural};
+    Renderer renderer = {.layout = layout, .binaural = binaural, .objects = objects};
     if (mesh) {
         renderer.acoustics = calloc(1, sizeof *renderer.acoustics);
         require(renderer.acoustics != NULL, "could not allocate acoustic voices");
@@ -708,6 +741,9 @@ static Wave render_trace(const char *path, const Layout *layout, uint64_t start,
     require(timing != NULL, "could not allocate timings");
     uint64_t cursor = 0, rendered = 0, chunk_ns = 0, total = 0;
     while (rendered < frames && read_mix(input, &mix, active, cursor)) {
+#ifdef JOC_OBJECT_EXPORT
+        if (objects) objects_observe(objects, &mix);
+#endif
         unsigned offset = 0;
         while (offset < mix.start.frames && rendered < frames) {
             unsigned count = mix.start.frames - offset;
@@ -715,6 +751,12 @@ static Wave render_trace(const char *path, const Layout *layout, uint64_t start,
             bool score = frame >= start;
             uint64_t limit = score ? frames - rendered : start - frame;
             if (score && limit > CHUNK - rendered % CHUNK) limit = CHUNK - rendered % CHUNK;
+#ifdef JOC_OBJECT_EXPORT
+            if (objects && score) {
+                if (frame == objects->next) objects_select(objects, active, mesh != NULL);
+                if (limit > objects->next - frame) limit = objects->next - frame;
+            }
+#endif
             if (count > limit) count = (unsigned)limit;
 
             Planes planes;
@@ -728,6 +770,9 @@ static Wave render_trace(const char *path, const Layout *layout, uint64_t start,
                 chunk_ns += cpu_ns() - begin;
                 check_reference(&renderer, &mix, &planes, offset, count);
                 wave_resample(&wave, binaural ? headphones : samples, count);
+#ifdef JOC_OBJECT_EXPORT
+                if (objects) objects_samples(objects, samples, count);
+#endif
                 rendered += count;
                 if (!(rendered % CHUNK)) {
                     timing[chunks++] = chunk_ns;
@@ -851,10 +896,14 @@ int main(int argc, char **argv) {
     require(argc >= 6 && !(argc % 2),
             "usage: g4_dry TRACE START_FRAME FRAMES OUTPUT_51.wav OUTPUT_71.wav"
             " [--acoustics MESH [--acoustic-log TSV]]"
+#ifdef JOC_OBJECT_EXPORT
+            " [--objects-out SCENE]"
+#endif
             " [--binaural STEREO.wav | --binaural-raw STEREO.f32le] [--hrtf SUBSET [--yaw-sweep DEGREES]]");
     uint64_t start = frames_arg(argv[2]), frames = frames_arg(argv[3]);
     require(frames >= CHUNK && frames <= INT_MAX && start <= UINT64_MAX - frames, "invalid output extent");
     const char *mesh_path = NULL, *log_path = NULL, *binaural_path = NULL, *yaw_arg = NULL, *hrtf_path = NULL;
+    const char *objects_path = NULL;
     bool raw = false;
     for (int i = 6; i < argc; i += 2) {
         if (!strcmp(argv[i], "--acoustics") && !mesh_path) mesh_path = argv[i + 1];
@@ -865,6 +914,9 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "--hrtf") && !hrtf_path) hrtf_path = argv[i + 1];
         else if (!strcmp(argv[i], "--yaw-sweep") && !yaw_arg) yaw_arg = argv[i + 1];
+#ifdef JOC_OBJECT_EXPORT
+        else if (!strcmp(argv[i], "--objects-out") && !objects_path) objects_path = argv[i + 1];
+#endif
         else require(false, "unknown or repeated option");
     }
     require(!log_path || mesh_path, "--acoustic-log requires --acoustics");
@@ -878,7 +930,7 @@ int main(int argc, char **argv) {
         sweep = strtod(yaw_arg, &end);
         require(end != yaw_arg && !*end && sweep >= 0 && sweep <= 180, "--yaw-sweep must be in [0, 180] degrees");
     }
-    const char *paths[] = {argv[1], argv[4], argv[5], mesh_path, log_path, binaural_path, hrtf_path};
+    const char *paths[] = {argv[1], argv[4], argv[5], mesh_path, log_path, binaural_path, hrtf_path, objects_path};
     for (unsigned i = 0; i < sizeof paths / sizeof *paths; ++i)
         for (unsigned j = 0; paths[i] && j < i; ++j)
             require(!paths[j] || strcmp(paths[i], paths[j]), "input and output paths must be distinct");
@@ -895,17 +947,24 @@ int main(int argc, char **argv) {
     require(!log_path || log, "could not open acoustic log");
     if (log) fputs("frame\temitter\tslot\tgeneration\tfamily\tcovered\tenclosed\tsource_covered\tzone\tsource_zone\tea_portal\tblocked\tocclusion\twet_before\twet_gain\tdelay_ms\tsurface\troof_m\tx\ty\tz\n", log);
     const CollisionMesh *acoustics = mesh_path ? &mesh : NULL;
-    Wave a = render_trace(argv[1], &surround51, start, frames, acoustics, log, NULL);
+    ObjectExport *objects = NULL;
+#ifdef JOC_OBJECT_EXPORT
+    if (objects_path) objects = objects_open(objects_path, start, frames);
+#endif
+    Wave a = render_trace(argv[1], &surround51, start, frames, acoustics, log, NULL, objects);
     if (log) require(!fclose(log), "could not write acoustic log");
-    Wave b = render_trace(argv[1], &surround71, start, frames, acoustics, NULL, NULL);
+    Wave b = render_trace(argv[1], &surround71, start, frames, acoustics, NULL, NULL, NULL);
     double peak = fmax(wave_peak(&a), wave_peak(&b));
     double master = peak > wave_ceiling ? wave_ceiling / peak : 1;
+#ifdef JOC_OBJECT_EXPORT
+    if (objects) objects_close(objects, master);
+#endif
     wave_write(&a, argv[4], master);
     wave_write(&b, argv[5], master);
     printf("wav_frames=%d wav_rate=%d wav_bits=24 peak_before_gain=%.9f shared_gain_db=%.4f\n",
            a.frames, WAVE_RATE, peak, 20 * log10(master));
     if (binaural) {
-        Wave headphones = render_trace(argv[1], &surround51, start, frames, acoustics, NULL, binaural);
+        Wave headphones = render_trace(argv[1], &surround51, start, frames, acoustics, NULL, binaural, NULL);
         if (raw) {
             FILE *file = fopen(binaural_path, "wb");
             size_t samples = (size_t)headphones.frames * 2;

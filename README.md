@@ -8,6 +8,8 @@ Setup builds the game on your Mac with native graphics, sound and controller sup
 > movies, tracks or textures.** Setup builds the game on **your** Mac from **your** game files. Nothing it builds is
 > meant to be shared, and nothing is uploaded.
 
+**Who publishes this:** an unofficial fan project, not Electronic Arts. It needs your own PC game (the version 1.3 PC `speed.exe`). The only official download is this repository's [Releases page](https://github.com/elforeign/nfs-most-wanted-mac/releases); copies from anywhere else are not ours. Report security or privacy problems privately with [Report a vulnerability](https://github.com/elforeign/nfs-most-wanted-mac/security/advisories/new).
+
 Watch it running live on a Mac: [YouTube live stream](https://www.youtube.com/watch?v=wI0Jr0FTvRc&t=210s).
 
 ## What you need

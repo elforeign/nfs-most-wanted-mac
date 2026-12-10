@@ -6,6 +6,9 @@
 #include <stdatomic.h>
 #include <stdarg.h>
 #include <string.h>
+#ifdef NFS_JOC_LIVE
+#include "../media/joc/underrun_trace.h"
+#endif
 static uint64_t diag_capture_late(uint64_t *from);
 static pthread_mutex_t file_mu = PTHREAD_MUTEX_INITIALIZER;
 void report_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // report.m
@@ -766,6 +769,9 @@ void diag_frame(uint64_t frame, uint64_t draws) {
     if (temporal_state_requested) temporal_guest_frame(frame);
     diag_idle(0);
     uint64_t now = host_ticks(), prev = last_frame_ns;
+#ifdef NFS_JOC_LIVE
+    joc_trace_frame(frame, now);
+#endif
     frame_now = frame;
     __atomic_store_n(&last_frame_ns, now, __ATOMIC_RELEASE);   // read by the hang monitor's thread (framelate.h)
     count_present_hitches(now);   // watchdog wake/capture adjustments do not change the Present intervals
@@ -890,6 +896,9 @@ void diag_init(void) {
     // cannot move the title/menu's starting frame in a reference capture.
     if (diag_fixed_step) M32(0x00926144u) = 1;   // SkipMovies (MoviePlayer/FEngMovieStarter)
     mkdir(diag_dir, 0755);
+#ifdef NFS_JOC_LIVE
+    joc_trace_init(diag_dir);
+#endif
 #if NFS_GAME == NFS_GAME_MW
     void g4_capture_init(void);
     g4_capture_init();

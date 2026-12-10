@@ -34,12 +34,18 @@ See media/PREBUILT.md for source locations and rebuild/relink instructions. The 
 You may modify these libraries and reverse engineer to debug those modifications as their licences permit.
 
 python-build-standalone (https://github.com/astral-sh/python-build-standalone) — a relocatable CPython 3.12 build,
-bundled in Setup to run the build tools. Licensed under the Python Software Foundation License; the build bundles
-further components under their own licenses, which are included in the Python distribution's own license files.
-Pinned in tools/installer/deps.lock.json.
+bundled in Setup to run the build tools. The Python Software Foundation and historical Python terms are in
+python/lib/python3.12/LICENSE.txt in Setup's Contents/Resources. The incorporated libraries' additional terms are in
+media/licenses/Python-notices.txt.
 
 Capstone 5.0.9 (BSD-3-Clause), NumPy 2.0.2 (BSD-3-Clause) and Pillow 11.3.0 (MIT-CMU), bundled in Setup as Python
-packages and used only to build the app. Each is under its own license, included in its package.
+packages and used to build the app. Each distribution retains its license text. The additional terms for incorporated
+code include Capstone's LLVM notice and the NumPy and Pillow notices under media/licenses. Setup includes the FreeType
+Project's library through Pillow (https://www.freetype.org). See media/licenses/INVENTORY.md for the full list, including
+pip and its vendored packages, and the locations of the terms inside Setup.
+
+LZMA SDK decoder, by Igor Pavlov — public domain. Setup distributions with the disc-image reader include the decoder
+and its notice in tools/setup_kit/lzma_sdk.
 
 SADIE II Database 2-1, D2 KEMAR HRIRs (https://zenodo.org/records/10886409) — Copyright 2018, University of York.
 The offline binaural export uses a locally generated subset attributed to AudioLab, University of York, under

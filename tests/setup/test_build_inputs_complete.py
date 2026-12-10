@@ -70,7 +70,8 @@ class SourceClosure:
         self.search = [root / n for n in ('recomp', 'recomp/out', 'runtime',
                                         'third_party/ffmpeg/include')]
         self.produced = [root / n for n in dict(recompile=['recomp/out'], tables=['runtime/gen'],
-                         ffmpeg=['third_party/src', 'third_party/ffmpeg']).get(stage, [])]
+                         ffmpeg=['third_party/src', 'third_party/ffmpeg'], audio=['host/audio/build'],
+                         runtime=['.metal-cache/mw-build']).get(stage, [])]
 
     def add(self, path, follow=True, functions=None):
         path = normalized(path)

@@ -1149,20 +1149,22 @@ static void script_seq(const char *spec, uint64_t real_frame, uint64_t draws) {
         ++step; step_start = 0;
     }
 }
-// NFS_SIMCLOCK=1 (replays and diagnostics; Off by default): with sim-keyed recorded input (BOOT_KEYS seq: holding a sim:
+// Replay clock (defaults on outside 60 Hz): with sim-keyed recorded input (BOOT_KEYS seq: holding a sim:
 // step) in a lockstep race, the script clock counts simulation steps instead of passes and the script runs after every
 // step (pacing.c RunNormalSpeed), so an input stamped with step T takes effect at step T+1 however a catch-up batch
 // is cut. Passes that ran no step still run the script from Present, as without the switch.
 static int simclock_stepped;
 static uint64_t simclock_frame, simclock_draws;
 int user32_simclock_live(void) {
-    static int on = -1;
-    if (on < 0) {
+    static int setting = SIMRATE_UNREAD;
+    if (setting == SIMRATE_UNREAD) {
         const char *k = getenv("BOOT_KEYS");
-        on = simrate_replay_clock_enabled() && k && !strncmp(k, "seq:", 4) && strstr(k, "sim:");
+        setting = k && !strncmp(k, "seq:", 4) && strstr(k, "sim:") ? simrate_replay_clock_setting() : 0;
     }
+    if (!setting) return 0;
     int pacing_lockstep_now(void), pacing_sim_hz(void);
-    return on && pacing_lockstep_now() && pacing_sim_hz();
+    int hz = pacing_sim_hz();
+    return hz && simrate_enabled(setting, hz) && pacing_lockstep_now();
 }
 static void simclock_pad_state(char *out) {   // the scripted pad's state, to see whether a step changed it
     char *o = out;

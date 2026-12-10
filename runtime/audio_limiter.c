@@ -6,6 +6,9 @@
 #include "host.h"
 #include "../host/audio/dsound_host.h"
 #include <math.h>
+#if defined(NFS_JOC_LIVE) && NFS_GAME == NFS_GAME_MW
+#include "../media/joc/joc_live.h"
+#endif
 
 extern DsDevice *dsound_current_device(void);
 void f_00825957_orig(Cpu *c);
@@ -150,7 +153,15 @@ void f_00825957(Cpu *c) {
         block.dst[ch] = dst;
         block.mask |= 1u << ch;
         if (ch == 5) {
-            ds_device_limit_game_mix(dev, block.pcm, frames, M16(0x009C2046));
+#ifdef NFS_JOC_LIVE
+            float *gain = g4_atmos_limit_gain(frames);
+            if (gain) {
+                int reset = 0;
+                unsigned delay = ds_device_limit_game_mix_joc(dev, block.pcm, frames, M16(0x009C2046), gain, &reset);
+                g4_atmos_limit_done(delay, reset);
+            } else
+#endif
+                ds_device_limit_game_mix(dev, block.pcm, frames, M16(0x009C2046));
             if (diag_on) {
                 for (uint32_t i = 0; i < frames; ++i) for (unsigned k = 0; k < 6; ++k) {
                     float v = block.pcm[i * 6 + k];

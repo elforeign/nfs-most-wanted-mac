@@ -8,6 +8,10 @@ typedef struct {
     unsigned delay, silent;
     HeadKernel filter;
     float history[HEAD_FFT], src[RESAMPLE_TAPS - 1];
+    double bearing, elevation;
+    uint64_t pose_revision;
+    unsigned fade;
+    HeadKernel from;
 } HeadEarly;
 
 typedef struct {
@@ -68,18 +72,15 @@ static void head_room_scene(Headphones *mix, Vector listener, uint64_t frame) {
     }
 }
 
-static void head_room_filter(const Headphones *mix, double bearing, double elevation, HeadKernel *filter) {
-    double az = (bearing - 360 * floor(bearing / 360)) * (HEAD_ROOM_AZIMUTHS / 360.0);
-    double el = fmin(1, fmax(0, elevation / 3.141592653589793 + .5)) * (HEAD_ROOM_ELEVATIONS - 1);
-    unsigned low_az = (unsigned)az % HEAD_ROOM_AZIMUTHS, high_az = (low_az + 1) % HEAD_ROOM_AZIMUTHS;
-    unsigned low_el = (unsigned)el, high_el = low_el < HEAD_ROOM_ELEVATIONS - 1 ? low_el + 1 : low_el;
-    HeadKernel a, b;
-    const HeadEntry *low = mix->reflections + low_el * HEAD_ROOM_AZIMUTHS;
-    const HeadEntry *high = mix->reflections + high_el * HEAD_ROOM_AZIMUTHS;
-    float weight = (float)(az - floor(az));
-    head_kernel_lerp(&low[low_az].kernel, &low[high_az].kernel, weight, &a);
-    head_kernel_lerp(&high[low_az].kernel, &high[high_az].kernel, weight, &b);
-    head_kernel_lerp(&a, &b, (float)(el - low_el), filter);
+static void head_room_filter(const Headphones *mix, HeadEarly *tap, bool fresh) {
+    uint64_t revision = mix->tracking ? mix->tracking->revision : 0;
+    if (!fresh && revision == tap->pose_revision) return;
+    if (!fresh) head_kernel_lerp(&tap->from, &tap->filter, (float)tap->fade / HEAD_FADE, &tap->from);
+    double bearing = tap->bearing, elevation = tap->elevation;
+    if (head_tracking_rotated(mix->tracking)) head_tracking_angles(mix->tracking, &bearing, &elevation, NULL);
+    head_grid_filter(mix, bearing, elevation, false, &tap->filter, NULL);
+    tap->pose_revision = revision;
+    tap->fade = fresh ? HEAD_FADE : 0;
 }
 
 static void head_room_query(Headphones *mix, uint64_t frame) {
@@ -108,10 +109,9 @@ static void head_room_query(Headphones *mix, uint64_t frame) {
         voice->transition = HEAD_WET_FADE;
         Reflection reflection = result.reflection;
         if (!reflection.gain) continue;
-        double bearing, elevation;
         reflection_angles(&room->scene, source, reflection.arrival, stem->bearing * (360.0 / 65536),
-                          &bearing, &elevation);
-        head_room_filter(mix, bearing, elevation, &tap->filter);
+                          &tap->bearing, &tap->elevation);
+        head_room_filter(mix, tap, true);
         double delay = reflection.delay * HEAD_UP / HEAD_DOWN;
         unsigned whole = (unsigned)delay;
         double fractional = (delay - whole) * DELAY_PHASES;
@@ -128,6 +128,7 @@ static void head_room_query(Headphones *mix, uint64_t frame) {
 
 static void head_room_tap(Headphones *mix, HeadEarly *tap, const float *input, const HeadPoint *up,
                           uint64_t first, unsigned count, unsigned frames) {
+    if (mix->tracking) head_room_filter(mix, tap, false);
     memmove(tap->history, tap->history + count, (HEAD_FFT - count) * sizeof(float));
     head_src(tap->history + HEAD_FFT - count, count, up, input, frames, tap->src, mix->up);
     HeadSpectrum signal;
@@ -136,12 +137,19 @@ static void head_room_tap(Headphones *mix, HeadEarly *tap, const float *input, c
         float output[HEAD_QUANTUM], history[HEAD_QUANTUM + DELAY_TAPS - 1];
         float *ring = mix->room->output[ear];
         memcpy(history, tap->ear_history[ear], (DELAY_TAPS - 1) * sizeof(float));
-        head_convolve(mix, tap->history, &signal, &tap->filter, ear, history + DELAY_TAPS - 1, count);
+        float *filtered = history + DELAY_TAPS - 1;
+        head_convolve(mix, tap->history, &signal, &tap->filter, ear, filtered, count);
+        if (tap->fade < HEAD_FADE) {
+            float old[HEAD_QUANTUM];
+            head_convolve(mix, tap->history, &signal, &tap->from, ear, old, count);
+            head_filter_fade(filtered, old, tap->fade, count);
+        }
         vDSP_conv(history, 1, tap->fraction + DELAY_TAPS - 1, -1, output, 1, count, DELAY_TAPS);
         memcpy(tap->ear_history[ear], history + count, (DELAY_TAPS - 1) * sizeof(float));
         unsigned at = (unsigned)(first + tap->delay) % HEAD_WET_RING;
         for (unsigned i = 0; i < count; ++i, at = (at + 1) % HEAD_WET_RING) ring[at] += output[i];
     }
+    tap->fade = tap->fade + count < HEAD_FADE ? tap->fade + count : HEAD_FADE;
 }
 
 static const float *head_room_voice(Headphones *mix, unsigned index, const HeadLane *lane, const float *mono,

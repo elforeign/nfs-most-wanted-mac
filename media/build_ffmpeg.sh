@@ -11,14 +11,25 @@ set -e
 cd "$(dirname "$0")/.."
 root=$PWD
 release=0
+joc_patch=
+build_root=$root
+if [ "${1:-}" = --joc ] && [ "$#" = 2 ] && [ -f "$root/media/joc/patch_ffmpeg.py" ]; then
+  # Private offline build. Keep the extracted sources and installed libraries
+  # separate from the regular Setup and release trees.
+  mkdir -p "$2"
+  build_root=$(cd "$2" && pwd -P)
+  [ "$build_root" != "$(pwd -P)" ] || exit 2
+  joc_patch="$root/media/joc/patch_ffmpeg.py"
+  shift 2
+fi
 case "${1:-}" in
   '') [ "$#" = 0 ] || exit 2 ;;
   --release) [ "$#" = 1 ] || exit 2; release=1 ;;
   *) echo 'usage: media/build_ffmpeg.sh [--release]' >&2; exit 2 ;;
 esac
-T="$PWD/third_party"
+T="$build_root/third_party"
 SHA=733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1
-ARCHIVE="$T/dl/ffmpeg-7.1.1.tar.xz"
+ARCHIVE="$root/third_party/dl/ffmpeg-7.1.1.tar.xz"
 # Check even when an extracted source directory exists: it is not a substitute
 # for the pinned dependency shipped in Setup.
 [ -f "$ARCHIVE" ] || {
@@ -66,6 +77,9 @@ rm -f libavcodec/libavcodec.a libavcodec/aarch64/ac3dsp_init_aarch64.o \
 # Release must never reuse objects built for the invoking machine's default target.
 # The default Setup build retains its existing configuration and incremental behavior.
 set --
+if [ -n "$joc_patch" ]; then
+  set -- --enable-encoder=pcm_f32le
+fi
 if [ "$release" = 1 ]; then
   [ ! -f ffbuild/config.mak ] || make distclean > "$T/ffmpeg-clean.log" 2>&1
   set -- --arch=aarch64 --target-os=darwin \
@@ -86,6 +100,24 @@ prefix="$T/ffmpeg"
   --enable-parser='ac3,mlp,vc1' --enable-protocol='file,pipe' \
   --enable-filter='aresample,scale,format,null,anull,aformat,pan' \
   --enable-swscale --enable-swresample --enable-ffmpeg --enable-ffprobe "$@" > "$T/ffmpeg-configure.log"
+if [ -n "$joc_patch" ]; then
+  baseline="$T/ffmpeg-baseline"
+  if [ ! -x "$baseline" ]; then
+    if grep -q 'int joc_reserve;' libavcodec/ac3enc.h; then
+      echo 'The private FFmpeg tree is already patched. Use a fresh build directory for the baseline.' >&2
+      exit 1
+    fi
+    make -j"${JOBS:-6}" ffmpeg > "$T/ffmpeg-baseline.log" 2>&1
+    cp ffmpeg "$baseline.tmp"
+    mv "$baseline.tmp" "$baseline"
+  fi
+  "${TOOLS_PY:-$(cd "$root/.." && pwd)/tools/.venv/bin/python}" -I "$joc_patch"
+  # The header changes AC3EncodeContext's layout. The baseline and patched
+  # builds can share a make timestamp, so invalidate the dependent objects,
+  # archive and executables explicitly before building the private variant.
+  rm -f libavcodec/ac3enc.o libavcodec/ac3enc_float.o libavcodec/ac3enc_fixed.o \
+    libavcodec/eac3enc.o libavcodec/libavcodec.a ffmpeg_g ffprobe_g ffmpeg ffprobe
+fi
 make -j"${JOBS:-6}" > "$T/ffmpeg-make.log" 2>&1
 if [ "$release" = 1 ]; then
   # FFmpeg enables compiler debug data by default. Remove build-machine paths
@@ -97,7 +129,7 @@ if [ "$release" = 1 ]; then
 else
   make install >> "$T/ffmpeg-make.log" 2>&1
 fi
-"${TOOLS_PY:-$(cd "$root/.." && pwd)/tools/.venv/bin/python}" -I "$root/media/check_ffmpeg_sources.py" \
+"${TOOLS_PY:-$(cd "$root/.." && pwd)/tools/.venv/bin/python}" -I "$root/media/check_ffmpeg_sources.py" --root "$build_root" \
   > "$T/ffmpeg-sources.log" 2>&1 || { tail -30 "$T/ffmpeg-sources.log"; exit 1; }
 if [ "$release" = 1 ]; then
   "${TOOLS_PY:-$(cd "$root/.." && pwd)/tools/.venv/bin/python}" -I "$root/media/check_libraries.py" --group ffmpeg

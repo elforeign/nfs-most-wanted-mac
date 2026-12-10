@@ -69,6 +69,14 @@ max_drift_frames residuals`. `G4_REPLAY_LIVE=1 runtime/g4_capture_test.py`'s har
 `runtime/g4_live_test.py` checks Off = unrouted, LFE unchanged and the routed change against a model, with an
 omission-broken control. Not yet: 7.1 (the guest mix is six channels), per-voice distance and occlusion.
 
+                
+                    
+
+                                                                                                     
+                                                                                               
+                                                                                             
+                 
+
 ### Live camera-relative headphones
 
 `NFS_G4_BINAURAL=on` enables the live headphone mix in Most Wanted. It defaults to Off. Set
@@ -86,6 +94,15 @@ The source and output clocks share one rational sample index, and the resamplers
 history inside the existing buffer. Set `NFS_G4_MESH` to a local `G4MESH01` mesh for the stage-4
 direct blockage and stage-2b directional early reflections. Those taps use the same twelve
 admitted objects and arrive through the acoustic air-delay ring.
+
+Set `NFS_G4_HEADTRACK=1` with `NFS_G4_BINAURAL=on` to track head turns in the Most Wanted
+app on macOS 14 or later. Select motion-capable AirPods or Beats as the Mac's sound output
+before launching and look straight ahead for the first motion sample. The renderer uses yaw,
+pitch and roll for direct objects and directional early reflections. It smooths the orientation
+with a 32 ms time constant and recentres after ten seconds within two degrees of a still pose.
+Head tracking defaults to Off. macOS can ask for Motion access when the switch is On and a
+compatible headset is available. If motion is unavailable, the mixer uses camera-relative
+audio and records one fallback message in the diagnostics.
 
 A null-sink run with `BOOT_DIAG_G4_CAPTURE=null` records the original mixer input and reference
 interleave in `g4_voices.bin`, the 48 kHz stereo mix before Snd limiting in
