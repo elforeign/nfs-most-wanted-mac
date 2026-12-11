@@ -1366,6 +1366,8 @@ static int win32(Cpu *c, const char *fn) {
         int x360_arrest_path(const char *guest, char *host, size_t n);   // x360_textures.m: NFS_X360_ARREST=x360
         if (file_flags(acc, disp) == O_RDONLY) {
             x360_arrest_path((char *)G + arg(c, 0), host, sizeof host);
+            int gamelang_path(const char *guest, char *host, size_t n);   // settings_port.c: Russian.bin in English's slot
+            gamelang_path((char *)G + arg(c, 0), host, sizeof host);
             private_car_path((char *)G + arg(c, 0), host, sizeof host);
         }
 #else

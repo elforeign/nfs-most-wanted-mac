@@ -5,6 +5,13 @@ legacy-CarID resolver control 10/62 (exit 1); fixed 62/62 through both construct
 Retained v4 Veyron playback regression, null transport and real Ginsu synthesis.
 Stock SWTN: v5 has 0/31 selections, v8 has 31/31. Both retain 62/62 TMXs.
 Stock shift: v9 selects 29/29 authored banks and calls the donor for 2/2 absent cars.
+Installed engine level: original Off 163/163, On 97/163 (exit 1), including
+the missed Civic HB L2, 997GT2 L2 and Silvia L1 pairs. Fixed Off and On 163/163
+each, including 31 turbo-only configurations per switch state.
+With the switch unset, the former default gives 97/163 (exit 1) and the current
+default gives 163/163. Explicit =0 gives the stock pair 163/163 in both.
+CAR_033 exhaust: 0/4 tracks before the rate allowance, 4/4 after, including
+the original 64 kHz GIN (323962 frames). Both parsers reject 64001 Hz.
 ProStreet retail 1.1: McLaren F1 approved TMX refs 0/2 before, 2/2 after.
 The repack keeps 2/2 refs, and the two v9 packages match byte for byte.
 Veyron upshift plays slot 2 at 32000 Hz; stripping its bank drops selection to 28/29.
@@ -99,6 +106,43 @@ class Boundaries(unittest.TestCase):
             output = ps_namespace.convert('VEYRON', 'MURCIELAGO', source, mw)
         self.assertEqual(output['AUDIO.BIN'], b'source package')
         build.assert_called_once_with(b'attrs', 'VEYRON', {'SOUND/ENGINE/SOURCE.TMX': b'sound'}, game='prostreet')
+
+    def test_64khz_exhaust_gin(self):
+        source = input_path('Need for Speed ProStreet') / 'SOUND/ENGINE/CAR_033-EXHAUST.TMX'
+        if not source.is_file():
+            self.skipTest('ProStreet CAR_033 exhaust required')
+        data = source.read_bytes()
+        rate_offset = 0x4e950
+        self.assertEqual(struct.unpack_from('<2I', data, rate_offset-4), (323962, 64000))
+        off_rate = data[:rate_offset] + struct.pack('<I', 64001) + data[rate_offset+4:]
+        plan = ps.tmx(data)
+        self.assertEqual(len(plan['tracks']), 4)
+        self.assertIn(rate_offset-28, [t['offset'] for t in plan['tracks'] if t['kind']=='gin'])
+        with self.assertRaisesRegex(ValueError, 'TMX GIN rate'):
+            ps.tmx(off_rate)
+        with tempfile.TemporaryDirectory(prefix='prostreet-gin-rate-') as work:
+            folder = Path(work)
+            wrapper = folder/'rate.c'
+            wrapper.write_text(r'''
+#include "car_audio_tmx.h"
+int probe_rate(const uint8_t *data,size_t size) {
+    CarAudioTmx t;
+    if(car_audio_tmx_parse(&t,data,size)) return 0;
+    for(unsigned i=0;i<t.track_count;i++)
+        if(t.tracks[i].gin && t.tracks[i].rate==64000 && t.tracks[i].frames==323962)
+            return t.track_count;
+    return -1;
+}
+''')
+            binary = folder/'rate.dylib'
+            result = subprocess.run(['clang', '-shared', '-std=c11', '-I'+str(ROOT/'runtime'),
+                                     str(wrapper), str(ROOT/'runtime/car_audio_tmx.c'), '-o', str(binary)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            probe = ct.CDLL(str(binary)).probe_rate
+            probe.argtypes = [ct.c_char_p, ct.c_size_t]
+            self.assertEqual(probe(data, len(data)), 4)
+            self.assertEqual(probe(off_rate, len(off_rate)), 0)
 
 
 MAIN = r'''
@@ -705,17 +749,15 @@ def catalog_proof(folder, source):
     installing approvals in the checkout.
     """
     from setup_kit import car_catalog as catalog, car_import, car_selection
-    before=next(r for r in car_selection.load() if r['origin']['folder']=='VEYRON')
+    before=next(r for r in car_selection.load() if r['origin']['folder']=='CIVICHB')
     mw=Path(os.environ.get('NFS_GAME',ROOT.parent/'Need For Speed Most Wanted Black Edition')).resolve()
     engine=car_import.CarImporter(folder/'catalog',folder/'work')
     plan=engine.plan(source,mw_pc=mw,cars=[car_selection.spec(before)],measure=True)
     after=plan['cars'][0]['contract']
     assert before['inputs']['source']==after['inputs']['source']
     assert before['outputs']==after['outputs']
-    assert {n for n in after['inputs']['source'] if n.startswith('SOUND/')}=={
-        'SOUND/ENGINE/CAR_106-ENGINE.TMX', 'SOUND/ENGINE/CAR_126-EXHAUST.TMX',
-        'SOUND/ENGINE/SWTN_CAR_068.ABK', 'SOUND/SHIFTING/GEAR_MED_BASE.ABK',
-    }
+    assert {n for n in after['inputs']['source'] if n.endswith('.TMX')}=={
+        f'SOUND/ENGINE/CAR_{bank:03d}-{role}.TMX' for bank in (119,3) for role in ('ENGINE','EXHAUST')}
     rows=car_selection.load()
     rows=[after if r['slot']==before['slot'] and r['origin']==before['origin'] else r for r in rows]
     doc=json.loads(catalog.packaged_policy().data)
@@ -744,12 +786,12 @@ int main(int argc,char **argv) {
     assert(argc==2); int n=car_catalog_init(argv[1],1);
     if(n<0) { fprintf(stderr,"%s\n",car_catalog_error()); return 1; }
     assert(n==1 && car_catalog_count()==1);
-    const CarCatalogSlot *s=car_catalog_get(0); assert(s && !strcmp(s->source_folder,"VEYRON"));
-    assert(s->outputs[CAR_CATALOG_AUDIO].present && s->outputs[CAR_CATALOG_AUDIO].version==9);
+    const CarCatalogSlot *s=car_catalog_get(0); assert(s && !strcmp(s->source_folder,"CIVICHB"));
+    assert(s->outputs[CAR_CATALOG_AUDIO].present && s->outputs[CAR_CATALOG_AUDIO].version==10);
     FILE *f=car_catalog_open_sidecar(s->slot,CAR_CATALOG_AUDIO); assert(f);
-    unsigned char h[8]; const unsigned char expected[]={'A','7','C','A',9,0,0,0};
+    unsigned char h[8]; const unsigned char expected[]={'A','7','C','A',10,0,0,0};
     assert(fread(h,1,sizeof h,f)==sizeof h && !memcmp(h,expected,sizeof h)); fclose(f);
-    puts("native Veyron AUDIO.BIN admission 1/1, version 9"); return 0;
+    puts("native Civic HB AUDIO.BIN admission 1/1, version 10"); return 0;
 }
 ''')
     original=(ROOT/'runtime/car_catalog.c').read_text()
@@ -767,7 +809,7 @@ int main(int argc,char **argv) {
         result=subprocess.run([str(folder/'catalog_reader'),str(engine.root)],capture_output=True,text=True,timeout=15)
         assert result.returncode==(1 if broken else 0),result.stderr[-3000:]
         print('original Carbon-only catalog admission 0/1 (exit 1)' if broken else result.stdout.strip())
-    print('Veyron converter: exact four-resource closure under a disposable trust root')
+    print('Civic HB converter: both engine/exhaust pairs admitted under a disposable trust root')
 
 
 def player_expectations(attributes, source):
@@ -819,6 +861,134 @@ def legacy_description(attrib, car):
     return dict(layers=layers)
 
 
+UPGRADE_MAIN = r'''
+int main(int argc,char **argv) {
+    assert(argc==5); G=calloc(1,0x2000000); assert(G);
+    M32(0x9c21f4)=0x80000; M16(0x9c218c)=128; M8(0x9c204a)=128;
+    FILE *mem=fopen(argv[2],"rb"); assert(mem); uint32_t spans; assert(fread(&spans,4,1,mem)==1);
+    while(spans--) { uint32_t at,n; assert(fread(&at,4,1,mem)==1 && fread(&n,4,1,mem)==1);
+        assert(at+n<0x1000000 && fread(G+at,1,n,mem)==n); }
+    fclose(mem);
+    MF32(0x9c1b54)=10; M32(0x9c2528)=0x825310;
+    unsetenv("NFS_ADDCAR_AUDIO"); unsetenv("NFS_TEST_UPGRADE_INTERVAL");
+    FILE *rows=fopen(argv[1],"r"); assert(rows);
+    char car[16],path[1024],expected[2][65];
+    unsigned enabled,engine_level,turbo_level,checked[2]={0},matched[2]={0};
+    while(fscanf(rows,"%15s %1023s %u %u %u %64s %64s",car,path,&enabled,&engine_level,&turbo_level,
+                 expected[0],expected[1])==7) {
+        assert(enabled<2 && engine_level<=4);
+        if(enabled) unsetenv("NFS_A10_UPGRADE_AUDIO");
+        else setenv("NFS_A10_UPGRADE_AUDIO","0",1);
+        assert(allocated==freed && packets_created==packets_destroyed);
+        allocated=freed=0; heap=0x1000000;
+        assert(car_audio_load(77,1,car,path)==1);
+        setup(77);
+        if(engine_level || turbo_level) {
+            M32(0x22000+0x204)=0x23100;
+            M32(0x23100+0x10)=0x23000; M32(0x23100+0x20)=99;
+        }
+        M32(0x23000+0x24)=1; M32(0x22000+0x234)=77;
+        M32(0x2a000)=0x2a100; M32(0x2a100+0x44)=0x00686a40;
+        installed_engine=engine_level;
+        Cpu c={0}; c.esp=0x1f00000; c.cw=0x37f; c.ecx=0x20000;
+        f_004EE3E0_orig(&c); c.esp=0x1f00000;
+        f_004DC360(&c);
+        Engine *e=engine(0x20000);
+        if(!e || !e->replaced) {
+            fprintf(stderr,"attach failed: %s switch %u level %u turbo %u\n",car,enabled,engine_level,turbo_level);
+            return 1;
+        }
+        int same=1;
+        for(unsigned k=0;k<2;k++) {
+            Resource *r=e->package->resource+e->tier->layer[k][0]; char id[65];
+            hex(r->digest,id); same &= !strcmp(id,expected[k]);
+        }
+        matched[enabled]+=same; ++checked[enabled];
+        if(!same && ((!strcmp(car,"civichb") && engine_level==2) ||
+                     (!strcmp(car,"997gt2") && engine_level==2) ||
+                     (!strcmp(car,"silvia") && engine_level==1)))
+            printf("unexpected pair: %s level %u\n",car,engine_level);
+        c.ecx=0x20000;
+        f_004F5CD0(&c);
+        car_audio_unload(1);
+        assert(!engine(0x20000) && !bridge.live && allocated==freed && packets_created==packets_destroyed);
+    }
+    fclose(rows); free(G);
+    printf("upgrade engine pairs: =0 %u/%u; unset %u/%u\n",matched[0],checked[0],matched[1],checked[1]);
+    return matched[0]==checked[0] && matched[1]==checked[1]?0:1;
+}
+'''
+
+
+def upgrade_fixture(harness):
+    original = 'assert(arg(c,0)==0x2a038 && arg(c,1)==4); c->eax=2;'
+    assert harness.count(original) == 1
+    return 'static unsigned installed_engine;\n' + harness.replace(
+        original, 'assert(arg(c,0)==0x2a038 && arg(c,1)==4); c->eax=installed_engine;')
+
+
+def upgrade_pairs(folder, attributes, source, expected):
+    # MW cap, first and last MW level using the ProStreet variant, engine, exhaust.
+    # The stock resource identities come from independently decoded typed NG fields.
+    oracle = '''
+997GT2 3 2 3 041 041
+997GT3 3 2 3 041 041
+BMWM3E92 3 2 3 107 107
+BMWMZ4 4 3 4 051 051
+CIVICHB 4 2 4 003 003
+CIVICSI 4 2 4 003 003
+CORVETTE67 2 1 2 012 012
+COSWORTH 3 1 3 081 081
+CTSV 4 3 4 082 073
+DBR9 3 0 0 130 130
+FOCUSST 4 1 1 116 032
+GTO65 0 0 0 121 121
+GTRPROTO 3 2 3 104 009
+INTEGRALS 4 2 4 033 033
+INTEGRATYPER 4 2 4 008 033
+IS350 4 2 4 025 025
+LANCEREVOX 3 1 3 116 116
+LEONCUPRA 4 2 4 019 125
+MCLARENF1 1 0 0 047 063
+MUSTANG03 3 1 3 012 035
+NSX 3 2 3 112 112
+RS4 4 3 4 107 107
+RSX 4 2 4 033 033
+S2000 4 2 4 116 003
+S3 4 3 4 116 116
+S4 4 3 4 107 107
+SILVIA 3 1 3 019 125
+SKYLINER35 3 2 3 104 009
+SOLSTICEGXP 4 2 4 116 006
+TTN 4 3 4 116 116
+VEYRON 1 0 0 106 126
+'''
+    candidates = {p.relative_to(source).as_posix():p for sub in ('ENGINE', 'SHIFTING')
+                  for p in (source/'SOUND'/sub).iterdir() if p.is_file()}
+    by_name = {name.upper():path for name,path in candidates.items()}
+    manifest = []
+    for car, cap, first, last, eng, exhaust in (row.split() for row in oracle.strip().splitlines()):
+        path = folder/f'{car}-current.bin'
+        selected = ps.resource_paths(attributes, car, candidates)
+        path.write_bytes(ps.build(attributes, car, {p:candidates[p].read_bytes() for p in selected}))
+        stock = [hashlib.sha256(p.read_bytes()).hexdigest() for p in expected[car]]
+        alternate = [hashlib.sha256(by_name[f'SOUND/ENGINE/CAR_{bank}-{role}.TMX'].read_bytes()).hexdigest()
+                     for bank,role in ((eng,'ENGINE'),(exhaust,'EXHAUST'))]
+        for enabled in (0,1):
+            for level,turbo in [*((n,0) for n in range(int(cap)+1)),(0,1)]:
+                use_alternate = enabled and int(first) <= level <= int(last)
+                identities = ' '.join(alternate if use_alternate else stock)
+                manifest.append(f'{car.lower()} {path} {enabled} {level} {turbo} {identities}\n')
+    assert len(manifest) == 2*(132+31)
+    rows = folder/'upgrade-pairs.txt'; rows.write_text(''.join(manifest))
+
+    def check(result):
+        assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+        assert ' =0 163/163; unset 163/163' in result.stdout
+
+    live(folder, rows, harness_main=UPGRADE_MAIN, harness_transform=upgrade_fixture, check=check)
+
+
 def primary_package(car, resources, paths, *, version=5):
     """Rebuild primary-only v5 and the released Veyron v4 wire fixtures."""
     from setup_kit import car_audio_codec as codec
@@ -859,7 +1029,7 @@ def without_shift(package, *, version):
     return header.pack(magic,version,header.size+len(payload),3,layout,name,hashlib.sha256(payload).digest())+payload
 
 
-def private():
+def private(*, upgrade_only=False):
     source = input_path('Need for Speed ProStreet')
     native = Path(os.environ.get('NFS_SPEED_EXE', ROOT.parent/'Need For Speed Most Wanted Black Edition/speed.exe'))
     required = (source/'GLOBAL/ATTRIBUTES.BIN', source/'nfs.exe', input_path('NFSC/NFSC.exe'), native,
@@ -868,6 +1038,10 @@ def private():
         print('SKIP private ProStreet/native synthesis inputs absent'); return False
     attributes=(source/'GLOBAL/ATTRIBUTES.BIN').read_bytes()
     attrib,files,expected,sweeteners,shifts=player_expectations(attributes,source)
+    with tempfile.TemporaryDirectory(prefix='prostreet-upgrade-') as work:
+        upgrade_pairs(Path(work).resolve(), attributes, source, expected)
+    if upgrade_only:
+        return True
     primary={f'SOUND/ENGINE/{p.name.upper()}':p.read_bytes() for paths in expected.values() for p in paths}
     secondary={f'SOUND/ENGINE/{p.name.upper()}':p.read_bytes() for p in set(sweeteners.values())}
     assert len(primary)==42
@@ -895,12 +1069,12 @@ def private():
             layer_paths=[f'SOUND/ENGINE/{p.name.upper()}' for p in paths]
             bank=f'SOUND/ENGINE/{sweeteners[car].name.upper()}'
             gear=f'SOUND/SHIFTING/{shifts[car].name.upper()}' if car in shifts else None
-            selected=ps.resource_paths(attributes,car,resources)
+            selected=ps.resource_paths(attributes,car,resources,upgrades=False)
             actual={p:resources[p] for p in selected}
             assert set(selected)=={*layer_paths,bank}|({gear} if gear else set())
             for missing in selected:
                 with unittest.TestCase().assertRaises(ValueError):
-                    ps.build(attributes,car,{p:b for p,b in actual.items() if p!=missing})
+                    ps.build(attributes,car,{p:b for p,b in actual.items() if p!=missing},upgrades=False)
             if car=='VEYRON':
                 data=actual[bank]
                 assert hashlib.sha256(data).hexdigest()=='8e70a0d06361512dd3db2fa0e9e6fae0a205e00b995e0401071a562cc26adb04'
@@ -911,7 +1085,7 @@ def private():
                 with unittest.TestCase().assertRaisesRegex(ValueError,'source selector sample identity'):
                     ps.build(attributes,car,dict(actual)|{bank:bytes(changed)})
                 print('rejected Veyron selector control at 0x18d0: 01 -> 00')
-            package=ps.build(attributes,car,actual)
+            package=ps.build(attributes,car,actual,upgrades=False)
             if car=='VEYRON':
                 directory_package=car_audio_pack.from_directory(attributes,car,source,Path.read_bytes,game='prostreet')
                 assert directory_package==package
@@ -982,4 +1156,4 @@ def private():
 if __name__ == '__main__':
     result=unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(Boundaries))
     if not result.wasSuccessful(): sys.exit(1)
-    sys.exit(0 if private() else 3)
+    sys.exit(0 if private(upgrade_only=sys.argv[1:] == ['--upgrade-only']) else 3)

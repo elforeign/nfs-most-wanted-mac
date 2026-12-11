@@ -50,6 +50,7 @@ int pacing_lockstep_now(void) { return 0; }
 int pacing_sim_hz(void) { return 60; }
 uint64_t host_ticks(void) { return now; }
 static int lock_tick;
+void diag_wait_for_crash(void) {}  // The capture clock fixture runs without a fatal signal.
 static void f_00661280_orig(Cpu *c) { received = MF32(c->esp + 4); }
 HOOK
 static uint64_t script_clock(uint64_t real_frame) {

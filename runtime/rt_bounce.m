@@ -2,6 +2,7 @@
 #include "render_internal.h"
 #include "rt_bounce.h"
 #include "rt_bounce_msl.h"
+#include "rt_quality.h"
 #include "rt_scene.h"
 #include "rt_native.h"
 #include "rt_world.h"
@@ -13,6 +14,7 @@
 #include <math.h>
 
 #if NFS_GAME == NFS_GAME_MW
+#include "rt_gi.h"
 #include "lighting_colour.h"
 #include "headlights.h"
 #include "night_lamps.h"
@@ -50,7 +52,10 @@ int rt_bounce_enabled(void) {
     static int enabled;
     dispatch_once(&once, ^{
         const char *e = getenv("NFS_RT_BOUNCE");
-        enabled = e && (!strcmp(e,"1") || !strcmp(e,"on"));
+        enabled = e ? (!strcmp(e,"1") || !strcmp(e,"on")) : rt_quality_requested();
+#if NFS_GAME == NFS_GAME_MW
+        if (!e && enabled && rt_gi_requested()) enabled = 0;
+#endif
     });
     return enabled;
 }

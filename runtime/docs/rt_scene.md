@@ -258,7 +258,10 @@ G-buffer follow this default. MW car lamp reflections also enable the G-buffer.
 Street lamps use its rasterized normals and keep the existing lamp colours and
 beam optics. Other Macs use raster
 visibility. Set `NFS_RT_SHADOWS=off` and restart to restore raster visibility
-on supported Macs. Explicit `NFS_RT_WORLD`, `NFS_RT_VEHICLES` and `NFS_GBUFFER`
+on supported Macs. On macOS 15 and older both ray-traced shadow defaults are Off, because the
+world acceleration build crashes the M4 graphics driver there; `NFS_RT_SHADOWS=1`,
+`NFS_RT_SUN_SHADOWS=1` or the F10 rows turn them On. `BOOT_FAKE_MACOS_MAJOR=15` tests that default.
+Explicit `NFS_RT_WORLD`, `NFS_RT_VEHICLES` and `NFS_GBUFFER`
 values override their local-shadow defaults.
 
 ### Diffuse ray cost diagnostic
@@ -347,14 +350,17 @@ logs. The world builds run on a separate queue and can overlap raster work.
 
 ### Ray-traced quality mode
 
-`NFS_RT_QUALITY=1` (or `on`) selects wet-road ray reflections in Most Wanted
-and directional and contact ray shadows in Carbon. The mode defaults to Off and
-requires a restart. Most Wanted ships with ray shadows enabled on supported hardware.
+`NFS_RT_QUALITY=1` (or `on`) selects diffuse probe bounce in both games,
+wet-road ray reflections in Most Wanted, and directional and contact ray
+shadows in Carbon. The mode defaults to Off and requires a restart. Most
+Wanted ships with ray shadows enabled on supported hardware.
 The quality mode caps the road trace grid at 1280×720 while preserving the
 planar capture and output resolutions. Carbon keeps raster shadows through
 the first vehicle scene's acceleration builds, at up to 12 new parts per frame.
-Use `NFS_RT_ROAD_REFLECTIONS=0` or `NFS_RT_SUN_SHADOWS=0` to override members.
-Diffuse probe bounce and player paint reflections have separate opt-in switches.
+Use `NFS_RT_ROAD_REFLECTIONS=0`, `NFS_RT_SUN_SHADOWS=0`, or `NFS_RT_BOUNCE=0`
+to override members. A saved Bounce light choice of Off or Screen in Most
+Wanted, or Off in Carbon, overrides the probe-bounce default. Player paint
+reflections have a separate opt-in switch.
 The effects require supported hardware and ready scenes in the primary race view.
 For a dry Most Wanted test, `NFS_TEST_RAIN=dry` selects the game's exact zero
 rain path and lets road wetness decay to zero.
@@ -432,7 +438,7 @@ crops.
 
 `NFS_RT_SUN_SHADOWS=1` enables directional shadows and short-range
 contact rays in the primary race view of both games. It defaults On in Most Wanted
-(owner 12-05; `0`/`off` disables) and Off in Carbon, and enables
+(owner 12-05; `0`/`off` disables; Off by default on macOS 15 and older) and Off in Carbon, and enables
 the static and vehicle ray scenes unless explicitly overridden. Most Wanted uses
 the clock vector shared with its directional map. Once the ray path is ready it
 retires the directional caster pass and the primary view's screen-space contact
@@ -502,11 +508,11 @@ same-pose comparison; with `BOOT_DIAG`, `events.log` has a
 
 ### Diffuse probe bounce
 
-Set `NFS_RT_BOUNCE=1` with `NFS_RT_WORLD=1` and `NFS_RT_VEHICLES=1` for diffuse
-bounce in the primary single-player view. Bounce uses the live clock,
-street lamps and tunnel lamps. Metal ray tracing support and complete scene
-generations are required. The optional G-buffer supplies depth-matched
-diagnostic samples.
+RT Quality enables diffuse probe bounce in the primary single-player view.
+To enable it separately, set `NFS_RT_BOUNCE=1` with `NFS_RT_WORLD=1` and
+`NFS_RT_VEHICLES=1`. Bounce uses the live clock, street lamps and tunnel lamps.
+Metal ray tracing support and complete scene generations are required. The
+optional G-buffer supplies depth-matched diagnostic samples.
 
 At Present the renderer refreshes up to 24 cells in a world-aligned 9 × 9 × 4
 ring with 4 × 4 × 1.5 m spacing. Six short placement rays classify new probes.
@@ -545,9 +551,11 @@ the direct and recorded Metal command paths.
 
 `NFS_RT_GI=1` enables diffuse bounce and sky occlusion in the primary
 single-player race view. It defaults to Off, requires a restart, and can run
-with `NFS_RT_QUALITY=1`. It defaults both ray scenes to enabled and needs the
-live clock. Use `NFS_RT_BOUNCE=0` to compare against the probe-grid feature.
-The separate path-tracing mode takes precedence.
+with `NFS_RT_QUALITY=1`. Selecting Screen or setting `NFS_RT_GI=1` overrides
+RT Quality's probe-bounce default. It defaults both ray scenes to enabled
+and needs the live clock. To compare the two techniques, run Screen with
+`NFS_RT_BOUNCE=0` and World probes with `NFS_RT_GI=0`. The separate path-tracing
+mode takes precedence.
 
 The raster output stays at its configured resolution. The GI pass samples
 depth and available G-buffer normals on a 960 × 540 grid at 4K. Each sample

@@ -1,4 +1,5 @@
 #include "render_internal.h"
+#include "rt_osgate.h"
 #include "rt_scene.h"
 #include "rt_shadow.h"
 #include "rt_shadow_msl.h"
@@ -13,7 +14,7 @@ int rt_shadow_requested(void) {
     static int requested;
     dispatch_once(&once, ^{
         const char *option = getenv("NFS_RT_SHADOWS");
-        if (option && strcmp(option,"1") && strcmp(option,"on")) return;
+        if (option ? strcmp(option,"1") && strcmp(option,"on") : !rt_osgate_default()) return;
         // World archives can open before D3D9 creates its device.
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         requested = rt_scene_supported(device) && device.supportsRaytracingFromRender;

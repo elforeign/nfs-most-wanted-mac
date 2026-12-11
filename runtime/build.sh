@@ -176,6 +176,7 @@ exec "$TOOLS_PY" -I ../recomp/build_inputs.py --runtime-build "${BOOT_OUT:-boot}
     simrate_brake.c \
     simrate_busted.c \
     simrate_engineaudio.c \
+    simrate_steer.c \
     chasecam.c \
     vinyls.m \
     widescreen.c \

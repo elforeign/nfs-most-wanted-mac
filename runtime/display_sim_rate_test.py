@@ -2,6 +2,7 @@
 """Exercise Most Wanted's pacing.c scheduler hooks with a fake display and guest state.
 Broken startup-only sampling: 60 -> 60 Hz. Refreshed: 60 -> 120 Hz.
 Fixed display: 60 -> 60 Hz with identical step and fractional remainder.
+LAN session at NFS_SIMHZ=120: without lan_session_active 120 -> 120 Hz (fails); with it 120 -> 60 Hz, 120 Hz after.
 """
 import os
 import re
@@ -52,12 +53,13 @@ int main(int argc, char **argv) {
     int preset = !strcmp(argv[1], "preset");
     int original = !strcmp(argv[1], "original");
     int fixed = !strcmp(argv[1], "fixed");
+    int lan = !strcmp(argv[1], "lan");
     enum { S = 0x200, SIM = 0x300, TASK = 0x400, PHYSICS = 0x500 };
     G = calloc(1, 0x9C0000);
     assert(G);
     Cpu c = {0};
     f_006484E0(&c);
-    int start = override ? 90 : preset ? 120 : 60;
+    int start = override ? 90 : preset || lan ? 120 : 60;
     float step = 1.0f / start;
     assert(pacing_sim_hz() == start && MF32(S + 0x20) == step);
     assert(simrate_tire_hz == (start == 60 ? 0 : start));
@@ -70,6 +72,17 @@ int main(int argc, char **argv) {
     MF32(TASK) = .5f; MF32(TASK + 8) = .25f; M32(TASK + 0x14) = PHYSICS;
     MF32(PHYSICS) = 1.f; MF32(PHYSICS + 8) = -4.f;
     display = fixed ? 60 : 120;
+    if (lan) {                                // OnlineManager+0x19 (009B0FB9): a LAN race joined, then left
+        G[0x009B0FB9u] = 1;
+        now = 250000000ull; f_0065C6D0(&c);
+        int in_lan = pacing_sim_hz();
+        G[0x009B0FB9u] = 0;
+        now = 500000000ull; f_0065C6D0(&c);
+        printf("lan: %d -> %d Hz in a LAN session, %d Hz after it\n", start, in_lan, pacing_sim_hz());
+        int ok = in_lan == 60 && pacing_sim_hz() == start && MF32(S + 0x20) == 1.0f / start;
+        free(G);
+        return !ok;
+    }
     now = 250000000ull; f_0065C6D0(&c);
     assert(pacing_sim_hz() == start);
     now = 1500000000ull; f_0065C6D0(&c);
@@ -113,21 +126,30 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         c = Path(tmp) / 'test.c'
         binary = Path(tmp) / 'test'
-        for broken in ((False, True) if dynamic else (False,)):
-            c.write_text(source.replace(boundary, '') if broken else source)
+        lan_rule = re.search(r'^static int lan_session_active\(void\) \{\n    return ', source, re.M)
+        variants = [False] + ([True] if dynamic else []) + (['nolan'] if lan_rule else [])
+        for broken in variants:
+            text = source
+            if broken is True:
+                text = source.replace(boundary, '')
+            elif broken == 'nolan':
+                text = source.replace(lan_rule[0], lan_rule[0] + '0 && ')
+            c.write_text(text)
             subprocess.run(['clang', '-Werror', '-I', RT, '-I', RT.parent / 'recomp', c, RT / 'simrate_tire.c', RT / 'simrate_brake.c', '-o', binary], check=True)
-            scenarios = ['moved'] if broken else ['moved', 'fixed', 'preset', 'override', 'original']
+            scenarios = ['moved'] if broken is True else ['lan'] if broken else ['moved', 'fixed', 'preset', 'override', 'original', 'lan']
             for mode in scenarios:
                 settings = dict(env)
                 if mode in ('preset', 'override', 'original'):
                     settings['NFS_SIMHZ_PRESET'] = '120'
                 if mode == 'override':
                     settings['NFS_SIMHZ'] = '90'
+                if mode == 'lan':
+                    settings['NFS_SIMHZ'] = '120'
                 if mode == 'original':
                     settings['NFS_FRAMEPACE'] = 'game'
                 run = subprocess.run([binary, mode], capture_output=True, text=True, env=settings)
-                print(('startup-only ' if broken else '') + run.stdout.strip())
-                assert run.returncode == int(broken), (run.stdout, run.stderr)
+                print({True: 'startup-only ', 'nolan': 'no LAN rule '}.get(broken, '') + run.stdout.strip())
+                assert run.returncode == int(bool(broken)), (run.stdout, run.stderr)
 
 
 if __name__ == '__main__':

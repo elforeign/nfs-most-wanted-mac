@@ -78,6 +78,7 @@ void simrate_tire_set_hz(int hz);
 extern int simrate_tire_hz;
 void simrate_brake_set_hz(int hz);
 static int sim_auto;
+static int sim_set_hz;                     // the rate Scheduler::Init chose (NFS_SIMHZ, preset, display or 60)
 static uint64_t sim_refresh_at;
 static uint32_t presents, presents_adv;    // Presents so far (pacing_present), and at the last AdvanceRealTime
 static int lock_tick;                      // NFS_LOCKSTEP: the last pass presented a frame and wasn't held, so the next
@@ -89,6 +90,8 @@ static uint32_t catching_up;               // the most ticks the Scheduler reque
 // switches' held passes draw the same scene: no camera mover or emitter may move either), none otherwise. It quantizes to 1/3600 s (RealTimeElapsed) and carries the rest, so 1/hz s comes out
 // exactly for 60 Hz and its divisors of 3600.
 void f_00661280(Cpu *c) {
+    void diag_wait_for_crash(void);
+    diag_wait_for_crash();                 // Before MainLoop or MiniMainLoop services the next pass.
     if (diag_on && sign_diag_on && sign_diag_active()) {
         MF32(c->esp + 4) = 0.0f;
     } else if (diag_fixed_step) {
@@ -111,13 +114,19 @@ void f_0064CF00(Cpu *c) {
 // Scheduler (SimSystem+0x18 = step, +0x1C = step x sim speed) and physics, AI and the race clock integrate with it,
 // so the game keeps real time at any rate (checked at 60/120/240 Hz: sim time = wall time, same race clock, speeds
 // and lap progress at equal sim times; BOOT_DIAG_SIMSHOTS). Default: the display's highest refresh rate, so every
-// refresh shows a new sim state; NFS_SIMHZ=<hz> picks one (30-480), NFS_FRAMEPACE=game keeps 60. A Mac that can't
-// keep up still keeps time: the Scheduler runs several ticks in a slow frame.
+// refresh shows a new sim state; NFS_SIMHZ=<hz> picks one (30-480), NFS_FRAMEPACE=game keeps 60; a LAN session runs
+// at 60 (lan_session_active). A Mac that can't keep up still keeps time: the Scheduler runs several ticks in a slow frame.
 int user32_display_hz(void);
 int pacing_sim_hz(void) { return sim_hz; }
 static int display_sim_hz(void) {
     int hz = user32_display_hz();
     return hz < 30 ? 60 : hz > 480 ? 480 : hz;
+}
+// A LAN or online session (OnlineManager::IsOnlineRace 00735620 on the OnlineManager at 009B0FA0: its +0x19 flag or
+// Online::IsInitialized 0078EBA0, 009B41FC or 009B4220 > 0) runs every peer at the game's own 60 Hz: peers at
+// different rates lose the leading car (totalled, EVehicleDestroyed) about 11 s into every race (60 / 120 Hz pair).
+static int lan_session_active(void) {
+    return G[0x009B0FB9u] || (int32_t)M32(0x009B41FCu) > 0 || (int32_t)M32(0x009B4220u) > 0;
 }
 void f_006484E0(Cpu *c) {
     if (!sim_hz) {
@@ -307,11 +316,15 @@ static void hold_real_time(Cpu *c) {
 }
 // Between scheduler passes. Keep elapsed time and retime live tasks before the next step.
 static void refresh_sim_rate(uint32_t scheduler, int lockstep) {
-    if (!sim_auto || !scheduler) return;
-    uint64_t now = host_ticks();
-    if (now < sim_refresh_at) return;
-    sim_refresh_at = now + 1000000000ull;
-    int hz = display_sim_hz();
+    if (!scheduler || !sim_hz) return;
+    if (!sim_set_hz) sim_set_hz = sim_hz;
+    int lan = lan_session_active(), hz = lan ? 60 : sim_set_hz;
+    if (!lan && sim_auto) {                           // follow the display, at most once a second
+        uint64_t now = host_ticks();
+        if (now < sim_refresh_at) return;
+        sim_refresh_at = now + 1000000000ull;
+        hz = display_sim_hz();
+    }
     if (hz == sim_hz) return;
 
     float step = 1.0f / (float)hz, ratio = (float)sim_hz / (float)hz;
@@ -340,7 +353,7 @@ static void refresh_sim_rate(uint32_t scheduler, int lockstep) {
     sim_hz = hz;
     simrate_tire_set_hz(hz);
     simrate_brake_set_hz(hz);
-    fprintf(stderr, "boot: sim at %d Hz (display refresh)\n", hz);
+    fprintf(stderr, "boot: sim at %d Hz (%s)\n", hz, lan ? "LAN session" : sim_auto ? "display refresh" : "set rate");
 }
 void f_0065C6D0(Cpu *c) {
     void portmenu_pass(Cpu *c);

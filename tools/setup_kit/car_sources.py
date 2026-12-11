@@ -35,13 +35,29 @@ class SourceError(ValueError):
     """An incomplete, damaged or unaudited source was selected."""
 
     rank = (-1, False, False)
+    mismatches = ()
 
 
 class _SharedMismatch(SourceError):
-    def __init__(self, message, matches, old_carbon, known_executable):
+    def __init__(self, message, matches, old_carbon, known_executable, edition, files):
         super().__init__(CARBON_PATCH_MESSAGE if old_carbon else message)
         self.rank = (matches, old_carbon, known_executable)
         self.old_carbon = old_carbon
+        self.edition = edition
+        self.files = files
+
+    def describe(self, source):
+        records = []
+        for name, entry, sha256 in self.files:
+            if sha256 is None:
+                # A size mismatch normally short-circuits the hash check. Read
+                # only the rejected file, while its source is still open.
+                try:
+                    sha256 = _digest(source, entry)
+                except (OSError, SourceError, X360Error):
+                    pass  # The file may have changed since it was checked.
+            records.append(dict(self.edition, path=name, size=entry[2], sha256=sha256))
+        return records
 
 
 def path_hash(path):
@@ -328,7 +344,7 @@ def _executable(source, files, platform, selected):
     return dict(info, size=size, sha256=_digest(source, entry))
 
 
-def _file_status(source, logical, expected):
+def _file_status(source, logical, expected, *, digests=None):
     entry = logical.get(expected["path_hash"])
     if entry is None:
         return "missing"
@@ -337,9 +353,12 @@ def _file_status(source, logical, expected):
         name = "NFS/00GLOBAL.BIN" if archive == 0 else f"NFS/{archive:02}CARS.BIN"
         _require(entry[0].removeprefix("FILES/") == name,
                  "Undercover input is in the wrong numbered archive")
-    if entry[2] != expected["size"] or _digest(source, entry) != expected["sha256"]:
+    if entry[2] != expected["size"]:
         return "unknown"
-    return "importable"
+    sha256 = _digest(source, entry)
+    if digests is not None:
+        digests[entry] = sha256
+    return "importable" if sha256 == expected["sha256"] else "unknown"
 
 
 def _car_file(source, logical, expected):
@@ -393,16 +412,20 @@ def _match(source, files, logical, release, selected, releases):
     if (game, release["platform"]) == ("undercover", "x360"):
         _require(exe is not None and "NFS/ZDIR.BIN" in files and "NFS/00GLOBAL.BIN" in files,
                  "Choose an Undercover disc image or extracted folder containing default.xex and NFS archives")
-    shared, problems = [], []
+    shared, problems, mismatches, digests = [], [], [], {}
     for expected in release["files"]:
         if "car_hash" in expected:
             continue
-        status = _file_status(source, logical, expected)
+        status = _file_status(source, logical, expected, digests=digests)
         if status != "importable":
             if (release["platform"], game) == ("pc", "carbon") and expected["path_hash"] == path_hash("GLOBAL/GLOBALB.BUN"):
                 continue
             name = SHARED_NAMES.get(expected["path_hash"], expected["path_hash"])
             problems.append(f"{name} ({'missing' if status == 'missing' else 'does not match a known file'})")
+            if status == "unknown":
+                entry = logical[expected["path_hash"]]
+                relative = SHARED_NAMES.get(expected["path_hash"], entry[0])
+                mismatches.append((relative, entry, digests.get(entry)))
         else:
             shared.append(dict(expected))
     if problems:
@@ -412,7 +435,9 @@ def _match(source, files, logical, release, selected, releases):
                       globalb is not None and globalb[2] in CARBON_OLD_GLOBALB_SIZES)
         raise _SharedMismatch(label + " shared files did not match: " + ", ".join(problems),
                               len(signature), old_carbon,
-                              bool(exe and exe["sha256"] == release["executable"].get("sha256")))
+                              bool(exe and exe["sha256"] == release["executable"].get("sha256")),
+                              dict(game=game, platform=release["platform"], edition=release["edition"]),
+                              mismatches)
 
     # Keep pairs together: geometry from one known release and textures from
     # another do not establish a known conversion input pair.
@@ -521,6 +546,8 @@ def recognise(path):
                     errors.append(error)
         _require(errors, "Choose your installed game folder or an Xbox 360 disc image.")
         closest = max(errors, key=lambda error: error.rank)
-        if isinstance(closest, _SharedMismatch) and closest.old_carbon:
-            raise closest
-        raise SourceError("Car source not recognised: " + str(closest))
+        failure = closest if isinstance(closest, _SharedMismatch) and closest.old_carbon else (
+            SourceError("Car source not recognised: " + str(closest)))
+        if isinstance(closest, _SharedMismatch):
+            failure.mismatches = closest.describe(source)
+        raise failure

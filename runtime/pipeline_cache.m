@@ -7,6 +7,11 @@
 #if NFS_GAME == NFS_GAME_MW
 #define HEADLIGHTS_CORE_ONLY
 #include "headlights.h"
+#include "rain_cover.h"
+#include "realworld_materials.h"
+#include "roadfilm.h"
+#include "settings.h"
+extern int float_scene_on;
 #endif
 #include <pthread.h>
 #include <unistd.h>
@@ -347,6 +352,10 @@ static _Thread_local int frame_scope;
 static uint64_t frame_builds, frame_ns, known_builds, last_builds, last_known, last_tick;
 static uint64_t frame_library_compiles;
 static NSUInteger scene_sample_count=1;
+#if NFS_GAME == NFS_GAME_MW
+static uint32_t scene_aa_samples[4];
+static unsigned scene_aa_count;
+#endif
 static PipelineRecipe resolve_recipe(PipelineRecipe r) {
     if (!r.samples) r.samples=(uint32_t)scene_sample_count;
     return r;
@@ -467,9 +476,6 @@ id<MTLRenderPipelineState> pipeline_build_device(id<MTLDevice> device, MTLRender
     }
     return p;
 }
-id<MTLRenderPipelineState> pipeline_build(MTLRenderPipelineDescriptor *d, const char *pass, NSError **error) {
-    return pipeline_build_device(mtl,d,pass,error);
-}
 static NSMutableData *cache_key(MTLRenderPipelineDescriptor *d, const PipelineRecipe *r) {
     NSMutableData *key=[NSMutableData dataWithBytes:r length:sizeof *r];
     // Scene recipes use attachment zero; post downscale also writes an MRT.
@@ -496,14 +502,15 @@ static id<MTLRenderPipelineState> cached(MTLRenderPipelineDescriptor *d, Pipelin
     if(frame) {
         record(&r,pass);
         for(size_t i=0;i<sizeof recipes/sizeof *recipes;++i) {
-            PipelineRecipe listed=resolve_recipe(recipes[i]);
+            PipelineRecipe listed=recipes[i];
+            if (!listed.samples) listed.samples=r.samples;
             if(memcmp(&r,&listed,sizeof r))continue;
             __atomic_add_fetch(&known_builds,1,__ATOMIC_RELAXED);
             diag_event("pipeline_known_miss: recipe=%zu pass=%s",i,pass); break;
         }
         if(persist && history_known(&r)) diag_event("pipeline_history_miss: pass=%s",pass);
     }
-    p=pipeline_build(d,pass,error);
+    p=pipeline_build_device(mtl,d,pass,error);
     if(p) {
         pthread_mutex_lock(&pipeline_cache_mu);
         if(!states) states=[NSMutableDictionary new];
@@ -519,6 +526,42 @@ static id<MTLRenderPipelineState> cached(MTLRenderPipelineDescriptor *d, Pipelin
         ) history_note(&r);
     }
     return p;
+}
+#if NFS_GAME == NFS_GAME_MW
+// The SDR visual treatment and raindrops each use one immutable embedded
+// library. Their callers retain the last PSO, so keep the other AA states here.
+static id<MTLRenderPipelineState> post_aa_state(MTLRenderPipelineDescriptor *d,
+    const char *family, const char *pass, NSError **error) {
+    PipelineRecipe r=describe(d,0,0);
+    NSMutableData *key=cache_key(d,&r);
+    [key appendBytes:family length:strlen(family)+1];
+    return cached(d,r,key,0,pass,error);
+}
+static id<MTLRenderPipelineState> post_aa(MTLRenderPipelineDescriptor *d,
+    const char *family, const char *pass, NSError **error) {
+    id<MTLRenderPipelineState> p=post_aa_state(d,family,pass,error);
+    if (!p || !enabled() || !__atomic_load_n(&loading,__ATOMIC_ACQUIRE)) return p;
+
+    MTLRenderPipelineDescriptor *variant=[d copy];
+    uint32_t samples[4]={1};
+    uint32_t count=1+render_msaa_levels(samples+1);
+    unsigned formats=!strcmp(family,"raindrops_prepare") ? 2 : 1;
+    for (unsigned i=0; i<formats; ++i) {
+        variant.colorAttachments[0].pixelFormat=i ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+        for (uint32_t j=0; j<count; ++j) {
+            variant.rasterSampleCount=samples[j];
+            if (!post_aa_state(variant,family,"prewarm",NULL) && diag_on)
+                diag_event("pipeline_prewarm: failed=%s aa=%u",family,samples[j]);
+        }
+    }
+    return p;
+}
+#endif
+id<MTLRenderPipelineState> pipeline_build(MTLRenderPipelineDescriptor *d, const char *pass, NSError **error) {
+#if NFS_GAME == NFS_GAME_MW
+    if (!strcmp(pass,"raindrops_prepare") || !strcmp(pass,"x_vt_ms")) return post_aa(d,pass,pass,error);
+#endif
+    return pipeline_build_device(mtl,d,pass,error);
 }
 id<MTLRenderPipelineState> pipeline_cached(MTLRenderPipelineDescriptor *d, uint64_t v, uint64_t f, const char *pass, NSError **error) {
     PipelineRecipe r=describe(d,v,f);
@@ -556,6 +599,12 @@ id<MTLRenderPipelineState> pipeline_cached_car_contact(MTLRenderPipelineDescript
 #endif
 id<MTLRenderPipelineState> pipeline_cached_library(MTLRenderPipelineDescriptor *d, id<MTLLibrary> library, const char *pass, NSError **error) {
     if (!library || !d.vertexFunction || !d.fragmentFunction) return nil;
+#if NFS_GAME == NFS_GAME_MW
+    // This descriptor seeds the same SDR pipeline family even when boot AA is Off.
+    if (!strcmp(pass,"x_pso") && [d.fragmentFunction.name isEqualToString:@"fs_vt"] &&
+        d.colorAttachments[0].pixelFormat==MTLPixelFormatBGRA8Unorm)
+        return post_aa(d,"x_vt_ms",pass,error);
+#endif
     pthread_mutex_lock(&pipeline_cache_mu);
     if (!libraries) libraries=[NSMutableSet new];
     [libraries addObject:library]; // prevent address reuse while a cached PSO exists
@@ -572,9 +621,8 @@ id<MTLRenderPipelineState> pipeline_cached_library(MTLRenderPipelineDescriptor *
 static dispatch_group_t catalogue_jobs;
 static uint64_t catalogue_wait_start;
 #endif
-static void prewarm_recipe(dispatch_queue_t queue, NSMutableSet<NSData *> *scheduled,
-                           PipelineRecipe recipe, size_t index) {
-    PipelineRecipe r=resolve_recipe(recipe);
+static void prewarm_resolved_recipe(dispatch_queue_t queue, NSMutableSet<NSData *> *scheduled,
+                                     PipelineRecipe r, size_t index) {
     if (!r.vertex) return;
     NSData *key=[NSData dataWithBytes:&r length:sizeof r];
     if ([scheduled containsObject:key]) return;
@@ -597,6 +645,17 @@ static void prewarm_recipe(dispatch_queue_t queue, NSMutableSet<NSData *> *sched
         if (!pso && diag_on)
             diag_event("pipeline_prewarm: failed=%zu %s",index,error.localizedDescription.UTF8String);
     }});
+}
+static void prewarm_recipe(dispatch_queue_t queue, NSMutableSet<NSData *> *scheduled,
+                           PipelineRecipe recipe, size_t index) {
+    prewarm_resolved_recipe(queue,scheduled,resolve_recipe(recipe),index);
+#if NFS_GAME == NFS_GAME_MW
+    if (recipe.samples) return;
+    for (unsigned i=1; i<scene_aa_count; ++i) {
+        recipe.samples=scene_aa_samples[i];
+        prewarm_resolved_recipe(queue,scheduled,recipe,index);
+    }
+#endif
 }
 static void prewarm_recipes(dispatch_queue_t __strong queues[4], NSMutableSet<NSData *> *scheduled,
                             const PipelineRecipe *table, size_t count) {
@@ -968,26 +1027,116 @@ static void prewarm_car_contact(dispatch_queue_t queue) {
         if (!fragment) return;
         base.fragmentFunction = fragment;
         unsigned last_mode = gbuffer_stage_function ? GBUFFER_PRESERVE : 0;
-        for (unsigned floating = 0; floating <= car_contact_float_scene; ++floating) {
-            MTLRenderPipelineDescriptor *d = [base copy];
-            if (floating) d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-            for (unsigned mode = 0; mode <= last_mode; ++mode) {
-                render_gbuffer_formats(d, mode);
-                NSError *error = nil;
-                uint64_t start = diag_on ? host_ticks() : 0;
-                id<MTLRenderPipelineState> pso = pipeline_cached_car_contact(d, r.vertex, r.fragment, mode, &error);
-                if (diag_on) diag_event("pipeline_prewarm: ray car contact samples=%u color=%lu gbuffer=%u build_ms=%.3f ready=%d%s%s",
-                    r.samples, (unsigned long)d.colorAttachments[0].pixelFormat, mode, (host_ticks()-start)/1e6,
-                    pso != nil, pso ? "" : " error=", pso ? "" : error.localizedDescription.UTF8String ?: "unknown");
+        for (unsigned i=0; i<scene_aa_count; ++i) {
+            base.rasterSampleCount=scene_aa_samples[i];
+            for (unsigned floating = 0; floating <= car_contact_float_scene; ++floating) {
+                MTLRenderPipelineDescriptor *d = [base copy];
+                if (floating) d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+                for (unsigned mode = 0; mode <= last_mode; ++mode) {
+                    render_gbuffer_formats(d, mode);
+                    NSError *error = nil;
+                    uint64_t start = diag_on ? host_ticks() : 0;
+                    id<MTLRenderPipelineState> pso = pipeline_cached_car_contact(d, r.vertex, r.fragment, mode, &error);
+                    if (diag_on) diag_event("pipeline_prewarm: ray car contact samples=%lu color=%lu gbuffer=%u build_ms=%.3f ready=%d%s%s",
+                        (unsigned long)d.rasterSampleCount, (unsigned long)d.colorAttachments[0].pixelFormat, mode, (host_ticks()-start)/1e6,
+                        pso != nil, pso ? "" : " error=", pso ? "" : error.localizedDescription.UTF8String ?: "unknown");
+                }
             }
         }
         pipeline_register_shader(r.fragment ^ car_contact_key, fragment);
     }});
 }
 
+// The draw state supplies the alpha test dynamically, so the PSO key alone
+// cannot distinguish alpha-tested and opaque uses of the same shader.
+static int alpha_cutout_recipe(const PipelineRecipe *r) {
+    if (r->samples <= 1 || r->blend || r->a2c || r->gbuffer == GBUFFER_PRESERVE) return 0;
+    switch (r->fragment) {
+        case 0x102FE4DEE25A72E6ull:
+        case 0x2603CBF617A84215ull:
+        case 0x2831A1E4BCEDFBA7ull:
+        case 0x416837089B371F11ull: // physical chrome also receives cut-out draws
+        case 0x48546EDC15B09A40ull:
+        case 0x63945F44A614DA61ull:
+        case 0x82B69DB5625202B2ull:
+        case 0x91BE4A3A04A06E6ull:
+        case 0xA8117D233D987B61ull:
+        case 0xA8E607594F21B395ull:
+        case 0xDFBD40529DC4C45Bull:
+        case 0xE35BED5E66F8B15Cull:
+        case 0xF9A210E475B65427ull: // another chrome permutation
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+// Derive only variants whose translated stages were published at device load.
+static void prewarm_material_recipe(dispatch_queue_t queue, NSMutableSet<NSData *> *scheduled,
+                                    PipelineRecipe r, size_t index, uint32_t vertex_variant,
+                                    uint32_t fragment_variant, int a2c) {
+    if (vertex_variant) r.vertex=history_hash(&vertex_variant,sizeof vertex_variant,r.vertex);
+    r.fragment=history_hash(&fragment_variant,sizeof fragment_variant,r.fragment);
+    pthread_mutex_lock(&pipeline_cache_mu);
+    BOOL ready=functions[@(r.vertex)] && functions[@(r.fragment)];
+    pthread_mutex_unlock(&pipeline_cache_mu);
+    if (!ready) return;
+    prewarm_recipe(queue,scheduled,r,index);
+    if (a2c && alpha_cutout_recipe(&r)) {
+        r.a2c=1;
+        prewarm_recipe(queue,scheduled,r,index);
+    }
+}
+
+static void prewarm_setting_recipes(dispatch_queue_t __strong queues[4], NSMutableSet<NSData *> *scheduled) {
+    const int a2c=settings_get("graphics.alpha_to_coverage") > 0;
+    const int materials=settings_get("graphics.realworld_materials");
+    const int chrome=materials == 2 || materials == 3;
+    const int film=settings_get("graphics.road_film") > 0;
+    const int x360_particles=settings_get("graphics.particles") == 3;
+    if (!a2c && !chrome && !film && !x360_particles) return;
+
+    // Walk the unique resolved descriptors, including the derived side-buffer shells.
+    NSArray<NSData *> *base=scheduled.allObjects;
+    for (size_t i=0; i<base.count; ++i) {
+        PipelineRecipe r;
+        [base[i] getBytes:&r length:sizeof r];
+        if (r.depth != MTLPixelFormatDepth32Float_Stencil8 ||
+            (r.color != MTLPixelFormatBGRA8Unorm && !(float_scene_on && r.color == MTLPixelFormatRGBA16Float))) continue;
+        dispatch_queue_t queue=queues[i%4];
+        if (a2c && alpha_cutout_recipe(&r)) {
+            PipelineRecipe cutout=r;
+            cutout.a2c=1;
+            prewarm_recipe(queue,scheduled,cutout,i);
+        }
+        if (chrome && !r.blend)
+            prewarm_material_recipe(queue,scheduled,r,i,MAT_VARIANT_REAL_CHROME,MAT_VARIANT_REAL_CHROME,a2c);
+        if (film && !r.blend) {
+            prewarm_material_recipe(queue,scheduled,r,i,0,MAT_VARIANT_ROAD_FILM,a2c);
+            prewarm_material_recipe(queue,scheduled,r,i,MAT_VARIANT_RAIN_COVER,MAT_VARIANT_RAIN_COVER_FILM,a2c);
+        }
+        // The raw prelit cards also arrive with an eight-byte tail on stream zero.
+        if (x360_particles && r.gbuffer == GBUFFER_PRESERVE && r.blend && r.layouts[0].stride == 24 &&
+            r.srcRGB == MTLBlendFactorSourceAlpha && r.dstRGB == MTLBlendFactorOneMinusSourceAlpha &&
+            (r.fragment == 0x9095C4EB915DDCF8ull || r.fragment == 0xC9C9F2C04A3D9198ull)) {
+            r.layouts[0].stride=32;
+            prewarm_recipe(queue,scheduled,r,i);
+        }
+    }
+}
+
 void pipeline_prewarm(dispatch_queue_t __strong queues[4], NSUInteger scene_samples) {
     scene_sample_count=scene_samples;
     if(!enabled()) return;
+    // The F10 row can switch to any count the device advertises. An explicit
+    // sample count in a recipe belongs to an offscreen target and stays fixed.
+    uint32_t supported[3];
+    uint32_t supported_count=render_msaa_levels(supported);
+    scene_aa_samples[0]=(uint32_t)scene_samples;
+    scene_aa_count=1;
+    if (scene_samples>1) scene_aa_samples[scene_aa_count++]=1;
+    for (uint32_t i=0; i<supported_count; ++i)
+        if (supported[i]!=scene_samples) scene_aa_samples[scene_aa_count++]=supported[i];
     catalogue_jobs=dispatch_group_create();
     prewarm_car_contact(queues[3]);
     NSMutableSet<NSData *> *scheduled=[NSMutableSet new];
@@ -1014,6 +1163,7 @@ void pipeline_prewarm(dispatch_queue_t __strong queues[4], NSUInteger scene_samp
             prewarm_grass_shells(queues, scheduled, HL_RECEIVER);
         }
     }
+    prewarm_setting_recipes(queues,scheduled);
     if (diag_on) {
         diag_event("pipeline_prewarm: catalogue_scheduled=%lu",(unsigned long)scheduled.count);
         uint64_t t0=host_ticks();

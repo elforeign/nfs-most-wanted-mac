@@ -224,11 +224,20 @@ get its source sidecar. Retained catalogs still open under their original
 approval contracts. The earlier private Jaguar XK stock sidecar is also
 readable. Missing or refused sidecars and explicit `off`
 or `0` use donor audio. All 31 reviewed ProStreet PC additions import their
-stock player engine/exhaust layers (version 5 below). The typed NG references
-at vehicle index zero select filenames; Veyron selects `car_106-engine.tmx`
-and `car_126-exhaust.tmx`. Only the audited attributes revision is admitted.
-Sweet-bank, blower and gear selectors remain decoded inventory, without
-requiring their banks for continuous playback.
+stock player engine/exhaust layers. The typed NG references at vehicle index
+zero select filenames. Veyron selects `car_106-engine.tmx` and
+`car_126-exhaust.tmx`. Setup accepts the audited retail and repack attributes.
+
+`NFS_A10_UPGRADE_AUDIO` defaults On (unset, `on` or `1`) and selects the
+ProStreet engine and exhaust recordings for the installed MW engine upgrade
+level. Set it to `0` or `off` to keep the stock pair at every level. The mapping uses
+source kit grade `4 − MW engine cap + installed level`. Stock, turbo-only and
+engine levels without an authored variant use the stock pair. The McLaren F1
+retains `047/063` at every level. Existing imports without the v10 sidecars keep
+their stock ProStreet sounds. In Setup, open **Manage installed extras**, choose
+the ProStreet source and click **Import selected cars** to get the alternate
+recordings. Restart the game after import. The shipped sweetener and shift
+banks continue to follow the stock source selectors.
 
 All 14 reviewed Undercover PC additions admit version-6 stock player audio
 from an optional Undercover Xbox 360 disc image, selected separately in Setup
@@ -289,8 +298,11 @@ two RPM at the upper edge, then maps the live normalized RPM into that shared
 range. It preserves three to six tracks, empty bins, reviewed curves 0/1/4/8/9,
 original GIN rates and up to six Ginsu voices. Resident XAS rates are 32, 44 and
 48 kHz. Released version-4 Veyron packages retain their four-resource contract.
-SWTN, blower, shift and skid programs are not executed. The nine source vehicle
-variants are not mapped to MW upgrades.
+Version 8 adds the stock exhaust sweetener, and version 9 also carries an
+authored shift bank where available. Version 10 adds one inclusive MW level
+interval and a second TMX pair with its own RPM bounds after the version-9
+selectors. The alternate pair shares the stock secondary banks. The CAR_033
+exhaust keeps its 64 kHz GIN and uses a larger native synthesis buffer.
 
 Version 6 identifies the Undercover stock adapter with exactly two original
 big-endian TMXs and the same payload layout as version 5. Three or four bins

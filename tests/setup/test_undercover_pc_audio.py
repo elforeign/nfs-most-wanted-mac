@@ -32,18 +32,29 @@ def pc_root():
 
 
 def resources():
-    attr = input_path('Need for Speed Undercover/GLOBAL/ATTRIBUTES.BIN')
+    installed = input_path('Need for Speed Undercover')
+    attr = installed / 'GLOBAL/ATTRIBUTES.BIN'
+    root = pc_root()
+    if not attr.is_file():
+        print(f'SKIP: input missing: {attr}')
+        return None
+    attributes = attr.read_bytes()
+    paths = closure(attributes)
+    files = {str(p.relative_to(root)).upper(): p for p in root.rglob('*') if p.is_file()}
+    missing = next((path for path in paths if path not in files), None)
+    if missing:
+        if root.resolve() == installed.resolve():
+            print(f'SKIP: input missing: {root / missing}')
+        else:
+            print(f'SKIP: installed PC audio missing: {root / missing}')
+        return None
     override = os.environ.get('NFS_UC_X360_ISO')
     images = [Path(override)] if override else sorted((input_path().parent / 'ext_untrusted/undercover_x360').glob('*.iso'))
-    root = pc_root()
-    if not root.is_dir() or not attr.is_file() or len(images) != 1 or not images[0].is_file():
-        return None
-    paths = closure(attr.read_bytes())
-    files = {str(p.relative_to(root)).upper(): p for p in root.rglob('*') if p.is_file()}
-    if not set(paths) <= files.keys():
+    if len(images) != 1 or not images[0].is_file():
+        print('SKIP: expected one installed console audio image')
         return None
     with uc.Disc(images[0]) as disc:
-        return attr.read_bytes(), {p: files[p].read_bytes() for p in paths}, {p: disc.read(p) for p in paths}
+        return attributes, {p: files[p].read_bytes() for p in paths}, {p: disc.read(p) for p in paths}
 
 
 def gin_pcm(data):
@@ -119,7 +130,6 @@ def native_topology(pc):
 def proof():
     source = resources()
     if source is None:
-        print('SKIP PC audio: installed sounds, attributes or console image absent')
         return False
     attributes, pc, console = source
     rejected = collections.Counter()

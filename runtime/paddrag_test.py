@@ -38,6 +38,16 @@ def pinned_source(file, edits, digest):
                                 '   // all-empty (every type keeps the player\'s buttons) with no X360 copy\n')
         source = source.replace('// port-authored action/control recipes, also in PC-only builds',
                                 '// tools/gen_tables.py, from the player\'s X360 ATTRIBUTES.BIN')
+        # Restore the hook before the Xbox Type 1/6 LB fallback.
+        source = source.replace('#include "mw_pad_buttons.h"\n', '')
+        source = source.replace('    if (idx == 0 && padbind_input_set() == PADBIND_DRAG) return MW_PAD_DRAG_BUTTONS;\n'
+                                '    return ct_type > 1 && ct_variant(ct_type) != 0 ? MW_PAD_PRESET_BUTTONS : MW_PAD_LAYOUT_BUTTONS;',
+                                '    return (idx == 0 && padbind_input_set() == PADBIND_DRAG) || (ct_type > 1 && ct_variant(ct_type) != 0);')
+        source = re.sub(r'^static void ct_xbox_lb_lookback\(.*?^\}\n', '', source, flags=re.M | re.S)
+        source = re.sub(r'^ +if \([^\n]+\) ct_xbox_lb_lookback\(c, dev, port\);\n', '', source, flags=re.M)
+        source = source.replace('    int capture = M8(dev + 0x183C);\n', '')
+        source = source.replace('if (!port && !capture)', 'if (!port && !M8(dev + 0x183C))')
+        source = source.replace('|| ct_type < 2 || capture)', '|| ct_type < 2 || M8(dev + 0x183C))')
     lines = source.splitlines(keepends=True)
     for start, end, expected, original in reversed(edits):
         assert hashlib.sha256(''.join(lines[start:end]).encode()).hexdigest() == expected, file
@@ -553,7 +563,7 @@ def main():
         variants[name] = (pad.replace(before, after, 1), hook)
     variants['preset-over-drag'] = (pad, hook.replace('input_set == PADBIND_DRAG || ', ''))
     assert variants['preset-over-drag'][1] != hook
-    variants['remap-drag-buttons'] = (pad, hook.replace('(idx == 0 && padbind_input_set() == PADBIND_DRAG) || ', ''))
+    variants['remap-drag-buttons'] = (pad, hook.replace('    if (idx == 0 && padbind_input_set() == PADBIND_DRAG) return MW_PAD_DRAG_BUTTONS;\n', ''))
     assert variants['remap-drag-buttons'][1] != hook
     user32 = (R/'user32.m').read_text()
     mapping = user32[user32.index('static uint32_t bit('):user32.index('// The pad\'s identity:')]

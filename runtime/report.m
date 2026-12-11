@@ -1004,7 +1004,8 @@ static void report_complete(const char *dir, const char *category) {
     if (diag_on) diag_event("report: %s (%s)", dir, category);
 }
 
-// Automatic crash/hang callers already run outside the menu and retain the synchronous API.
+// Automatic crash/hang reports complete on the caller. Only F10 requests a shot,
+// so the automatic writer can finish while the game thread is parked.
 const char *report_write(const char *category, const char *note, const char *why, const char *attach) {
     ReportSnapshot *r = report_capture(category, note, why, attach);
     if (!r) return "";

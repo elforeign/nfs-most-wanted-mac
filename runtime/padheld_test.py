@@ -118,10 +118,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix='padheld-') as tmp:
         for name, body in [('current', mapping), ('original', old)]:
             src = Path(tmp)/(name+'.c'); exe = Path(tmp)/name
-            src.write_text(PRE + keys + body + MAIN)
+            src.write_text(PRE + '#include "mw_pad_buttons.h"\n' + keys + body + MAIN)
             subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror',
                             '-Wno-unused-variable','-fsanitize=address,undefined',
-                            '-fno-sanitize-recover=all',str(src),'-o',str(exe)],check=True)
+                            '-fno-sanitize-recover=all','-I',str(R),str(src),'-o',str(exe)],check=True)
             result = subprocess.run([str(exe)], capture_output=True, text=True)
             print(name+': '+result.stdout.strip().splitlines()[-1])
             expected = 0 if name=='current' else 1

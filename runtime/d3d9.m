@@ -691,6 +691,7 @@ static int v_SetCursorPosition(Cpu *c) { RET(0, 4); }
 static int v_ShowCursor(Cpu *c) { RET(0, 2); }
 static int v_GetNumberOfSwapChains(Cpu *c) { RET(1, 1); }
 static int v_Reset(Cpu *c) {
+    uint64_t reset_start = diag_on ? host_ticks() : 0;
     live_picture_on_reset(c);                  // state read once at start-up (capture cube) is read again
     mat_bone_reset();
     memcpy(dev.pp, G + arg(c, 1), sizeof dev.pp);
@@ -698,6 +699,8 @@ static int v_Reset(Cpu *c) {
     render_resize();
     memcpy(G + arg(c, 1), dev.pp, sizeof dev.pp);
     default_states();
+    if (reset_start) diag_event("live picture: Reset samples=%d ms=%.3f",
+                                render_msaa_samples(), (host_ticks() - reset_start) / 1e6);
     RET(D3D_OK, 2);
 }
 uint32_t view_hash(void) {                     // diag: FNV of the current D3DTS_VIEW matrix
@@ -716,6 +719,14 @@ static void present(void) {
                 (unsigned long long)dev.frames, (unsigned long long)dev.frame_draws, (now - dev.t0) / 1e9);
     if (render_gbuffer_on) render_gbuffer_present();
     diag_frame(dev.frames, dev.frame_draws);
+    if (diag_on) {
+        static int previous_samples;
+        int samples = render_msaa_samples();
+        if (samples != previous_samples) {
+            diag_event("live picture: Present frame=%llu samples=%d", (unsigned long long)dev.frames, samples);
+            previous_samples = samples;
+        }
+    }
     uint64_t fd = dev.frame_draws;
     dev.frame_draws = 0;
     render_present();

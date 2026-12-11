@@ -403,6 +403,8 @@
 0069EAC0    simrate_launch.c: SuspensionRacer::Burnout::Update (burnout start factor at the slip threshold at other rates)
 0069CEF0    simrate_brake.c: InputPlayer::DoAutoReverse (note the forward-to-reverse tick)
 006B1DD0    simrate_brake.c: SuspensionRacer::OnTaskSimulate (hold the brake for the 60 Hz tail after auto-reverse)
+0065C5A0    simrate_steer.c: AverageWindow::AverageWindow (size both steering windows at the simulation rate)
+0068EC70    simrate_steer.c: SuspensionRacer::CalculateSteeringSpeed (input rate over 1/60 s at other rates)
 0069DA90    car_grip_bridge.c: Tire::UpdateLoaded (ordinary source grip)
 006A9760    car_grip_bridge.c: DoDrifting (C51 source yaw assist after native torque)
 004BC870    simrate_engineaudio.c: SFXCTL_Engine::UpdateRPM (RPM blend at the 60-pass time constant at other pass rates)

@@ -55,6 +55,8 @@
 #define PRE_PROSTREET_SHIFT_POLICY_SHA256 "8adf286f849ad45ae5dd0ae2043f4d2da98c79a6bc258198f6e6b5e227b67278"
 #define PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256 "b1dfbdeb6e02fbb240ffadf1d6d49e69f8e8c9b341b1bd27a01a842923281681"
 #define PRE_SIBLING_DRIVETRAIN_POLICY_SHA256 "4ce04b715bd08374278c3079a2967d87cdaf0374502acd1893b81078e2503157"
+#define PRE_CAR_FAILURE_LOG_POLICY_SHA256 "1c8fd7aa27aaf9e479fa14a51e7a421c24cb41dc6c72579d08dec99fc823d11f"
+#define PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256 "bdd4136dbc6c7dac68921a104908232765b095fd1c2789f10498cd2ac8154822"
 #define LEGACY_POLICY_SHA256 "cf1965a6ad93a2da2ea28001f29e298912c1d61c3883d6842231f98162918a9c"
 #define RELEASE_471_POLICY_SHA256 "6abf1306f3b5a1f2595604df25ab1539c6a0d0ecf0469aedcd7f6aada1b299c2"
 #define PRE_471_RESTORE_POLICY_SHA256 "d2300c9bcb690e5b223bda581134ae842c97d37b4182274d7d46878c29c6d5e0"
@@ -373,7 +375,7 @@ static int policy_load(Json *p, int slots[CAR_CATALOG_SLOTS], char digest[65]) {
             uint64_t legacy;
             NEED((FIELDS(p,v,"contract","compatibility") ||
                   (FIELDS(p,v,"contract","compatibility","legacy") &&
-                   !number(p,field(p,v,"legacy"),28,&legacy) && legacy)) &&
+                   !number(p,field(p,v,"legacy"),30,&legacy) && legacy)) &&
                  !hash_field(p,v,"contract",contracts[used]) &&
                  !hash_field(p,v,"compatibility",c),"invalid approval variant");
             for (unsigned k=0;k<used;++k) NEED(strcmp(contracts[k],contracts[used]),"duplicate approval variant");
@@ -560,7 +562,7 @@ static int sidecar(CarCatalogSlot *car, unsigned kind, int fd) {
         NEED(name_size<16 && o->size>=sizeof header && o->size<=256u*1024*1024 &&
              pread(fd,header,sizeof header,0)==sizeof header && !memcmp(header,"A7CA",4) &&
              (word32(header+4)==version ||
-              (version==4 && (word32(header+4)==5 || word32(header+4)==8 || word32(header+4)==9)) ||
+              (version==4 && (word32(header+4)==5 || (word32(header+4)>=8 && word32(header+4)<=10))) ||
               (version==6 && word32(header+4)==7)) && word32(header+8)==o->size &&
              !strncasecmp((const char *)header+20,car->source_folder,name_size),"invalid source audio header");
         for (size_t i=name_size;i<16;++i) NEED(!header[20+i],"invalid source audio car");
@@ -853,6 +855,8 @@ static int load(const char *root) {
          strcmp(claimed,PRE_PROSTREET_SHIFT_POLICY_SHA256) &&
          strcmp(claimed,PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256) &&
          strcmp(claimed,PRE_SIBLING_DRIVETRAIN_POLICY_SHA256) &&
+         strcmp(claimed,PRE_CAR_FAILURE_LOG_POLICY_SHA256) &&
+         strcmp(claimed,PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256) &&
          strcmp(claimed,PRE_SOURCE_DIAGNOSTICS_POLICY_SHA256) && strcmp(claimed,PRE_UC_BRAKE_POLICY_SHA256))) {
         bad("catalog schema or packaged approval policy mismatch"); goto done;
     }

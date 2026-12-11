@@ -101,7 +101,7 @@ void f_00831A8A(Cpu *c) {
         uint32_t handle=arg(c,0);
         unsigned kind=handle==0x009147ec?0:handle==0x0091488c?1:handle==0x00914874?2:3;
         uint32_t version=secondary_owner->package->version;
-        if((kind==0 || (kind<3 && version==7) || (kind==2 && version==PROSTREET_SHIFT_VERSION)) &&
+        if((kind==0 || (kind<3 && version==7) || (kind==2 && has_prostreet_shift(version))) &&
            !secondary_create(kind,arg(c,1),arg(c,2))) {
             c->eax=0; c->esp+=4; return;
         }

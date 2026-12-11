@@ -448,7 +448,9 @@ class Lifecycle(unittest.TestCase):
                                (27, 'PRE_PROSTREET_SWTN_POLICY_SHA256'),
                                (28, 'PRE_PROSTREET_SHIFT_POLICY_SHA256'),
                                (29, 'PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256'),
-                               (30, 'PRE_SIBLING_DRIVETRAIN_POLICY_SHA256')):
+                               (30, 'PRE_SIBLING_DRIVETRAIN_POLICY_SHA256'),
+                               (31, 'PRE_CAR_FAILURE_LOG_POLICY_SHA256'),
+                               (32, 'PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256')):
             with self.subTest(revision=revision):
                 self.policy_doc['revision'] = revision
                 self.save_policy()
@@ -796,6 +798,44 @@ class Lifecycle(unittest.TestCase):
             self.run_import()
         self.assertEqual(self.pointer(), pointer)
         self.assertEqual(path.read_bytes(), original + converter.chunk(0x1234, b''))
+
+    def test_issue24_rx7_donor_pin_is_logged(self):
+        """An RX7 donor hash drift names its differing pin in 0/1 old and 1/1 new logs."""
+        from setup_kit import car_selection
+        donor = self.assets.donor.with_name('RX7')
+        donor.mkdir()
+        (donor / 'GEOMETRY.BIN').write_bytes(pc_fixture.geometry('RX7', False))
+        (donor / 'TEXTURES.BIN').write_bytes(pc_fixture.texture('RX7', 5))
+        car = copy.deepcopy(self.car)
+        car['donors']['model'] = 'RX7'
+        car['display']['name'] = 'Nissan 240SX'
+        before = self.engine.plan(self.carbon, mw_pc=self.mw, cars=[car], measure=True)['cars'][0]['contract']
+        self.approve(before)
+        self.save_policy()
+        self.run_import(car=car)
+        pointer = self.pointer()
+        relative = 'CARS/RX7/GEOMETRY.BIN'
+        path = self.mw / relative
+        changed = path.read_bytes() + converter.chunk(0, b'\0' * 4)
+        path.write_bytes(changed)
+        log = mock.Mock()
+        with mock.patch.object(car_selection, 'load', return_value=[before]):
+            with self.assertRaises(ci.ImportError) as error:
+                self.run_import(car=car, diagnostic=log)
+        self.assertIn('not approved by the packaged policy: Nissan 240SX', str(error.exception))
+        self.assertNotIn(str(self.root), str(error.exception))
+        log.assert_called_once()
+        event, = log.call_args.args
+        self.assertEqual(event, 'cars-unapproved')
+        fields = log.call_args.kwargs
+        self.assertEqual(fields['slot'], car['slot'])
+        self.assertEqual(fields['car_hash'], sources.path_hash('CARS/' + car['folder']))
+        self.assertEqual(fields['car_name'], 'Nissan 240SX')
+        self.assertIn(relative, fields['input_paths']['donor'])
+        self.assertIn(dict(pin='donor', path=relative,
+                           expected_sha256_prefix=before['inputs']['donor'][relative]['sha256'][:12],
+                           got_sha256_prefix=hashlib.sha256(changed).hexdigest()[:12]), fields['differences'])
+        self.assertEqual(self.pointer(), pointer)
 
     def test_same_inputs_at_new_location_reuse_content_cache(self):
         self.run_import()

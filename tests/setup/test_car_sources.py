@@ -254,6 +254,29 @@ class RecognitionTests(unittest.TestCase):
                     cs.recognise(self.pc)
                 p.write_bytes(data)
 
+    def test_issue24_size_mismatch_reports_observed_fingerprint(self):
+        """A size mismatch has 0/1 fingerprints on the old path and 1/1 with diagnostics."""
+        name = "GLOBAL/GLOBALB.LZC"
+        changed = ASSETS[name] + b" extra byte range"
+        same_size = "GLOBAL/ATTRIBUTES.BIN"
+        attributes = ASSETS[same_size]
+        edited = attributes[:-1] + bytes([attributes[-1] ^ 1])
+        (self.pc / name).write_bytes(changed)
+        (self.pc / same_size).write_bytes(edited)
+        (self.pc / "GLOBAL/UNRELATED.BIN").write_bytes(b"ignored")
+        with mock.patch.object(cs, "_digest", wraps=cs._digest) as digest:
+            with self.assertRaises(cs.SourceError) as error:
+                cs.recognise(self.pc)
+        self.assertCountEqual(error.exception.mismatches, [
+            dict(game="carbon", platform="pc", edition="standard", path=path,
+                 size=len(data), sha256=hashlib.sha256(data).hexdigest())
+            for path, data in [(name, changed), (same_size, edited)]])
+        checked = [call.args[1][0] for call in digest.call_args_list]
+        self.assertEqual(checked.count(name), 1)
+        self.assertEqual(checked.count(same_size), 1)
+        self.assertNotIn("GLOBAL/UNRELATED.BIN", checked)
+        self.assertNotIn(str(self.pc), str(error.exception))
+
     def test_issue24_retail_shared_set(self):
         attributes = b"retail attributes"
         self.catalog["releases"][0]["shared_variants"] = [
@@ -921,7 +944,8 @@ def main():
     parser.add_argument("--broken", choices=("dependency", "identity", "executable", "cars", "range"))
     args, remaining = parser.parse_known_args()
     if args.broken == "dependency":
-        cs._file_status = lambda source, logical, expected: ("importable" if expected["path_hash"] in logical else "missing")
+        cs._file_status = lambda source, logical, expected, **kwargs: (
+            "importable" if expected["path_hash"] in logical else "missing")
     elif args.broken == "identity":
         cs.xex_info = lambda data: {"title_id": "0x454107EC", "version": 7, "base_version": 7}
     elif args.broken == "executable":

@@ -191,6 +191,9 @@ void f_006AA020_orig(Cpu *c) {
         if(active) CHECK(!memcmp(&cached,&active->selected,sizeof cached));
         toggle_in_scope=0;
     }
+    /* Only the admitted suspension's own burnout is held out of the fishtail. */
+    CHECK(car_grip_owns_burnout(c->ecx+0x10c)==(scope && scope->suspension==c->ecx));
+    CHECK(!car_grip_owns_burnout(other_suspension+0x10c) || other_suspension==c->ecx);
     if(scope) {
         uint32_t sus=c->ecx,state=arg(c,0),native=scope->native_layout;
         CHECK(M32(sus+0xa0)==scope->shadow && M32(sus+0xa0)!=native);

@@ -34,6 +34,7 @@ int render_dump_active(void) { return 0; }
 void render_dump_call(const char *s) { (void)s; unexpected("render_dump_call"); }
 void app_restart_game_exited(int ok) { (void)ok; unexpected("ExitProcess"); }
 int x360_arrest_path(const char *g, char *h, size_t n) { (void)g; (void)h; (void)n; return 0; }
+int gamelang_path(const char *g, char *h, size_t n) { (void)g; (void)h; (void)n; return 0; }
 int car85_path(const char *g, char *h, size_t n) { (void)g; (void)h; (void)n; return 0; }
 int x360audio_open(const char *w, const char *h) { (void)w; (void)h; return -1; }
 int x360music_open(const char *w, X360MusicHandle *h) { (void)w; (void)h; return 0; }

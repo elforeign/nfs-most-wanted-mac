@@ -22,6 +22,7 @@ uint8_t *G;
 static int brake_ticks;
 static int hz;
 int pacing_sim_hz(void) { return hz; }
+int car_grip_owns_burnout(uint32_t burnout) { (void)burnout; return 0; }
 int pacing_lockstep_now(void) { return 1; }
 int user32_simclock_live(void);
 extern int simrate_tire_hz;
@@ -40,6 +41,7 @@ void f_006B1DD0_orig(Cpu *c) {
     brake_ticks += MF32(INPUT + 0x1C) == 0.0f && MF32(INPUT + 0x20) == 1.0f;
 }
 void f_0069EAC0_orig(Cpu *c) {
+    if (MF32(c->esp + 12) <= 0.5f) return;
     M32(c->ecx) = 1;
     MF32(c->ecx + 8) = 0.5f;
 }
@@ -73,7 +75,12 @@ static void sample(void) {
     for (int tick = 0; tick < 3; ++tick) f_006B1DD0(&c);
 
     MF32(0x008AB698u) = 0.7f;
+    MF32(0x008933D4u) = 0.5f;          // slip crosses the threshold: below, then above
+    MF32(c.esp + 12) = 0.25f;
     f_0069EAC0(&c);
+    MF32(c.esp + 12) = 1.0f;
+    f_0069EAC0(&c);
+    MF32(c.esp + 12) = 0.0f;
     M32(SELF + 0x50) = 1;
     M32(c.esp + 4) = 1;
     MF32(c.esp + 8) = 1.0f / hz;

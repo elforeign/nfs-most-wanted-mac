@@ -11,6 +11,8 @@ Old unset-Off parser: 2 listed builds and a failed enabled check (exit 1).
 Race/free-roam baseline diagnostic control: listed builds 80/86 (exit 1).
 Two held GPU renders compare 1024/1024 bytes for replay versus direct creation.
 Every scene recipe round-trips at 1x/2x/4x/8x AA: 980 cases, zero differences.
+Live AA scene state after 2x startup: zero builds at each supported count.
+Restricting prewarm to the startup count makes both 1x and 4x build on demand.
 Embedded identity: library/function/MRT/write-mask 4/4; omitted secondary
 attachments fail 2 checks (exit 1). Source counter: frame=1, background/off=0.
 Presentation scope: one counted build; ignoring it counts zero (exit 1).
@@ -33,6 +35,9 @@ recipes[] derivation 2/3 (exit 1).
 prewarm, 2 with the ray-contact job omitted (exit 1).
 A 0h route on the branch then built 4 night grass shells (lamp-receiver layers 7-10 of a listed
 pair): old prewarm 0/4, derived 4/4, without the night grass derivation 0/4 (exit 1).
+2x cutout startup: 1 matching A2C recipe, 0 with the settings prewarm omitted (exit 1).
+AA Off, default settings and a blended draw each produce 0 A2C recipes.
+The 2x chrome cutout also needs both changes in the same descriptor, 1 versus 0.
 --race-diag DIR rejects any gameplay build, including unlisted descriptors.
 Original fixed-night races: 31 builds / 7 after 30 seconds each, exit 1.
 Final matched repeats: 0 gameplay / 0 race-late builds each, exit 0;
@@ -45,10 +50,12 @@ At 4K/120 the saved noon traces had 7 and 9 race builds and midnight had 6 and 7
 Omitting the nine recipes on the same binary restores 6 noon builds (exit 1).
 --opening-diag DIR isolates the Carbon load-to-race interval.
 Original midnight opening: 21 synchronous builds, 233.855 ms total (exit 1).
---diag DIR checks Carbon race builds and Most Wanted listed frame-path builds.
+--diag DIR checks Carbon race builds, Most Wanted gameplay builds from the
+first world frame, and Most Wanted listed frame-path builds.
 """
 from pathlib import Path
 from decimal import Decimal
+from bisect import bisect_right
 import hashlib
 import re
 import struct
@@ -67,6 +74,12 @@ CARBON_CATALOGUE = ROOT.parent / 'recomp/private_runtime/game_pipeline_recipes.h
 def recipe_rows(source, name):
     table = source.split(f'static const PipelineRecipe {name}[] = {{', 1)[1].split('\n};', 1)[0]
     return [re.sub(r'\s+', '', line.split('//')[0]) for line in table.splitlines() if '.vertex=' in line]
+
+
+def rain_cover_variant_enum():
+    # The standalone fixtures use a small Cpu stub, so import only the shader tags.
+    header = (ROOT / 'rain_cover.h').read_text()
+    return re.search(r'^enum \{ MAT_VARIANT_RAIN_COVER .*?;', header, re.M)[0]
 
 
 # Descriptor-only reference: the original catalogue plus the recorded AA-off
@@ -238,6 +251,114 @@ def grass_shell_check(source):
     return failures
 
 
+def gameplay_builds(events):
+    transitions = [(int(frame), int(flow)) for frame, flow in
+                   re.findall(r'^f(\d+) t\d+ gameflow state \d+ -> (\d+)$', events, re.M)]
+    if not any(flow == 6 for _, flow in transitions):
+        return None
+    frames, flows = zip(*transitions)
+    # Builds at frame N feed Present N+1, including the first world frame.
+    return sum((index := bisect_right(frames, int(frame) + 1)) > 0 and flows[index - 1] == 6
+               for frame in re.findall(r'^f(\d+) t\d+ pipeline_build: pass=', events, re.M))
+
+
+def gameplay_diagnostic_check():
+    transition = 'f10 t1 gameflow state 5 -> 6\nf30 t1 gameflow state 6 -> 3\n'
+    outside = 'f8 t1 pipeline_build: pass=draw\nf29 t1 pipeline_build: pass=draw\n'
+    first = 'f9 t1 pipeline_build: pass=draw\n'
+    assert gameplay_builds(transition + outside) == 0
+    assert gameplay_builds(transition + outside + first) == 1
+    assert gameplay_builds(outside) is None
+
+
+def setting_recipe_check(source, directory):
+    # Execute the production catalogue derivation with a recording scheduler, so the
+    # regression runs even when Metal is unavailable. Use a cutout seen on the race route.
+    types = re.search(r'typedef struct .*?_Static_assert\(sizeof\(PipelineRecipe\).*?;', source, re.S)[0]
+    history = (ROOT / 'pipeline_history.h').read_text()
+    hash_fn = re.search(r'static uint64_t history_hash\(.*?\n}', history, re.S)[0]
+    derivation = source.partition('static int alpha_cutout_recipe(')
+    setup = (derivation[1] + derivation[2]).split('\nvoid pipeline_prewarm(', 1)[0] if derivation[1] else ''
+    prewarm = source.split('void pipeline_prewarm(', 1)[1].split('\n}', 1)[0]
+    hook = 'prewarm_setting_recipes(queues,scheduled);'
+    witness = next(row for row in recipe_rows(source, 'recipes')
+                   if '.fragment=0x102FE4DEE25A72E6ull,.samples=0,.a2c=0,.color=80' in row)
+    fixture = directory / 'cutout.m'
+    exe = directory / 'cutout'
+    code = r'''
+#import <Foundation/Foundation.h>
+#include <pthread.h>
+#include "render_gbuffer.h"
+#include "realworld_materials.h"
+#include "roadfilm.h"
+RAIN_COVER_VARIANTS
+TYPES
+static pthread_mutex_t pipeline_cache_mu=PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary *functions;
+static int float_scene_on;
+static int alpha_to_coverage;
+static int settings_get(const char *id) {
+    if (!strcmp(id,"graphics.alpha_to_coverage")) return alpha_to_coverage;
+    if (!strcmp(id,"graphics.realworld_materials")) return alpha_to_coverage ? 3 : 1;
+    return 0;
+}
+static void prewarm_recipe(dispatch_queue_t queue, NSMutableSet<NSData *> *scheduled,
+                           PipelineRecipe r, size_t index) {
+    [scheduled addObject:[NSData dataWithBytes:&r length:sizeof r]];
+}
+HASH
+SETUP
+int main(void) { @autoreleasepool {
+    const uint64_t chrome_vertex=0xDF229B8BF5AAB117ull;
+    const uint64_t chrome_fragment=0x416837089B371F11ull;
+    functions=[@{@(chrome_vertex): @YES, @(chrome_fragment): @YES} mutableCopy];
+    unsigned coverage[3]={0}, chrome_coverage[3]={0};
+    unsigned blended=0;
+    for (unsigned i=0; i<3; ++i) {
+        PipelineRecipe cutout=WITNESS;
+        cutout.samples=i==2 ? 1 : 2;
+        PipelineRecipe blend=cutout;
+        blend.blend=1;
+        PipelineRecipe chrome=cutout;
+        chrome.fragment=0x9F5F744034EFE50Dull;
+        chrome.gbuffer=GBUFFER_SURFACE;
+        NSMutableSet<NSData *> *scheduled=[NSMutableSet new];
+        dispatch_queue_t queues[4]={0};
+        prewarm_recipe(NULL,scheduled,cutout,0);
+        prewarm_recipe(NULL,scheduled,blend,1);
+        prewarm_recipe(NULL,scheduled,chrome,2);
+        alpha_to_coverage=i!=1;
+        SCHEDULE
+        cutout.a2c=blend.a2c=1;
+        coverage[i]=[scheduled containsObject:[NSData dataWithBytes:&cutout length:sizeof cutout]];
+        blended|=[scheduled containsObject:[NSData dataWithBytes:&blend length:sizeof blend]];
+        chrome.vertex=chrome_vertex;
+        chrome.fragment=chrome_fragment;
+        chrome.a2c=1;
+        chrome_coverage[i]=[scheduled containsObject:[NSData dataWithBytes:&chrome length:sizeof chrome]];
+    }
+    printf("pipeline cutout: 2x=%u chrome+2x=%u defaults=%u AA-off=%u blended=%u\n",
+           coverage[0],chrome_coverage[0],coverage[1]+chrome_coverage[1],
+           coverage[2]+chrome_coverage[2],blended);
+    return coverage[0]!=1 || chrome_coverage[0]!=1 || coverage[1] || chrome_coverage[1] ||
+           coverage[2] || chrome_coverage[2] || blended;
+}}
+'''
+    results = []
+    for call in (hook if hook in prewarm else '', ''):
+        fixture.write_text(code.replace('RAIN_COVER_VARIANTS', rain_cover_variant_enum())
+                           .replace('TYPES', types).replace('HASH', hash_fn)
+                           .replace('SETUP', setup).replace('WITNESS', witness.rstrip(','))
+                           .replace('SCHEDULE', call))
+        subprocess.run(['clang', '-fobjc-arc', '-I', str(ROOT), str(fixture),
+                        '-framework', 'Foundation', '-o', str(exe)], check=True, capture_output=True)
+        p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+        print(p.stdout.strip())
+        results.append(p.returncode)
+    assert results[1] == 1
+    return results[0]
+
+
 def diagnostic(path):
     text = (path / 'events.log').read_text()
     if ' carbon camera: view=' in text or ' carbon first quality: shader=' in text:
@@ -260,8 +381,10 @@ def diagnostic(path):
     sync = [int(n) for n in re.findall(r'pipeline_library: frame_sync=(\d+)', text)]
     assert sync, 'missing post source-compile diagnostics'
     source_compiles = max(len(re.findall(r'pipeline_library_sync:', text)), *sync)
-    print(f'pipeline check: listed builds={total} load failures={failures} source compiles={source_compiles}')
-    return int(total != 0 or failures != 0 or source_compiles != 0)
+    world = gameplay_builds(text)
+    print(f'pipeline check: listed builds={total} gameplay builds={world if world is not None else "n/a"} '
+          f'load failures={failures} source compiles={source_compiles}')
+    return int(bool(total or world or failures or source_compiles))
 
 
 def beam_capture_counts(diag):
@@ -327,9 +450,18 @@ PRELUDE = r'''
 #include "pipeline_cache.h"
 static id<MTLDevice> mtl;
 static int diag_on=1;
+static int live_aa_fixture;
+uint32_t render_msaa_levels(uint32_t *counts) {
+    if (!live_aa_fixture) return 0;
+    counts[0]=2;
+    counts[1]=4;
+    return 2;
+}
 int render_tree_variants_enabled(void) { return 0; }
 int headlights_enabled(void) { return 0; }
 int headlights_night_enabled(void) { return 0; }
+int settings_get(const char *id) { (void)id; return 0; }
+int float_scene_on;
 int render_gbuffer_compact = 1;
 static uint64_t host_ticks(void) { struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000000000ull+t.tv_nsec; }
 static void diag_event(const char *s,...) { (void)s; }
@@ -559,6 +691,27 @@ int main(int argc,const char **argv) { @autoreleasepool {
     unsigned long long contact_builds=frame_builds-before;
     printf("pipeline ray car contact: frame builds=%llu\n",contact_builds);
     CHECK(contact_builds==((skip || disabled)?2:0));
+    // The old-default control also leaves prewarm off, with no catalogue to wait for.
+    if (!skip && enabled() && [mtl supportsTextureSampleCount:4]) {
+        live_aa_fixture=1;
+        pipeline_prewarm(queues, 2);
+        wait_for_test_catalogue(catalogue_jobs);
+        CHECK(pipeline_catalogue_ready());
+        PipelineRecipe scene=recipes[0];
+        scene.samples=0;
+        scene.mask=MTLColorWriteMaskGreen;
+        catalogue_jobs=dispatch_group_create();
+        prewarm_recipe(queues[0], [NSMutableSet new], scene, 0);
+        wait_for_test_catalogue(catalogue_jobs);
+        CHECK(pipeline_catalogue_ready());
+        before=frame_builds;
+        for (unsigned samples=1; samples<=4; samples*=2) {
+            scene.samples=samples;
+            CHECK(pipeline_cached(descriptor(&scene),1,2,"live AA",&error));
+        }
+        printf("pipeline live AA: frame builds=%llu\n",frame_builds-before);
+        CHECK(frame_builds==before);
+    }
     printf("pipeline cache: listed frame builds=%llu held=1024/1024 bytes failures=%d\n",(unsigned long long)known_builds,failures);
     return failures || known_builds ? 1 : 0;
 }}
@@ -782,6 +935,7 @@ def main():
         return race_diagnostic(Path(sys.argv[2]))
     if len(sys.argv) == 3 and sys.argv[1] == '--diag':
         return diagnostic(Path(sys.argv[2]))
+    gameplay_diagnostic_check()
     if CARBON_CATALOGUE.is_file():
         carbon = CARBON_CATALOGUE.read_text()
         assert carbon_catalogue_check(carbon) == 0
@@ -828,7 +982,10 @@ def main():
     # Without a registered BeginWorldLoad hook the guest runs the retail body directly.
     hooks = (ROOT.parent / 'recomp' / 'hooks.txt').read_text()
     world_hook = world_hook[0] if world_hook and re.search(r'^00662950\s', hooks, re.M) else '#define f_00662950 f_00662950_orig'
+    with tempfile.TemporaryDirectory(prefix='pipeline-cutout-test-') as td:
+        assert setting_recipe_check(source, Path(td)) == 0
     source = source.replace('#include "pipeline_cache.h"', '').replace('#include "d3d9_internal.h"', '')
+    source = source.replace('#include "rain_cover.h"', rain_cover_variant_enum())
     source = source.replace('    int measure=on_frame_path();',
         '    if (!strcmp(pass,"blocked")) { dispatch_semaphore_signal(build_entered); dispatch_semaphore_wait(build_release,DISPATCH_TIME_FOREVER); }\n    int measure=on_frame_path();')
     catalogue = re.search(r'static const PipelineRecipe recipes\[\] = \{.*?\n\};', source, re.S)[0]
@@ -873,6 +1030,14 @@ def main():
         p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         print('ray car contact job omitted:', p.stdout.strip())
         assert p.returncode == 1 and 'pipeline ray car contact: frame builds=2' in p.stdout, p.stdout + p.stderr
+        fixed_count = source.replace('i<scene_aa_count; ++i) {\n        recipe.samples=',
+                                     'i<1; ++i) {\n        recipe.samples=', 1)
+        assert fixed_count != source
+        build(fixed_count)
+        p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        if 'pipeline live AA:' in p.stdout:
+            print('startup count only:', p.stdout.strip())
+            assert p.returncode == 1 and 'pipeline live AA: frame builds=2' in p.stdout, p.stdout + p.stderr
         startup_wait = source.replace('    history_replay(queues,scheduled);',
                                       '    wait_for_test_catalogue(catalogue_jobs);\n    history_replay(queues,scheduled);', 1)
         no_sim_wait = world_hook.replace('if (pipeline_catalogue_ready())', 'if (1)', 1)

@@ -3152,22 +3152,19 @@ static MTLViewport mirror_composite_viewport(MTLViewport vp, uint64_t shader) {
     if (shader != 0xE3D503E829EB7702ull && shader != 0x2406D3EEEE369C38ull) return vp;
     extern float carbon_fe_kx(void), carbon_fe_ky(void);
     double ky = carbon_fe_ky();
-    if (ky < 1.0) {   // the notch-safe race HUD uses a smaller centered canvas
-        double width = vp.width * carbon_fe_kx(), height = vp.height * ky;
-        // The two frame halves span 256 FE units around x = 320.625.
-        // Fit the 260-unit mask quad to that width and lower it one FE
-        // unit so its filtered upper edge stays inside the frame art.
-        double mirror_width = width * (256.0 / 260.0);
-        vp.originX += (vp.width - mirror_width) * 0.5 + width * (0.625 / 640.0);
-        vp.originY += (vp.height - height) * 0.5 + height / 480.0;
-        vp.width = mirror_width; vp.height = height;
-        return vp;
-    }
-    double width = vp.height * (4.0 / 3.0);
-    if (width > 0 && width < vp.width) {
-        vp.originX += (vp.width - width) * 0.5;
-        vp.width = width;
-    }
+    double height = vp.height * ky;
+    double width = ky < 1.0 ? vp.width * carbon_fe_kx() : height * (4.0 / 3.0);
+    if (width <= 0 || width >= vp.width) return vp;
+    // The two frame halves span 256 FE units around x = 320.625.
+    // Fit the 260x70 mask to that width and place its top at y = 20
+    // (native y = 19). The half-unit height trim keeps the retail aspect
+    // within 1% and leaves the whole frame opening covered.
+    double mirror_width = width * (256.0 / 260.0);
+    double mirror_height = height * (69.5 / 70.0);
+    vp.originX += (vp.width - mirror_width) * 0.5 + width * (0.625 / 640.0);
+    vp.originY += (vp.height - height) * 0.5 + (20.0 * height - 19.0 * mirror_height) / 480.0;
+    vp.width = mirror_width;
+    vp.height = mirror_height;
     return vp;
 }
 #endif

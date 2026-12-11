@@ -177,6 +177,7 @@ def local_shadow_defaults(tmp, registry):
 #include "rt_shadow.h"
 #include "rt_paint.h"
 #include "rt_quality.h"
+#include "rt_osgate.h"
 static int capabilities, render_gbuffer_on;
 static int render_gbuffer_compact, detach_after_post;
 static int diag_on;
@@ -283,7 +284,7 @@ int main(int argc, char **argv) {
     check(carbon, 7, 0, NFS_LAMP_REFLECTIONS='on')
     check(carbon, 7, surface, NFS_GBUFFER='1')
     check(carbon, 7, surface, NFS_GBUFFER='1', NFS_GBUFFER_COMPACT='on', NFS_GBUFFER_DETACH_AFTER_POST='on')
-    check(carbon, 7, 0, NFS_RT_QUALITY='on')
+    check(carbon, 7, world | vehicles, NFS_RT_QUALITY='on')
     check(carbon, 7, world | vehicles, NFS_RT_QUALITY='on', NFS_RT_BOUNCE='on')
     check_mw(7, 0, NFS_RT_QUALITY='on', NFS_RT_BOUNCE='off',
              NFS_RT_SHADOWS='off', NFS_LAMP_REFLECTIONS='off')

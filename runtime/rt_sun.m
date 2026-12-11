@@ -2,6 +2,7 @@
 #include "render_gbuffer.h"
 #include "render_internal.h"
 #include "rt_native.h"
+#include "rt_osgate.h"
 #include "rt_quality.h"
 #include "rt_scene.h"
 #include "rt_shadow_msl.h"
@@ -52,7 +53,7 @@ int rt_sun_requested(void) {
     if (value < 0) {
         const char *option = getenv("NFS_RT_SUN_SHADOWS");
         if (option && *option) value = !strcmp(option,"1") || !strcmp(option,"on");
-        else value = NFS_GAME == NFS_GAME_MW || rt_quality_requested();
+        else value = (NFS_GAME == NFS_GAME_MW && rt_osgate_default()) || rt_quality_requested();
         __atomic_store_n(&requested,value,__ATOMIC_RELEASE);
     }
     return value;

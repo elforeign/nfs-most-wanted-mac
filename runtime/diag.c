@@ -196,6 +196,17 @@ const char *diag_symbol(uint32_t a, uint32_t *off) {
 // ---------------- reports ----------------
 #include "diag_threads.h"
 
+static _Atomic int fatal_signal;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "fatal signal state must be lock-free");
+
+void diag_wait_for_crash(void) {
+    if (!atomic_load_explicit(&fatal_signal, memory_order_relaxed)) return;
+    // The loop boundary owns the guest lock. Release it and stay available for
+    // the reporter's backtrace signal until the fatal handler exits the process.
+    gil_release();
+    for (;;) pause();
+}
+
 void threads_wait_desc(uint32_t tid, char *buf, size_t n);   // threads.c
 static void guest_state(FILE *f, Cpu *c, uint32_t tid) {
     char wait[256];
@@ -246,8 +257,8 @@ void diag_report(const char *file, const char *why) {
 }
 
 static void crash_signal(int sig) {
-    static int once;
-    if (once++) _exit(128 + sig);
+    if (atomic_exchange_explicit(&fatal_signal, sig, memory_order_relaxed)) _exit(128 + sig);
+    __atomic_store_n(&exiting, 1, __ATOMIC_RELEASE);   // Stand down the hang/stall watchdogs.
     char why[64];
     snprintf(why, sizeof why, "crash: signal %d", sig);
     diag_report("crash.txt", why);

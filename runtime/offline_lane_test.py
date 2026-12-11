@@ -37,6 +37,7 @@ def run_case(tmp, mode, code, hold):
     runner = tmp / "runner.sh"
     runner.write_text(f'''#!/bin/sh
 self="{job}"; par="a b c d e f g h i j k l"; selected_serial="s1"; heavy=
+batch="a b c d e f g h i j k"; isolated=l; prepare=
 OT_DIR=$(mktemp -d "{tmp}/ot.XXXXXX")
 echo $$ > "{tmp}/runner.pid"
 OFFLINE_JOBS=12

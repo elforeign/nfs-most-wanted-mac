@@ -219,21 +219,25 @@ def car_importer(profile, cache, *, mutating=False):
                 self._cached(new, car_catalog._decode(receipt)["identity"], policy, retained=True)
                 return new
 
-        def import_cars(self, carbon, *, mw_pc, cars, mw_x360=None, uc_x360=None, cancel=None, progress=None, repair_cache=False):
+        def import_cars(self, carbon, *, mw_pc, cars, mw_x360=None, uc_x360=None, cancel=None, progress=None,
+                        repair_cache=False, diagnostic=None):
             car_import._require(type(repair_cache) is bool, 'invalid cache repair option')
             cars = list(cars)
             if repair_cache:
                 # Retry uses the installed-output transaction, which can recover
                 # catalog metadata before replacing the damaged generation.
                 self._locations(carbon, mw_pc, mw_x360, uc_x360)
-                return _merge_car_import(self, carbon, mw_pc, cars, mw_x360, cancel, progress, True, uc_x360)
+                return _merge_car_import(self, carbon, mw_pc, cars, mw_x360, cancel, progress, True,
+                                         uc_x360, diagnostic)
             try:
                 return super().import_cars(carbon, mw_pc=mw_pc, cars=cars, mw_x360=mw_x360,
-                                           uc_x360=uc_x360, cancel=cancel, progress=progress, repair_cache=repair_cache)
+                                           uc_x360=uc_x360, cancel=cancel, progress=progress,
+                                           repair_cache=repair_cache, diagnostic=diagnostic)
             except MissingCarPreparation:
                 # Old Setup could lose its preparation when the user cleared
                 # the cache. Its verified installed outputs can still be merged.
-                return _merge_car_import(self, carbon, mw_pc, cars, mw_x360, cancel, progress, repair_cache, uc_x360)
+                return _merge_car_import(self, carbon, mw_pc, cars, mw_x360, cancel, progress, repair_cache,
+                                         uc_x360, diagnostic)
 
         def _publication_bytes(self, rows, policy):
             try:
@@ -413,7 +417,7 @@ def _car_pointer(generation, doc, selection):
                 compatibility=doc["compatibility"], selection=sorted(selection))
 
 
-def _merge_car_import(engine, source, mw_pc, cars, mw_x360, cancel, progress, repair_cache, uc_x360=None):
+def _merge_car_import(engine, source, mw_pc, cars, mw_x360, cancel, progress, repair_cache, uc_x360, diagnostic):
     """Finish a normal import using verified installed outputs for pre-retention rows."""
     from . import car_import
 
@@ -426,14 +430,15 @@ def _merge_car_import(engine, source, mw_pc, cars, mw_x360, cancel, progress, re
         preparations = [engine._prepare(source, mw, recognition, car, policy, receipt, cancel, progress,
                                         later_rows=later_rows, repair_cache=repair_cache, uc_x360=uc_x360) for car in cars]
         engine._finish_preparations(preparations, receipt, policy, current)
+        rejection = car_import._unapproved_message(preparations, policy, diagnostic)
         if repair_cache:
             current, baseline = _car_repair_snapshot(engine, policy, preparations)
+        car_catalog._require(not rejection, rejection)
         rows = current.catalog["cars"].copy() if current.catalog else car_catalog.reservations()
         selected = {row["slot"] for row in current.selected}
         incoming = {}
         for item in preparations:
             row = item["row"]
-            car_catalog._require(item["approved"], "converted output is not approved by the packaged policy")
             slot = row["slot"]
             previous = rows[slot]
             car_catalog._require(previous["state"] != "ready" or

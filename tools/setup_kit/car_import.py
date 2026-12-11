@@ -84,6 +84,86 @@ def _clone(value):
     return catalog._decode(catalog.encoded(value))
 
 
+def _approval_comparison(row, reviewed, contracts):
+    # Retail attributes and decoded geometry can be independently approved
+    # with the same writer outputs. Compare against that contract when its
+    # exact source pins are present, even if another input or output changed.
+    variant = _clone(reviewed)
+    variant['inputs']['source'] = row['inputs']['source']
+    if 'AUDIO.BIN' in reviewed['outputs'] and 'AUDIO.BIN' not in row['outputs']:
+        del variant['outputs']['AUDIO.BIN']
+        variant['inputs']['converter'] = row['inputs']['converter']
+        variant['converter'] = row['converter']
+    return variant if catalog.contract_hash(variant) in contracts else reviewed
+
+
+def _approval_diagnostic(row, expected, name, reason):
+    def prefix(pin):
+        return pin['sha256'][:12] if pin is not None else None
+
+    differences, changed_fields = [], []
+    if expected is not None:
+        actual_groups = dict(row['inputs'], output=row['outputs'])
+        expected_groups = dict(expected['inputs'], output=expected['outputs'])
+        for group, actual in actual_groups.items():
+            wanted = expected_groups[group]
+            for path in sorted(actual.keys() | wanted.keys()):
+                if actual.get(path) != wanted.get(path):
+                    pin = 'importer' if group == 'converter' and path == 'car_import.py' else group
+                    differences.append(dict(pin=pin, path=path,
+                        expected_sha256_prefix=prefix(wanted.get(path)), got_sha256_prefix=prefix(actual.get(path))))
+        if row['converter']['policy'] != expected['converter']['policy']:
+            differences.append(dict(pin='converter', path='policy',
+                expected_sha256_prefix=expected['converter']['policy'][:12],
+                got_sha256_prefix=row['converter']['policy'][:12]))
+        changed_fields = [key for key in sorted(row.keys() - {'inputs', 'outputs', 'converter'})
+                          if row[key] != expected[key]]
+        if row['converter']['revision'] != expected['converter']['revision']:
+            changed_fields.append('converter.revision')
+    folder = row['origin']['folder']
+    return dict(slot=row['slot'], game=row['origin']['game'], platform=row['origin']['platform'],
+        car_hash=sources.path_hash('CARS/' + folder), car_name=name, folder=folder, reason=reason,
+        expected_contract_sha256_prefix=catalog.contract_hash(expected)[:12] if expected else None,
+        got_contract_sha256_prefix=catalog.contract_hash(row)[:12],
+        differences=differences, changed_fields=changed_fields,
+        input_paths={group: sorted(pins) for group, pins in row['inputs'].items() if group != 'converter'})
+
+
+def _unapproved_message(preparations, policy, diagnostic):
+    rejected = [item for item in preparations if not item['approved']]
+    if not rejected:
+        return ''
+    from . import car_selection
+
+    try:
+        rows = car_selection.load(policy=policy)
+        rows = rows + car_selection.pc_audio_variants(rows)
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        rows = []
+    by_origin = {}
+    for row in rows:
+        origin = row['origin']
+        key = row['slot'], origin['game'], origin['platform'], origin['folder']
+        by_origin.setdefault(key, []).append(row)
+    approvals = catalog._policy(policy)['slots']
+    names = []
+    for item in rejected:
+        row = item['row']
+        origin = row['origin']
+        key = row['slot'], origin['game'], origin['platform'], origin['folder']
+        candidates = by_origin.get(key, ())
+        name = candidates[0]['display']['name'] if candidates else origin['folder']
+        names.append(name)
+        if diagnostic is not None:
+            contracts = {v['contract'] for v in approvals[row['slot']]['variants']}
+            expected = min((_approval_comparison(row, candidate, contracts) for candidate in candidates),
+                           key=lambda candidate: sum(candidate['inputs']['source'].get(path) != pin
+                                                     for path, pin in row['inputs']['source'].items()),
+                           default=None)
+            diagnostic('cars-unapproved', **_approval_diagnostic(row, expected, name, item['reason']))
+    return 'converted output is not approved by the packaged policy: ' + ', '.join(names)
+
+
 def _path(value):
     path = Path(os.path.abspath(os.path.expanduser(os.fspath(value))))
     _require('..' not in Path(value).parts, 'parent traversal in path')
@@ -922,6 +1002,8 @@ class CarImporter:
                 dict(sha256=catalog.PRE_PROSTREET_SHIFT_POLICY_SHA256, revision=28),
                 dict(sha256=catalog.PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256, revision=29),
                 dict(sha256=catalog.PRE_SIBLING_DRIVETRAIN_POLICY_SHA256, revision=30),
+                dict(sha256=catalog.PRE_CAR_FAILURE_LOG_POLICY_SHA256, revision=31),
+                dict(sha256=catalog.PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256, revision=32),
             )
             _require(retained_policy or identity['approval'] == dict(sha256=policy.sha256,
                 revision=catalog._policy(policy)['revision']), 'cache approval revision is stale')
@@ -1106,8 +1188,9 @@ class CarImporter:
             raise CacheError('retained dependency cache rejected; reimport required packs')
         raise MissingAssets('retained dependency cache is missing; reimport this pack before merging')
 
-    def import_cars(self, carbon, *, mw_pc, cars, mw_x360=None, uc_x360=None, cancel=None, progress=None, repair_cache=False):
-        """Prepare, approve and publish one complete transaction; merge installed packs."""
+    def import_cars(self, carbon, *, mw_pc, cars, mw_x360=None, uc_x360=None, cancel=None, progress=None,
+                    repair_cache=False, diagnostic=None):
+        """Publish one approved transaction. Call diagnostic(event, **fields) for rejected preparations."""
         _require(type(repair_cache) is bool, 'invalid cache repair option')
         cars = _specs(cars)
         self._locations(carbon, mw_pc, mw_x360, uc_x360)
@@ -1120,8 +1203,8 @@ class CarImporter:
                                           later_rows=later_rows, repair_cache=repair_cache, uc_x360=uc_x360)
                             for car in cars]
             self._finish_preparations(preparations, receipt, policy, current)
-            _require(all(p['approved'] for p in preparations),
-                     'converted output is not approved by the packaged policy')
+            rejection = _unapproved_message(preparations, policy, diagnostic)
+            _require(not rejection, rejection)
             rows = _clone(current.catalog['cars']) if current.catalog else catalog.reservations()
             selection = {r['slot'] for r in current.selected}
             outputs, inputs = {}, {}
@@ -1163,11 +1246,12 @@ class CarImporter:
             return dict(pointer=pointer, reused=sum(p['reused'] for p in preparations),
                         volumes=volumes, receipt=receipt.result())
 
-    def reimport(self, carbon, *, mw_pc, cars, mw_x360=None, uc_x360=None, cancel=None, progress=None):
+    def reimport(self, carbon, *, mw_pc, cars, mw_x360=None, uc_x360=None, cancel=None, progress=None,
+                 diagnostic=None):
         """Reuse good cache; quarantine and reconstruct a rejected preparation."""
         return self.import_cars(carbon, mw_pc=mw_pc, cars=cars, mw_x360=mw_x360,
                                 uc_x360=uc_x360,
-                                cancel=cancel, progress=progress, repair_cache=True)
+                                cancel=cancel, progress=progress, repair_cache=True, diagnostic=diagnostic)
 
     def list_cars(self):
         """Verify current and retained generations; do not inspect media or saves."""

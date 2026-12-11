@@ -165,18 +165,49 @@ class CarSetupLifecycle(unittest.TestCase):
         return ['--cars-import', '--carbon', str(source or self.f.carbon), '--cars-spec', str(self.selection)]
 
     def test_mismatch_error_is_in_setup_log(self):
-        detail = 'ProStreet shared files did not match: GLOBALB.LZC (does not match a known file)'
+        relative = 'GLOBAL/GLOBALB.LZC'
+        file = self.f.carbon / relative
+        changed = file.read_bytes() + b'extra'
+        file.write_bytes(changed)
+        detail = 'Carbon shared files did not match: GLOBAL/GLOBALB.LZC (does not match a known file)'
         message = ('Car source not recognised: these files match no known Carbon, ProStreet or '
                    'Undercover copy. Closest: ' + detail)
-        failure = b.car_sources.SourceError('Car source not recognised: ' + detail)
-        with mock.patch.object(b.car_sources, 'recognise', side_effect=failure):
-            _, events = self.call('--cars-check', '--carbon', str(self.f.carbon), success=False)
+        _, events = self.call('--cars-check', '--carbon', str(self.f.carbon), success=False)
         error = events[-1]
         self.assertEqual(error['msg'], message)
         log = Path(error['log'])
         self.assertEqual(log.parent, self.base / 'state/car-work')
         self.assertIn(message, log.read_text())
+        mismatch = next(json.loads(line) for line in log.read_text().splitlines()
+                        if line.startswith('{"ev":"cars-source-mismatch"'))
+        self.assertEqual(mismatch, dict(ev='cars-source-mismatch', game='carbon', platform='pc',
+                         edition='standard', path=relative, size=len(changed),
+                         sha256=hashlib.sha256(changed).hexdigest()))
         self.assertFalse(self.pointer.exists())
+
+    def test_unapproved_import_is_in_setup_log(self):
+        from setup_kit import car_selection
+        car = self.f.car
+        measured = self.f.engine.plan(self.f.carbon, mw_pc=self.f.mw, cars=[car], measure=True)
+        relative = 'CARS/DONOR/GEOMETRY.BIN'
+        file = self.f.mw / relative
+        changed = file.read_bytes() + self.fixtures.converter.chunk(0, b'\0' * 4)
+        file.write_bytes(changed)
+        expected = measured['cars'][0]['contract']
+        for args in ([], ['--cars-repair']):
+            with self.subTest(repair=bool(args)), mock.patch.object(car_selection, 'load', return_value=[expected]):
+                _, events = self.call(*self.import_args(), *args, success=False)
+                error = events[-1]
+                self.assertEqual(error['msg'], 'converted output is not approved by the packaged policy: Synthetic car')
+                log = Path(error['log']).read_text()
+                rows = [json.loads(line) for line in log.splitlines() if line.startswith('{"ev":"cars-unapproved"')]
+                self.assertEqual(len(rows), 1)
+                self.assertLess(log.index('"cars-unapproved"'), log.index('"ev":"error"'))
+                self.assertEqual(rows[0]['slot'], car['slot'])
+                self.assertIn(dict(pin='donor', path=relative,
+                                   expected_sha256_prefix=expected['inputs']['donor'][relative]['sha256'][:12],
+                                   got_sha256_prefix=hashlib.sha256(changed).hexdigest()[:12]), rows[0]['differences'])
+                self.assertFalse(self.pointer.exists())
 
     def test_unknown_undercover_pc_source_reports_carbon_only_as_closest(self):
         """Issue 24 message in Setup: old wording 0/1, qualified wording 1/1."""

@@ -23,6 +23,7 @@
 
 
 
+
 """
 from pathlib import Path
 import os
@@ -318,6 +319,16 @@ int main(int argc, const char **argv) { @autoreleasepool {
         CHECK(invoke(d_GetCapabilities,2,dev1,caps) == DI_OK); CHECK(M32(caps+16) == PAD_BUTTONS);
         CHECK(invoke(d_GetObjectInfo,4,dev1,oi,0u,1u) == DI_OK); CHECK(!strcmp((char *)G+oi+32,"X Axis"));
         CHECK(invoke(d_GetObjectInfo,4,dev0,oi,0u,1u) == DI_OK); CHECK(!strcmp((char *)G+oi+32,"Left Stick X"));
+        CHECK(M32(caps+16) == 14);
+        CHECK(invoke(d_GetObjectInfo,4,dev1,oi,60u,1u) == DI_OK); CHECK(!strcmp((char *)G+oi+32,"LB"));
+        CHECK(invoke(d_GetObjectInfo,4,dev1,oi,61u,1u) == DI_OK); CHECK(!strcmp((char *)G+oi+32,"R3"));
+        script_layout=1; M32(GAMEFLOW_STATE)=6;
+        b.extendedGamepad.leftShoulder = button(1);
+        b.extendedGamepad.rightThumbstickButton = button(1);
+        p1=state(dev1); CHECK(M8(p1+60)==0x80 && M8(p1+61)==0x80);
+        b.extendedGamepad.leftShoulder = b.extendedGamepad.rightThumbstickButton = nil;
+        p1=state(dev1); CHECK(M8(p1+60)==0 && M8(p1+61)==0);
+        M32(GAMEFLOW_STATE)=0; script_layout=0;
         menu_hide=1;
         int menus_before = menu_calls;
         CHECK(pad_read_n(1,&ps) && ps.connected && ps.buttons==0 && ps.pov==-1 && ps.lx==0 && ps.ly==0 && ps.lt==0 && ps.rt==0);
@@ -404,7 +415,7 @@ def main():
     assert di.count(mutation) == 1
     with tempfile.TemporaryDirectory(prefix='padtwo_') as td:
         td = Path(td)
-        for broken in (False, "index", "menu", "led", "disconnect", "connect", "link-presence", "link-battery", "link-unknown", "hotplug-keys", "eager-reconnect", "constructor-cache"):
+        for broken in (False, "index", "menu", "led", "disconnect", "connect", "link-presence", "link-battery", "link-unknown", "hotplug-keys", "eager-reconnect", "constructor-cache", "xbox-button-count"):
             sample = user if broken != "menu" else user.replace(' : (portmenu_is_open() ? ~0u : 0);', ' : 0;')
             assert broken != "menu" or sample != user
             if broken == "constructor-cache":
@@ -447,7 +458,13 @@ def main():
             link_source = td / 'link.c'
             link_source.write_text(link)
             src = td / (str(broken) + '.m')
-            src.write_text(FAKE + sample + '\n' + (di.replace(mutation, 'd->pad_idx = 0;') if broken == 'index' else di) + MAIN)
+            di_source = di
+            if broken == 'index':
+                di_source = di.replace(mutation, 'd->pad_idx = 0;')
+            if broken == 'xbox-button-count':
+                di_source = di.replace('#define PAD_BUTTONS MW_XBOX_BUTTONS', '#define PAD_BUTTONS 12')
+                assert di_source != di
+            src.write_text(FAKE + sample + '\n' + di_source + MAIN)
             exe = src.with_suffix('')
             run(['clang', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fobjc-arc',
                  '-Wno-deprecated-declarations', '-fsanitize=address,undefined', '-DPADLINK_SOURCE="' + str(link_source) + '"', '-I', str(R), '-I', str(R.parent / 'recomp'),

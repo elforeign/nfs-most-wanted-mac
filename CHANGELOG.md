@@ -1,5 +1,18 @@
 # Changelog
 
+## 4.14.1
+
+- **Controllers (GitHub #31):** Xbox-layout pads (Xbox Default) now read LB and R3 again; LB is also Look Back as on the console.
+- **Ray-traced shadows (GitHub #32):** on macOS 15 and older they now start Off to avoid a crash in the graphics driver on some Macs; you can still turn them on in F10.
+- **120 Hz displays:** steering now responds at the same pace as on 60 Hz.
+- **Added cars:** ProStreet cars you import now use their own engine sound for each engine upgrade level. Run Setup's car import again to get them.
+- **Setup (GitHub #24):** if a car import fails, Setup's log now names the car and the file that did not match.
+- **Russian:** if your game folder has Russian.bin, the menus can now use it (F10 > Gameplay > Language; automatic on a Russian Mac).
+- **Smoother driving:** fewer stutters while driving from shaders being prepared mid-drive with alpha-to-coverage, chrome, water film or X360 particles on.
+- **Anti-aliasing:** changing anti-aliasing in F10 no longer freezes the game for a moment.
+- **Crash reports:** if the game crashes, it now stops right away while it saves the crash report.
+- **LAN:** LAN races now run every Mac at the same pace; races between a 60 Hz and a 120 Hz Mac no longer restart.
+
 ## 4.14.0
 
 - **Graphics menu:** F10 now lists every graphics addition in its own row, with what it does and its measured frame-rate cost; rows that need another setting say which one. The retail presets turn the additions off.

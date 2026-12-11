@@ -226,6 +226,13 @@ static int current(GripScope *s) {
         now.generation==s->owner.generation;
 }
 
+/* SuspensionRacer::Burnout (+10C) of the suspension this scope owns. The
+ * source cars never cut one rear wheel's grip at launch (see simrate_launch.c). */
+int car_grip_owns_burnout(uint32_t burnout) {
+    GripScope *s=scope;
+    return s && burnout==s->suspension+0x10c && current(s);
+}
+
 static __attribute__((noinline)) void grip_drift(Cpu *c) {
     GripScope *s=scope;
     uint32_t self=c->ecx,state=arg(c,0);

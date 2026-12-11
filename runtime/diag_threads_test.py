@@ -1,14 +1,17 @@
-"""Real signal delivery through both report writers, without game assets.
+"""
 
-Original Carbon: 0 host thread sections; fixed Carbon and MW: 3 each.
-The pinned reporting-only control must fail the same three-thread assertion.
-Exit suppresses both hang/stall publication while retaining crash reports.
-Event rings: original dumps emit 4 unavailable slots; guarded dumps emit 0.
-Both versions still emit the 3 completed records used as controls.
-Dependencies: diag_threads.h, diag.c, recomp/private_runtime/game_diagnostics.h.
+
+
+
+
+
+
+
+
 """
 from pathlib import Path
 import hashlib
+import signal
 import subprocess
 import tempfile
 
@@ -27,6 +30,15 @@ OLD = '''void diag_report(const char *file, const char *why) {
     diag_flush();
 }'''
 OLD_SHA = '2e8bb1bb53ef7a81e9269b6dfcfc7a70d23918e1ea191bd06dd4446ab366ec2e'
+OLD_FATAL = '''static void crash_signal(int sig) {
+    static int once;
+    if (once++) _exit(128 + sig);
+    char why[64];
+    snprintf(why, sizeof why, "crash: signal %d", sig);
+    diag_report("crash.txt", why);
+    _exit(128 + sig);
+}'''
+OLD_FATAL_SHA = '10eaf666a1e6603f8609bc6b1ff99d2f00ca64fd327c5c660b4cbeb8da0fe000'
 
 RINGS = r'''
 #define _DARWIN_C_SOURCE
@@ -146,29 +158,35 @@ PRE = r'''
 #include "blackbox.h"
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-typedef struct { int unused; } Cpu;
+typedef struct { uint32_t esp; } Cpu;
 static const char *diag_dir;
 static uint64_t frame_now = 900;
 static int exiting, done;
+static atomic_int fatal_signal;
 static pthread_t game_threads[3];
+static int game_thread_count = 3;
+static void (*report_begin)(void);
 static const char *diag_symbol(uint32_t a, uint32_t *off) { (void)a; *off=0; return NULL; }
 static const char *userdata_dir(void) { return diag_dir; }
 static const char *log_dir(void) { return diag_dir; }
 static const char *log_name(void) { return "test"; }
 void diag_flush(void) {}
 static void dump_ring(FILE *f, int n) { (void)n; fputs("events sentinel\n",f); }
-static void report_auto(const char *why, const char *path) { (void)why; (void)path; }
-void sstr_pool_stats(uint32_t *a,uint32_t *b,uint32_t *c,uint32_t *d,uint32_t *e) { *a=*b=*c=*d=*e=0; }
+void sstr_pool_stats(uint32_t *a,uint32_t *b,uint32_t *c,uint32_t *d,uint32_t *e) {
+    if (report_begin) report_begin();
+    *a=*b=*c=*d=*e=0;
+}
 static void guest_state(FILE *f, Cpu *c, uint32_t tid) { (void)c; fprintf(f,"guest %u\n",tid); }
 int threads_list(pthread_t *ths, Cpu **cpus, uint32_t *tids, int cap) {
-    if(cap<3)abort();
-    for(int i=0;i<3;++i) { ths[i]=game_threads[i]; cpus[i]=NULL; tids[i]=i+1; }
-    return 3;
+    if(cap<game_thread_count)abort();
+    for(int i=0;i<game_thread_count;++i) { ths[i]=game_threads[i]; cpus[i]=NULL; tids[i]=i+1; }
+    return game_thread_count;
 }
 '''
 MAIN = r'''
@@ -200,6 +218,115 @@ int main(int argc,char **argv) {
     return 0;
 }
 '''
+REPORT_STUB = 'static void report_auto(const char *why, const char *path) { (void)why; (void)path; }\n'
+
+FATAL_PRE = r'''
+enum { ATTEMPTS = 32 };
+static pthread_mutex_t guest_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int notified, steps, guest_released;
+static int diag_on, sign_diag_on, diag_fixed_step, sim_hz, lock_tick;
+static unsigned presents;
+static float timestep[2];
+#define MF32(addr) timestep[(addr) / 4]
+static int sign_diag_active(void) { return 0; }
+static int lockstep_now(void) { return 0; }
+static void f_00661280_orig(Cpu *c) { (void)c; atomic_fetch_add(&steps, 1); }
+static uint64_t host_ticks(void) { return 0; }
+static void report_note(const char *fmt, ...) { (void)fmt; }
+static void session_summary(void) {}
+static const char *report_write(const char *category, const char *note, const char *why, const char *path);
+void gil_release(void) {
+    if (pthread_mutex_unlock(&guest_lock)) abort();
+    atomic_store(&guest_released, 1);
+}
+'''
+
+FATAL_MAIN = r'''
+// Open the report barrier only after the game has parked or admitted every trial pass.
+static void report_barrier(void) {
+    atomic_store(&notified, 1);
+    while (!atomic_load(&guest_released) && atomic_load(&steps) < ATTEMPTS) usleep(1000);
+}
+static const char *report_write(const char *category, const char *note, const char *why, const char *path) {
+    if (strcmp(category, "Crash-freeze") || *note) abort();
+    int lock_available = pthread_mutex_trylock(&guest_lock) == 0;
+    if (lock_available) pthread_mutex_unlock(&guest_lock);
+    char result[1024];
+    snprintf(result, sizeof result, "%s/complete.txt", diag_dir);
+    FILE *f = fopen(result, "w");
+    if (!f) abort();
+    fprintf(f, "%s\nsteps=%d lock_available=%d attachment=%s\n", why,
+            atomic_load(&steps), lock_available, path);
+    if (fclose(f)) abort();
+    return path;
+}
+static void *raise_fatal_signal(void *arg) {
+    (void)arg;
+    raise(SIGSEGV);
+    abort();
+}
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    alarm(10);
+    diag_dir = argv[1];
+    int fatal = !strcmp(argv[2], "fatal");
+    if (pthread_mutex_lock(&guest_lock)) return 2;
+    if (fatal) {
+        game_threads[0] = pthread_self();
+        game_thread_count = 1;
+        report_begin = report_barrier;
+        signal(SIGSEGV, crash_signal);
+        pthread_t fault_thread;
+        if (pthread_create(&fault_thread, NULL, raise_fatal_signal, NULL)) return 2;
+        while (!atomic_load(&notified)) usleep(1000);
+    }
+    Cpu c = {0};
+    for (int i = 0; i < ATTEMPTS; ++i) f_00661280(&c);
+    if (fatal) for (;;) pause();
+    printf("steps=%d\n", atomic_load(&steps));
+    return pthread_mutex_unlock(&guest_lock);
+}
+'''
+
+
+def fatal_boundary(tmp, shared, mw):
+    assert hashlib.sha256(OLD_FATAL.encode()).hexdigest() == OLD_FATAL_SHA
+    pacing = (ROOT / 'runtime/pacing.c').read_text()
+    report_m = (ROOT / 'runtime/report.m').read_text()
+    fixture = tmp / 'fatal.c'
+    binary = tmp / 'fatal'
+    source = [PRE, shared, FATAL_PRE, function(report_m, 'void report_auto('),
+              function(mw, 'void diag_report('), function(mw, 'void diag_wait_for_crash('),
+              function(pacing, 'void f_00661280('), FATAL_MAIN]
+    # With the original handler no fatal state is published, so the same boundary stays open.
+    for label, handler, expected in [('original', OLD_FATAL, 32),
+                                      ('fixed', function(mw, 'static void crash_signal('), 0)]:
+        fixture.write_text('\n'.join(source[:-1] + [handler, source[-1]]))
+        build = subprocess.run(['clang', '-O1', '-g', '-fno-omit-frame-pointer', '-I'+str(ROOT / 'runtime'),
+                                str(fixture), str(ROOT / 'runtime/blackbox.c'), '-o', str(binary)],
+                               capture_output=True, text=True)
+        assert build.returncode == 0, build.stderr[-3000:]
+        if label == 'fixed':
+            normal = tmp / 'normal'
+            normal.mkdir()
+            run = subprocess.run([str(binary), str(normal), 'normal'], capture_output=True, text=True, timeout=12)
+            assert run.returncode == 0 and run.stdout.strip() == 'steps=32' and not list(normal.iterdir()), run
+            print(f'normal boundary: {run.stdout.strip()}')
+        out = tmp / ('fatal-' + label)
+        out.mkdir()
+        run = subprocess.run([str(binary), str(out), 'fatal'], capture_output=True, text=True, timeout=12)
+        assert run.returncode == 128 + signal.SIGSEGV, run
+        why = f'crash: signal {signal.SIGSEGV}'
+        crash = out / 'crash.txt'
+        report = crash.read_text()
+        assert report.startswith(why + '\n') and 'events sentinel' in report
+        reporter, target = report.split('-- host thread ', 1)
+        assert '-- reporting thread --' in reporter and 'crash_signal' in reporter
+        assert 'main' in target
+        complete = (out / 'complete.txt').read_text()
+        result = complete.splitlines()[1].split(' attachment=')[0]
+        print(f'{label} fatal boundary: {result} report_complete=1 exit={run.returncode}')
+        assert complete == f'{why}\nsteps={expected} lock_available={int(not expected)} attachment={crash}\n', complete
 
 
 def main():
@@ -214,10 +341,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix='diag-threads-') as tmp:
         tmp = Path(tmp)
         event_rings(tmp, mw)
+        fatal_boundary(tmp, shared, mw)
         for name, source in [('carbon', private), ('mw', mw), ('original', None)]:
             report = function(source, 'void diag_report(') if source else OLD
             fixture = tmp / 'fixture.c'
-            fixture.write_text(PRE + shared + '\n' + report + '\n' + MAIN)
+            fixture.write_text(PRE + shared + '\n' + REPORT_STUB + report + '\n' + MAIN)
             binary = tmp / 'fixture'
             build = subprocess.run(['clang', '-O1', '-g', '-fno-omit-frame-pointer',
                                     '-I'+str(ROOT / 'runtime'), str(fixture), str(ROOT / 'runtime/blackbox.c'), '-o', str(binary)], capture_output=True, text=True)

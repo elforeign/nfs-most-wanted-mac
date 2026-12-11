@@ -33,6 +33,7 @@
 #include <strings.h>
 
 #include "host.h"
+#include "mw_pad_buttons.h"
 
 #define GA 0x0091F418u          // GameAction[76]
 #define GA_EXE 0x008F6D80u      // the exe's copy (FUN_00628410 copies it when the IOModule is created)
@@ -455,15 +456,15 @@ static void seed_drag(Set *row, const Set *base) {
     row->binding_set = PADBIND_DRAG;
     // Default's non-PS objects name layout outputs; Drag names physical controls.
     // Translate before clearing conflicts so, for example, Xbox X keeps Speedbreaker.
-    const int xbox_map[12] = {-1, P_CROSS, -1, P_SQUARE, P_TRIANGLE, P_CREATE, P_CIRCLE, P_OPTIONS,
-                              -1, -1, P_R1, P_L3};
+    const int xbox_map[MW_XBOX_BUTTONS] = {-1, P_CROSS, -1, P_SQUARE, P_TRIANGLE, P_CREATE, P_CIRCLE, P_OPTIONS,
+                                         -1, -1, P_R1, P_L3, [MW_XBOX_LB] = P_L1, [MW_XBOX_R3] = P_R3};
     for (int a = 0; a < GA_PAGE; ++a)
         for (int k = 0; k < 2; ++k) {
             uint32_t *r = row->r[a][k];
             if (!r[1] && r[0] == T_BUTTON && base->layout != L_NATIVE_PS) {
                 uint32_t o = r[2];
                 int xbox = base->layout == L_NONPS_XBOX;
-                int m = xbox ? (o < 12 ? xbox_map[o] : -1) :
+                int m = xbox ? (o < MW_XBOX_BUTTONS ? xbox_map[o] : -1) :
                     (o < 11 ? drive_map[o] : o == XBOX_L3 ? P_L3 : -1);
                 if (xbox && (o == 8 || o == 9)) {
                     r[0] = o == 8 ? T_ROT_LO : T_ROT_HI; r[2] = 1;

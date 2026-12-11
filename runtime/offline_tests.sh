@@ -112,6 +112,8 @@
 #   replay_capture_test (bounded two-second encoder watermarks)
 #   pub_update_flow_test (120 s disk-image prepare: 30-75 s in the parallel batch, 130 s timeout in one gate, 10 s alone)
 #   test_backend 3s ready-file polling deadline
+# The full tier builds streaming fixtures in the batch, with their loopback cases still serial.
+                                                                                                          
 # Offline-tested by itself: break any test (e.g. flip an assertion in runtime/framecap_test.c) -> OFFLINE FAIL: framecap.
 # Discovery proof: 140 registered names (7 Setup), 0 collisions, exit 0; injecting a duplicate test_app exits 1.
 # test_release_artifact is autodiscovered: builds packaged Setup with bundled Python
@@ -158,8 +160,17 @@ release_critical="maxperf_career_test maxperf_checkout_test padprompts_shop_test
 # ---- one test: run_one <name> <dir for its scratch files>; exit 0 pass, 3 skip, else fail
 run_one() {
     n=$1; d=$2; mkdir -p "$d"
+    case "${3:-}" in
+        --prepare) exec "$py" -I "runtime/$n.py" --prepare "$d/prepared" ;;
+        --prepared)
+            case $(cat "$OT_DIR/$n.prepare.result" 2>/dev/null) in
+                PASS) exec "$py" -I "runtime/$n.py" --prepared "$d/prepared" ;;
+                SKIP|INPUT-MISSING) cat "$OT_DIR/$n.prepare.log"; return 3 ;;
+                *) cat "$OT_DIR/$n.prepare.log"; echo "FAIL: fixture preparation failed"; return 1 ;;
+            esac ;;
+    esac
     case $n in
-    private_daynight_test|private_facade_test|private_road_headlight_test|private_worldreflect_test|private_c1load_test|private_shaders_test|test_car_platform_conversion)
+    private_daynight_test|private_facade_test|private_road_headlight_test|private_worldreflect_test|private_c1load_test|private_shaders_test|test_car_platform_conversion|test_car_x360_assets)
         # Present only in private trees. Run the same fixtures in nightly and named runs.
         if [ -f runtime/private_suite_inputs.py ]; then
             for f in recomp/$n.py tests/setup/$n.py; do [ -f "$f" ] && break; done
@@ -375,16 +386,23 @@ PYOFF
 }
 
 if [ "$1" = "--one" ]; then      # internal: run one test with a watchdog, log + result in $OT_DIR
-    n=$2
+    job=$2; n=$job; stage=${3:-}
+    case $job in *.prepare) n=${job%.prepare}; stage=--prepare ;; esac
     # A fresh player build includes FFmpeg and the complete recompiler/runtime.
     # Both artifact checks perform complete builds with the bundled toolchain.
     case "$n" in test_release_artifact|test_prebuilt_install) LIMIT=${OFFLINE_TEST_LIMIT:-1800} ;; esac
     case "$n" in prebuilt_relink_test) LIMIT=${OFFLINE_TEST_LIMIT:-600} ;; esac
-    log=$OT_DIR/$n.log
+    if [ "$stage" = --prepared ] && [ -f "$OT_DIR/$n.prepare.seconds" ] &&
+       [ "$(cat "$OT_DIR/$n.prepare.result" 2>/dev/null)" = PASS ]; then
+        # Count both active phases against the same watchdog, excluding the
+        # wait for the batch to finish between preparation and verification.
+        LIMIT=$(awk -v limit="$LIMIT" '{left=limit-$1; print (left>0 ? left : 0)}' "$OT_DIR/$n.prepare.seconds")
+    fi
+    log=$OT_DIR/$job.log
     sh runtime/owner_hold.sh "$n"   # never beside the player's game: tests load the GPU and CoreAudio like a game
     s=$(date +%s)
     # Tests and their watchdog never inherit the suite locks (fds 8/9): a test that leaves a child running would pin it.
-    ( unset OFFLINE_REQUIRED_TESTS; run_one "$n" "$OT_DIR/work/$n" ) 8>&- 9>&- >"$log" 2>&1 &
+    ( unset OFFLINE_REQUIRED_TESTS; run_one "$n" "$OT_DIR/work/$n" "$stage" ) 8>&- 9>&- >"$log" 2>&1 &
     pid=$!
     # The watchdog's own sleep must die with it: an orphaned sleep kept the caller's output pipe open for $LIMIT s
     # (362 leftover sleeps after one morning of suites; a `| tail` caller waited on them).
@@ -410,11 +428,16 @@ if [ "$1" = "--one" ]; then      # internal: run one test with a watchdog, log +
         esac
     fi
     case $rc in 0) r=PASS ;; 3) r=SKIP ;; *) r=FAIL ;; esac
-    echo "$r" >"$OT_DIR/$n.result"
+    # Tests emit this exact reason after checking a declared file in the local inputs tree.
+    if [ "$r" = SKIP ] && grep -Eq '^SKIP: input missing: [^[:space:]]' "$log"; then
+        r=INPUT-MISSING
+    fi
     secs=$(( $(date +%s) - s ))
-    printf '%-34s %s %ss\n' "$n" "$r" "$secs"
+    [ "$stage" != --prepare ] || echo "$secs" >"$OT_DIR/$job.seconds"
+    echo "$r" >"$OT_DIR/$job.result"
+    printf '%-34s %s %ss\n' "$job" "$r" "$secs"
     # Per-test seconds persist (append-only) so slow tests are found from data, not from one printed run.
-    [ -z "${OT_TIMES:-}" ] || printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${OFFLINE_TIER:-fast}" "$n" "$secs" "$r" "${OFFLINE_JOBS:-12}" >>"$OT_TIMES" 2>/dev/null
+    [ -z "${OT_TIMES:-}" ] || printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${OFFLINE_TIER:-fast}" "$job" "$secs" "$r" "${OFFLINE_JOBS:-12}" >>"$OT_TIMES" 2>/dev/null
     exit 0
 fi
 
@@ -436,9 +459,13 @@ pylist() { pyfiles | sed 's|.*/||; s|\.py$||'; }
 standalone="cliprec note_len autobeam_test car_shadow_defer car_shadow_pace aa_setting settings_live feedback padfx padlink ws2_policy settings_look heap rumble framecap looppace pacewait framelate jdlz x360abk lampbatch soft_smoke_half msaa_resolve dsound_dup wfx_cb host_audio"
 # Timing-sensitive tests: audio requires zero wall-clock underruns; short-deadline public tests are here,
 # private tool tests in runtime/offline_serial.txt (absent in public trees).
-# Live encoder mutation builds exceeded the suite watchdog under parallel load.
-deadline_tests="run_guarded_parked_test diag_capture_test live_encode_test host_audio pub_update_flow_test pacewait test_backend report_lock_test report_shot_test windows_sync_test replay_capture_test livestream_test stream_live_test $(cat runtime/offline_serial.txt 2>/dev/null | tr '\n' ' ')"
-serial=${OFFLINE_SERIAL_TESTS:-$deadline_tests}
+deadline_tests="run_guarded_parked_test diag_capture_test live_encode_test host_audio pub_update_flow_test pacewait test_backend report_lock_test report_shot_test windows_sync_test replay_capture_test livestream_test stream_live_test $(awk 'NF == 1 && $1 !~ /^#/ {print $1}' runtime/offline_serial.txt 2>/dev/null | tr '\n' ' ')"
+isolated_tests=$(awk '$2 == "isolated" {print $1}' runtime/offline_serial.txt 2>/dev/null | tr '\n' ' ')
+prepared_tests="livestream_test stream_live_test"
+# Keep the fast tier's established schedule. The nightly runs the full tier.
+serial_default=$deadline_tests
+if [ "${OFFLINE_TIER:-fast}" != full ]; then serial_default="$serial_default $isolated_tests"; fi
+serial=${OFFLINE_SERIAL_TESTS:-$serial_default}
 duplicates=$({ pylist; printf '%s\n' $standalone host_shaders; } | sort | uniq -d)
 [ -z "$duplicates" ] || { echo "OFFLINE FAIL: duplicate test names: $duplicates"; exit 1; }
 if [ $# -gt 0 ]; then names="$*"; else names="$(pylist | tr '\n' ' ')$standalone"; fi
@@ -456,7 +483,7 @@ if [ $# -eq 0 ] && [ "${OFFLINE_TIER:-fast}" != full ]; then    # fast tier: def
 fi
 
 # Keep every short-deadline integration test out of the parallel batch.
-for n in $deadline_tests; do
+for n in $serial_default; do
     case " $serial " in *" $n "*) ;; *) echo "OFFLINE FAIL: short-deadline test is not serial: $n"; exit 1 ;; esac
 done
 selected_serial=
@@ -476,9 +503,22 @@ if [ -n "$par" ] && [ "$ot_src" != - ] && [ -f "$ot_src" ]; then
     par=$(printf '%s\n' $par | awk -F'\t' 'NR==FNR { if ($4 ~ /^[0-9]+$/) last[$3] = $4; next }
         { printf "%d %d %s\n", ($1 in last) ? last[$1] : 999999, FNR, $1 }' "$ot_src" - | sort -k1,1nr -k2,2n | awk '{ printf " %s", $3 }')
 fi
+# Named runs retain single-test streaming execution. A whole suite can build
+# those same fixtures early, before entering the serial deadline checks.
+batch= isolated= prepare=
+for n in $par; do
+    case " $isolated_tests " in *" $n "*) isolated="$isolated $n" ;; *) batch="$batch $n" ;; esac
+done
+if [ $# -eq 0 ] && [ "${OFFLINE_TIER:-fast}" = full ]; then
+    for n in $selected_serial; do
+        case " $prepared_tests " in *" $n "*) prepare="$prepare $n.prepare" ;; esac
+    done
+fi
 if [ "${OFFLINE_TESTS_PLAN:-0}" = 1 ]; then
     echo "PARALLEL:$par"
     echo "SERIAL:$selected_serial"
+    echo "ISOLATED:$isolated"
+    echo "PREPARE:$prepare"
     exit 0
 fi
 for n in ${OFFLINE_REQUIRED_TESTS:-}; do
@@ -530,13 +570,14 @@ t0=$(date +%s)
 # A TERM/INT/HUP (the gate's failure path) stops the whole lane: xargs, every --one runner, its watchdog and the test's
 # children (a failed gate once left an xargs -P 12 lane running for minutes under init). No process groups here, so the
 # descendants are listed from ps in one snapshot; xargs is suspended first so it starts nothing new.
-lane_pid=
+lane_pid= isolated_pid=
 lane_descendants() {
     ps -A -o pid=,ppid= | awk -v root="$1" '{ kid[$2] = kid[$2] " " $1 } END { n = split(root, q, " "); for (i = 1; i <= n; i++) { m = split(kid[q[i]], k, " "); for (j = 1; j <= m; j++) { print k[j]; q[++n] = k[j] } } }'
 }
 lane_stop() {
     trap '' TERM INT HUP
     [ -z "$lane_pid" ] || kill -STOP "$lane_pid" 2>/dev/null
+    [ -z "$isolated_pid" ] || kill -STOP "$isolated_pid" 2>/dev/null
     kids=$(lane_descendants $$)   # one snapshot: killed runners hand their children to init, a second look would miss them
     [ -z "$kids" ] || kill -TERM $kids 2>/dev/null
     sleep 0.3
@@ -545,20 +586,48 @@ lane_stop() {
     exit 143
 }
 trap lane_stop TERM INT HUP
-lane() { "$@" & lane_pid=$!; wait "$lane_pid"; lane_pid=; }
-[ -z "$par" ] || { printf '%s\n' $par | xargs -P "${OFFLINE_JOBS:-12}" -I{} sh "$self" --one {} & lane_pid=$!; wait "$lane_pid"; lane_pid=; }
-for n in $selected_serial; do lane sh "$self" --one "$n"; done
+lane_wait() { wait "$lane_pid"; lane_pid=; }
+lane() { "$@" & lane_pid=$!; lane_wait; }
+jobs=${OFFLINE_JOBS:-12}
+if [ -n "$isolated" ]; then
+    printf '%s\n' $isolated >"$OT_DIR/asset-queue"
+    if [ -n "$prepare$batch" ] && [ "$jobs" -gt 1 ]; then
+        # Reserve one slot from the existing parallel budget. Reuse it for each
+        # heavy asset test, with the same per-test watchdog as the main batch.
+        xargs -P 1 -I{} sh "$self" --one {} <"$OT_DIR/asset-queue" & isolated_pid=$!
+        jobs=$((jobs - 1))
+    fi
+fi
+if [ -n "$prepare$batch" ]; then
+    printf '%s\n' $prepare $batch >"$OT_DIR/batch-queue"
+    xargs -P "$jobs" -I{} sh "$self" --one {} <"$OT_DIR/batch-queue" & lane_pid=$!
+    lane_wait
+fi
+if [ -n "$isolated_pid" ]; then
+    wait "$isolated_pid"; isolated_pid=
+elif [ -n "$isolated" ]; then
+    xargs -P 1 -I{} sh "$self" --one {} <"$OT_DIR/asset-queue" & lane_pid=$!
+    lane_wait
+fi
+for n in $selected_serial; do
+    case " $prepare " in *" $n.prepare "*) lane sh "$self" --one "$n" --prepared ;; *) lane sh "$self" --one "$n" ;; esac
+done
 [ -z "$heavy" ] || lane sh "$self" --one "$heavy"
 trap - TERM INT HUP
 # END offline lane stop
 
-fails= required_skips= skipped= nrun=0
+fails= required_skips= skipped= input_missing= nrun=0
 for n in $par $selected_serial $heavy; do
     r=$(cat "$OT_DIR/$n.result" 2>/dev/null)
     case $r in
     PASS) nrun=$((nrun + 1)) ;;
-    SKIP) skipped="$skipped $n"
-          case " ${OFFLINE_REQUIRED_TESTS:-} " in *" $n "*) required_skips="$required_skips $n" ;; esac
+    SKIP|INPUT-MISSING)
+          if [ "$r" = INPUT-MISSING ]; then
+              input_missing="$input_missing $n"
+          else
+              skipped="$skipped $n"
+              case " ${OFFLINE_REQUIRED_TESTS:-} " in *" $n "*) required_skips="$required_skips $n" ;; esac
+          fi
           echo "---- $n (skip reason)"
           reason=$(sed -n '/SKIP:/p' "$OT_DIR/$n.log" | tail -3 | cut -c1-240)
           echo "${reason:-SKIP: exit 3 without a reported reason}" ;;
@@ -573,7 +642,7 @@ secs=$(( $(date +%s) - t0 ))
 rm -rf "$OT_DIR"
 if [ -n "$required_skips" ]; then echo "OFFLINE BLOCKED: required checks skipped:$required_skips"; exit 3; fi
 if [ -n "$fails" ]; then echo "OFFLINE FAIL:$fails (${secs}s)"; exit 1; fi
-echo "OFFLINE PASS ($nrun tests ${secs}s${skipped:+; SKIPPED:$skipped}$tier2_note)"
+echo "OFFLINE PASS ($nrun tests ${secs}s${skipped:+; SKIPPED:$skipped}${input_missing:+; INPUT-MISSING:$input_missing}$tier2_note)"
 #   recomp/private_addons_gameplay_test.py: saved rows and native movie/heat/catch-up/prologue/cash/card consumers, original and broken controls
 #   recomp/private_addons_language_test.py: installed text packs through the native language switch, original and partial-pack controls
 #   recomp/private_addons_unlock_test.py: saved/reloaded preference through native part/paint/rim/event gates and original session-only control

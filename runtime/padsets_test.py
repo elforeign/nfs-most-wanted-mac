@@ -21,6 +21,12 @@ def pinned_source(file, edits, digest):
     # Timing wrappers do not alter the stored binding baseline or its line offsets.
     if file == 'padbind.c':
         text = text.removeprefix('#include "save_timing.h"\n')
+        # Earlier pages did not translate the two additional Xbox Default objects.
+        text = text.replace('#include "mw_pad_buttons.h"\n', '')
+        text = text.replace('xbox_map[MW_XBOX_BUTTONS]', 'xbox_map[12]')
+        text = text.replace('                                         -1, -1, P_R1, P_L3, [MW_XBOX_LB] = P_L1, [MW_XBOX_R3] = P_R3};',
+                            '                              -1, -1, P_R1, P_L3};')
+        text = text.replace('o < MW_XBOX_BUTTONS', 'o < 12')
         text = text.replace('SAVE_TIME("stream.close", fclose(f))', 'fclose(f)')
         text = text.replace('SAVE_TIME("rename", rename(tmp, p))', 'rename(tmp, p)')
         # Keep the historical source's missing port-1 START binding and offsets.
@@ -309,6 +315,7 @@ uint32_t call_guest(Cpu *c,uint32_t fn,int n,const uint32_t *args) { (void)c;(vo
 PLUMBING = r'''
 static uint32_t evaluated[19][6];
 void f_006349B0_orig(Cpu *c) { for(int a=0;a<19;a++) memcpy(evaluated[a],G+rec(a,2),24); c->esp+=4; }
+void dispatch(Cpu *c,uint32_t target) { (void)c; (void)target; abort(); } // Native fixture never reads the Xbox fallback.
 void f_00634B50_orig(Cpu *c) { c->esp+=4; }
 void f_00628940(Cpu *c) { (void)c; }
 void f_00634370(Cpu *c) { c->eax=0x4000; M32(0x4008)=0x5000; c->esp+=4; }

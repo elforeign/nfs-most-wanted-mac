@@ -20,6 +20,8 @@
 #include "particles_physical.h"
 #include "traffic_detail.h"
 #include "rain_cover.h"
+#include "rt_osgate.h"
+#include "rt_quality.h"
 #include "roots.h"            // X360_ENGINE_CONSTS / X360E_MIRROR_WORLD (gen/x360_engine.inc)
 #include "posaudio.h"
 #include "../host/audio/dsound_host.h"
@@ -139,6 +141,7 @@ int rt_menu_ray_tracing(void);               // rt_path.m
 int rt_menu_path_tracing(void);
 static const char *const kBin[] = {"0", "1"};
 static const char *const kBounce[] = {"Off", "Screen", "World probes"}, *const kBounceV[] = {"off", "1", "off"};
+static const char *const kBounceQualityV[] = {"off", "1", "probes"};
 static int env_off(const char *name) {
     const char *e = getenv(name);
     return e && (!strcmp(e, "0") || !strcasecmp(e, "off"));
@@ -173,8 +176,11 @@ static const char *need_beam(void) {
 static const char *need_lamp_cars(void) {
     return clock_off() ? "Needs Day-night lighting" : settings_get("graphics.daynight_lamps") == 0 ? "Needs Street-lamp light pools" : NULL;
 }
-// Bounce light: Screen is NFS_RT_GI, World probes is NFS_RT_BOUNCE (alternatives); the second switch is exported at start-up.
-static void bounce_export(int v) { if (v == 2) setenv("NFS_RT_BOUNCE", "1", 1); }
+// Screen and World probes are alternative choices. Quality mode inherits World probes until overridden.
+static void bounce_export(int v) {
+    if (v == 2) setenv("NFS_RT_BOUNCE", "1", 1);
+    else if (rt_quality_requested()) setenv("NFS_RT_BOUNCE", "0", 0);
+}
 #define RTROW(var, id_, cat, ord, text, helptext, envname, def_, needsfn) static Setting var = {.id = id_, .category = cat, .order = ord, \
     .label = text, .help = helptext, .type = SET_TOGGLE, .values = kBin, .def = def_, .env = envname, .restart = 1, .needs = needsfn}
 HEAD(h_rt, "world.h_rt", SET_WORLD, 150, "Ray tracing", "Needs an M3 or later Mac. Each change needs a restart.");
@@ -191,7 +197,7 @@ RTROW(s_car_shadows, "graphics.car_shadows", SET_WORLD, 153, "Car contact shadow
 RTROW(s_rt_road, "graphics.rt_road", SET_WORLD, 154, "Ray-traced wet roads",
     "Wet roads reflect the true scene in place of the screen-space copy. About 19 fps at 4K in night rain (107 to 88). Needs restart.", "NFS_RT_ROAD_REFLECTIONS", 0, need_lamp_shadows);
 static Setting s_rt_bounce = {.id = "graphics.rt_bounce", .category = SET_WORLD, .order = 161, .label = "Bounce light",
-    .help = "Light bounces off nearby walls and roads onto everything around them. Screen: about 5 fps at 4K (110 to 105). World probes: about 12 fps (110 to 98). Needs restart.",
+    .help = "Light bounces off nearby walls and roads. RT Quality starts with World probes. Choose Off or Screen to override it. Needs restart.",
     .type = SET_CHOICE, .choices = kBounce, .values = kBounceV, .nchoices = 3, .def = 0, .env = "NFS_RT_GI", .restart = 1,
     .export_extra = bounce_export, .needs = need_bounce};
 RTROW(s_rt_paint, "graphics.rt_paint", SET_WORLD, 162, "Ray-traced paint reflections",
@@ -220,6 +226,10 @@ RTROW(s_local_light, "graphics.car_locallight", SET_CARS, 42, "Nearby lights col
     "Signs and scenery lights tint cars driving past them. No measurable cost. Needs restart.", "NFS_CAR_LOCALLIGHT", 1, need_clock);
 static void register_gfx_rows(void) {
     int rt = rt_menu_ray_tracing(), path = rt_menu_path_tracing();
+    if (rt_quality_requested()) {
+        s_rt_bounce.def = 2;
+        s_rt_bounce.values = kBounceQualityV;
+    }
     Setting *rt_rows[] = {&s_rt_shadows, &s_rt_sun, &s_car_shadows, &s_rt_road, &s_rt_bounce, &s_rt_paint};
     for (unsigned i = 0; i < sizeof rt_rows / sizeof *rt_rows; ++i) rt_rows[i]->hidden = !rt;
     s_path.hidden = !path;
@@ -722,6 +732,9 @@ static Setting s_lan = {.id = "gameplay.lan", .category = SET_GAMEPLAY, .order =
 // The choice: the F10 row when set; else (Auto) the first of the Mac's preferred languages whose .bin is in the player's
 // LANGUAGES folder; else English US (today's fixed value) when English.bin is there, else the first pack present. The row
 // is listed only when the folder has more than one pack, so an English-only install shows no new row.
+// Russian.bin (Russian installs) has no entry in this exe's tables: a registry value of "Russian" matches nothing and the
+// exe keeps its English US default (0x8fb574 starts at -1). So it is loaded in English's slot: the registry says
+// "English US" and the exe's open of LANGUAGES\ENGLISH.BIN gets Russian.bin (gamelang_path, from boot.c's CreateFileA).
 // BEGIN offline gamelang: gamelang_test.py compiles this block in a scratch harness.
 typedef struct { const char *reg, *bin, *iso, *label; } GameLang;
 static const GameLang kGameLangs[] = {
@@ -735,8 +748,17 @@ static const GameLang kGameLangs[] = {
     {"Danish", "Danish", "da", "Danish (Dansk)"},
     {"Polish", "Polish", "pl", "Polish (Polski)"},
     {"Finnish", "Finnish", "fi", "Finnish (Suomi)"},
+    {"Russian", "Russian", "ru", "Russian (Русский)"},
 };
 #define NGAMELANG (int)(sizeof kGameLangs / sizeof *kGameLangs)
+// Packs the exe has no entry for, each with the registry name whose .bin it is opened in place of.
+static const struct { const char *reg, *slot; } kGameLangSlots[] = {{"Russian", "English US"}};
+static const char *gamelang_slot(int k) {
+    for (size_t j = 0; j < sizeof kGameLangSlots / sizeof *kGameLangSlots; ++j)
+        if (!strcmp(kGameLangs[k].reg, kGameLangSlots[j].reg)) return kGameLangSlots[j].slot;
+    return NULL;
+}
+static char gamelang_file[NGAMELANG][2400];   // the host path of each pack found by the last scan
 // Bit i: LANGUAGES/<bin>.bin (any case, non-empty) is in the game folder.
 static unsigned gamelang_packs(const char *dir) {
     unsigned packs = 0;
@@ -754,7 +776,7 @@ static unsigned gamelang_packs(const char *dir) {
             char f[2400];
             struct stat st;
             snprintf(f, sizeof f, "%s/%s", path, e->d_name);
-            if (!stat(f, &st) && S_ISREG(st.st_mode) && st.st_size > 0) packs |= 1u << i;
+            if (!stat(f, &st) && S_ISREG(st.st_mode) && st.st_size > 0) { packs |= 1u << i; memcpy(gamelang_file[i], f, sizeof f); }
         }
     }
     if (d) closedir(d);
@@ -773,6 +795,31 @@ static int gamelang_pick(unsigned packs, const char *const *mac, int nmac, const
     if (packs & 1 || !packs) return 0;          // English US, as before (also when no LANGUAGES folder was found)
     for (int i = 0; i < NGAMELANG; ++i) if (packs >> i & 1) return i;
     return 0;
+}
+// The registry value for pick k. A slot pack also arms gamelang_path: the slot's LANGUAGES\<NAME>.BIN opens the pack.
+static char lang_redirect[2400], lang_redirect_name[64];
+static const char *gamelang_apply(int k) {
+    lang_redirect[0] = 0;
+    const char *slot = gamelang_slot(k);
+    for (int i = 0; slot && i < NGAMELANG; ++i)
+        if (!strcmp(kGameLangs[i].reg, slot)) {
+            snprintf(lang_redirect_name, sizeof lang_redirect_name, "LANGUAGES/%s.BIN", kGameLangs[i].bin);
+            memcpy(lang_redirect, gamelang_file[k], sizeof lang_redirect);
+            return kGameLangs[i].reg;
+        }
+    return kGameLangs[k].reg;
+}
+// boot.c CreateFileA (read-only opens): 1 and `host` set when `guest` is the slot's .bin of the chosen pack.
+int gamelang_path(const char *guest, char *host, size_t n) {
+    size_t g = guest ? strlen(guest) : 0, s = strlen(lang_redirect_name);
+    if (!lang_redirect[0] || g < s || strlen(lang_redirect) >= n) return 0;
+    const char *tail = guest + g - s;
+    if (tail > guest && tail[-1] != '\\' && tail[-1] != '/' && tail[-1] != ':') return 0;
+    char name[64];
+    for (size_t i = 0; i <= s; ++i) name[i] = tail[i] == '\\' ? '/' : tail[i];
+    if (strcasecmp(name, lang_redirect_name)) return 0;
+    snprintf(host, n, "%s", lang_redirect);
+    return 1;
 }
 static unsigned lang_packs;
 static const char *lang_choices[NGAMELANG + 1], *lang_values[NGAMELANG + 1];
@@ -804,12 +851,21 @@ const char *settings_game_language(void) {
     }
     if (prefs) CFRelease(prefs);
     int k = gamelang_pick(lang_packs, mac, nmac, choice);
-    fprintf(stderr, "boot: language %s (%s; Mac %s; packs %#x)\n", kGameLangs[k].reg, strcmp(choice, "auto") ? "F10 choice" : "Auto",
-            nmac ? mac[0] : "?", lang_packs);
-    return kGameLangs[k].reg;
+    const char *reg = gamelang_apply(k);
+    fprintf(stderr, "boot: language %s%s%s (%s; Mac %s; packs %#x)\n", kGameLangs[k].reg, reg != kGameLangs[k].reg ? " as " : "",
+            reg != kGameLangs[k].reg ? reg : "", strcmp(choice, "auto") ? "F10 choice" : "Auto", nmac ? mac[0] : "?", lang_packs);
+    return reg;
 }
 
 __attribute__((constructor)) static void settings_port_register(void) {
+    if (!rt_osgate_default()) {   // the same rule rt_shadow.m and rt_sun.m read when the switch is unset
+        static char lamp_help[256], sun_help[256];
+        static const char older[] = " Off by default on macOS 15 and older, where it can crash the graphics driver.";
+        snprintf(lamp_help, sizeof lamp_help, "%s%s", s_rt_shadows.help, older);
+        snprintf(sun_help, sizeof sun_help, "%s%s", s_rt_sun.help, older);
+        s_rt_shadows.def = 0; s_rt_shadows.help = lamp_help;
+        s_rt_sun.def = 0; s_rt_sun.help = sun_help;
+    }
 #if defined(NFS_PUBLIC) && NFS_PUBLIC
     settings_add(&s_later_cars);
     settings_add(&s_imported_car_status);

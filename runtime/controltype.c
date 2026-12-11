@@ -74,6 +74,7 @@ static const char *ct_map(int type, int action, float *low) {
 #ifndef CONTROLTYPE_TEST
 #include "funcs.h"
 #include "host.h"
+#include "mw_pad_buttons.h"
 #include "settings.h"
 
 #define GA 0x0091F418u          // GameAction[76] (padbind.c): name, then 4 bindings {type, device, object}
@@ -96,7 +97,8 @@ __attribute__((constructor)) static void controltype_register(void) { settings_a
 
 int controltype_passthrough(int idx) {          // Drag belongs to P1; variants 2-5 apply to both pads
     if (ct_type != s_type.value + 1) ct_apply(s_type.value);
-    return (idx == 0 && padbind_input_set() == PADBIND_DRAG) || (ct_type > 1 && ct_variant(ct_type) != 0);
+    if (idx == 0 && padbind_input_set() == PADBIND_DRAG) return MW_PAD_DRAG_BUTTONS;
+    return ct_type > 1 && ct_variant(ct_type) != 0 ? MW_PAD_PRESET_BUTTONS : MW_PAD_LAYOUT_BUTTONS;
 }
 
 // Split-screen producer, item 1: creation of the second logical device is separate.
@@ -121,6 +123,35 @@ void f_00634B50(Cpu *c) {
 
 void f_006349B0_orig(Cpu *c);
 void f_00628940(Cpu *c);                      // the game's binding evaluator (translated)
+static void ct_xbox_lb_lookback(Cpu *c, uint32_t dev, int port) {
+    // Retail Type 1/6 also accepts LB for Look Back. Keep it as a runtime
+    // fallback so Default/Drag records and the independent LB capture stay intact.
+    uint32_t out = M32(dev + 0x20);
+    uint32_t lookback = GA + 0x34u * CT_LOOKBACK + 0x1C;
+    if (M32(0x00925E90u) != 6 || !M32(0x00982BECu) || !out || M32(lookback + 12)) return;
+    out += 4u * CT_LOOKBACK;
+    if (MF32(out) == 1) return;
+    // Xbox Y reaches the default Look Back slot as DirectInput Button 5.
+    if (M32(lookback) && (M32(lookback) != B_BUTTON || M32(lookback + 4) || M32(lookback + 8) != 4)) return;
+    if (pad_identity_n(port, NULL, 0) != PAD_KIND_OTHER || !user32_pad_layout_xbox()) return;
+
+    // Read the joystick state already used by FUN_00628940 (button values at +0xC).
+    uint32_t joystick = M32(0x0091F150u + 4u * (uint32_t)port);
+    if (!joystick || joystick == 0xFFFFFFFCu) return;
+    Cpu q = *c;
+    q.ecx = joystick;
+    q.esp -= 4;
+    M32(q.esp) = 0;
+    dispatch(&q, M32(M32(joystick) + 4));
+    if (!q.eax || !M32(q.eax + 0xC + 4u * MW_XBOX_LB)) return;
+
+    for (int a = 0; a < 19; ++a)
+        for (int slot = 0; slot < 2; ++slot) {
+            uint32_t r = GA + 0x34u * (uint32_t)a + 0x1C + 12u * (uint32_t)slot;
+            if (M32(r) == B_BUTTON && M32(r + 8) == MW_XBOX_LB) return;
+        }
+    MF32(out) = 1;
+}
 static void ct_update(Cpu *c) {
     uint32_t dev = c->ecx;
     if (pad_count() != 2 || M32(dev + 0x24) != 1) { f_006349B0_orig(c); return; }
@@ -155,17 +186,19 @@ void f_006349B0(Cpu *c) {                       // fastcall (IOModule device): e
     uint32_t dev = c->ecx;
     padbind_race_update(c);
     int port = pad_count() == 2 && M32(dev + 0x24) == 1;
+    int capture = M8(dev + 0x183C);
     int port_swapped = port ? padbind_port_begin(1) : 0;
     int input_swapped = 0;
     int input_set = PADBIND_DEFAULT;
-    if (!port && !M8(dev + 0x183C)) {
+    if (!port && !capture) {
         if (ct_type >= 2 || padbind_input_set() == PADBIND_DRAG) padbind_follow(c);
         input_set = padbind_input_set();
         input_swapped = padbind_input_begin(input_set);
     }
-    if (input_set == PADBIND_DRAG || ct_type < 2 || M8(dev + 0x183C)) {
+    if (input_set == PADBIND_DRAG || ct_type < 2 || capture) {
         if (input_swapped) padbind_swap(1);
         ct_update(c);
+        if (!capture && input_set == PADBIND_DEFAULT) ct_xbox_lb_lookback(c, dev, port);
         if (input_swapped) padbind_swap(0);
         padbind_input_end(input_swapped); padbind_port_end(port_swapped); return;
     }   // saved bindings, or a binding capture in progress
@@ -202,6 +235,7 @@ void f_006349B0(Cpu *c) {                       // fastcall (IOModule device): e
             last[acts[i]] = v;
         }
     }
+    if (ct_type == 6) ct_xbox_lb_lookback(c, dev, port);
     padbind_input_end(input_swapped);
     padbind_port_end(port_swapped);
 }

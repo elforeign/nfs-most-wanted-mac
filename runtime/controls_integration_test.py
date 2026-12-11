@@ -13,6 +13,8 @@ Capture-remap / P2-leak / restore / cancel / premature-save mutants:
 393,940 / 393,940 / 393,940 checks. Earlier pinned standalone proofs remain.
 Original function fragments are embedded and SHA-256 verified without Git.
 Baseline isolation: 3 checks / 0 failures; pre-fix: 3 / 3 failures.
+Xbox LB/R3 focus, front-end and pause combined: main 22 failures / 274 checks;
+fixed 0 / 364. The old layout supplies no Default capture event for either button.
 """
 from pathlib import Path
 import ast
@@ -20,6 +22,7 @@ from types import SimpleNamespace
 import hashlib
 import re
 import subprocess
+import sys
 import tempfile
 
 R = Path(__file__).resolve().parent
@@ -314,7 +317,9 @@ static void capture(int a,int slot,int kind,int object,uint32_t phys,float lt,fl
   // Choose the emitted DI object, never a fixture binding result.
   int found=-1;
   for(int b=0;b<32;b++) if(M32(0x12100c+4*b)) { CHECK(found==-1); found=b; }
-  CHECK(found>=0); M32(event+16)=found;
+  CHECK(found>=0);
+  if(found<0) { M8(d[0]+0x183c)=0; return; }
+  M32(event+16)=found;
  }
  Cpu c=cpu(d[0]); M32(c.esp+4)=event; f_00634490(&c); abi(&c,1); CHECK((c.eax&255)==1);
  if(kind==1) CHECK(eval(a,slot,0)==1);
@@ -345,7 +350,58 @@ static void state(int drag,int paused,const char *package,int flow) {
  strcpy((char *)G+0x253000,package);
  Cpu c=cpu(d[0]); padbind_race_update(&c);
 }
-static void frame(int selected,uint32_t physical,float lt,float rt,float stick) {
+static void xbox_frame(int drag,uint32_t physical) {
+ state(drag,0,"HUD_Race.fng",6);
+ samples(0,0,0,0,0); samples(0,physical,0,0,0);
+ Cpu c=cpu(d[0]); f_006349B0(&c); abi(&c,0);
+}
+static void xbox_buttons(int pause) {
+ const uint32_t lb=1u<<P_L1, r3=1u<<P_R3;
+ const int lookback=16;
+ xbox_frame(0,0);
+ float neutral[19];
+ for(int a=0;a<19;a++) neutral[a]=value(0,a);
+ xbox_frame(0,1u<<P_TRIANGLE); CHECK(value(0,lookback)==1);
+ xbox_frame(0,lb); CHECK(value(0,lookback)==1);
+ set_rec(rec(lookback,2),0,0,0);
+ s_type.value=5; // Type 6 has the same buttons and uses the D-pad for steering.
+ xbox_frame(0,lb); CHECK(value(0,lookback)==1);
+ CHECK(M32(rec(lookback,2))==0);
+ s_type.value=0;
+ set_rec(rec(lookback,2),T_BUTTON,0,3);
+ xbox_frame(0,lb); CHECK(value(0,lookback)==0);
+ set_rec(rec(lookback,2),T_BUTTON,0,4);
+ xbox_frame(0,r3);
+ for(int a=0;a<19;a++) CHECK(value(0,a)==neutral[a]);
+
+ state(0,pause,"Options_PC_Controller.fng",pause?6:3);
+ capture(A_GAMEBREAKER,2,1,12,lb,0,0,0);
+ CHECK(M32(rec(A_GAMEBREAKER,2))==T_BUTTON && M32(rec(A_GAMEBREAKER,2)+8)==12);
+ state(0,pause,"Options_PC_Controller.fng",pause?6:3);
+ capture(A_N2O,3,1,13,r3,0,0,0);
+ CHECK(M32(rec(A_N2O,3))==T_BUTTON && M32(rec(A_N2O,3)+8)==13);
+ xbox_frame(0,lb|r3); CHECK(value(0,A_GAMEBREAKER)==1 && value(0,A_N2O)==1);
+ CHECK(value(0,lookback)==0);
+ xbox_frame(0,1u<<P_TRIANGLE); CHECK(value(0,lookback)==1);
+
+ state(0,pause,"Options_PC_Controller.fng",pause?6:3);
+ CHECK(padbind_edit_set(PADBIND_DRAG));
+ CHECK(M32(rec(A_N2O,3))==T_BUTTON && M32(rec(A_N2O,3)+8)==P_R3);
+ capture(A_SHIFTDOWN,2,1,P_L1,lb,0,0,0);
+ CHECK(M32(rec(A_SHIFTDOWN,2))==T_BUTTON && M32(rec(A_SHIFTDOWN,2)+8)==P_L1);
+ state(0,pause,"Options_PC_Controller.fng",pause?6:3);
+ capture(A_GAMEBREAKER,3,1,P_R3,r3,0,0,0);
+ CHECK(M32(rec(A_GAMEBREAKER,3))==T_BUTTON && M32(rec(A_GAMEBREAKER,3)+8)==P_R3);
+ CHECK(padbind_edit_set(PADBIND_DEFAULT));
+ xbox_frame(1,lb|r3); CHECK(value(0,A_SHIFTDOWN)==1 && value(0,A_GAMEBREAKER)==1);
+ xbox_frame(0,lb|r3); CHECK(value(0,A_GAMEBREAKER)==1 && value(0,A_N2O)==1);
+ // Type 2 keeps its R3 Camera preset and the player's separate Pull Back binding.
+ s_type.value=1;
+ state(0,pause,"Options_PC_Controller.fng",pause?6:3);
+ capture(17,2,1,13,r3,0,0,0);
+ xbox_frame(0,r3); CHECK(value(0,15)==1 && value(0,17)==1);
+}
+static void frame(int selected,uint32_t physical,float lt,float rt,float stick,int lb_lookback) {
  CHECK(padbind_input_set()==selected);
  samples(0,0,lt,rt,stick); samples(0,physical,lt,rt,stick);
  uint32_t (*expected)[6]=selected?captured:base;
@@ -358,6 +414,7 @@ static void frame(int selected,uint32_t physical,float lt,float rt,float stick) 
   for(int b=0;b<4;b++) { float w=eval(a,b,0); if(w>v) v=w; }
   values[a]=v; memcpy(G+rec(a,2),base[a],24);
  }
+ if(lb_lookback) values[16]=1;
  Cpu c=cpu(d[0]); f_006349B0(&c); abi(&c,0);
  for(int a=0;a<19;a++) { CHECK(value(0,a)==values[a]); CHECK(!memcmp(G+rec(a,2),base[a],24)); }
  CHECK(!input_installed && !swap_on && edited_set==PADBIND_DEFAULT);
@@ -415,8 +472,20 @@ int main(int argc,char **argv) {
  // Retail Speedbreaker: Xbox X; native defaults also add R3.
  set_rec(rec(A_GAMEBREAKER,2),T_BUTTON,0,3);
  set_rec(rec(A_GAMEBREAKER,3),0,0,0);
+ if(argc>4) {
+  set_rec(rec(16,2),T_BUTTON,0,4); set_rec(rec(16,3),0,0,0);
+  // Seed the primary slots so secondary capture can keep its slot.
+  for(int a=0;a<19;a++) if(a!=A_GAMEBREAKER && a!=16)
+   for(int s=2;s<4;s++) set_rec(rec(a,s),0,0,0);
+  set_rec(rec(A_N2O,2),T_BUTTON,0,6);
+ }
  memcpy(G+GA_EXE,G+GA,76*52);
  Cpu init=cpu(d[0]); f_0063CD80(&init);
+ if(argc>4) {
+  xbox_buttons(pause);
+  printf("Xbox LB/R3: %d checks / %d failures\n",checks,failures);
+  free(sets); free(G); return failures!=0;
+ }
  // Compare Reset Defaults with first-time Drag materialization from true defaults.
  seed_active_pages();
  uint32_t reset_expected[19][6];
@@ -515,15 +584,15 @@ int main(int argc,char **argv) {
   state(stage!=4&&stage!=8,stage==2,stage==6?"RaceResults.fng":stage==2?"Pause.fng":"HUD_Drag.fng",stage==7?3:6);
   if(stage==0) M32(0x24002c)=1;
   for(int li=0;li<5;li++) for(int ri=0;ri<5;ri++) {
-   frame(selected,0,li*.25f,ri*.25f,0);
+   frame(selected,0,li*.25f,ri*.25f,0,0);
    if(selected) { CHECK(fabsf(value(0,0)-ri*.25f)<.0001f); CHECK(fabsf(value(0,1)-li*.25f)<.0001f); }
   }
   for(int s=-4;s<=4;s++) {
-   frame(selected,0,0,0,s*.25f);
+   frame(selected,0,0,0,s*.25f,0);
    CHECK(fabsf(value(0,0)-fmaxf(0,-s*.25f))<.0001f);
    CHECK(fabsf(value(0,1)-fmaxf(0,s*.25f))<.0001f);
   }
-  for(int b=0;b<10;b++) frame(selected,1u<<b,0,0,0);
+  for(int b=0;b<10;b++) frame(selected,1u<<b,0,0,0,script_layout && b==P_L1 && (stage==4 || stage==8));
  }
  int p2_after=failures; p2(); p2_failures+=failures-p2_after;
  printf("phases: capture=%d p2=%d\n",capture_failures,p2_failures);
@@ -533,7 +602,7 @@ int main(int argc,char **argv) {
 '''
 
 
-def main():
+def main(xbox_only=False):
     if not (R.parent/'recomp/out/speed_31.c').exists():
         print('SKIP: needs translated input functions'); return 3
     pre = re.sub(r'void settings_add\(.*?\n', '', h.PRE)
@@ -578,10 +647,20 @@ def main():
     with tempfile.TemporaryDirectory(prefix='controls-integration-',dir=cache) as tmp:
         tmp=Path(tmp)
         for name,(pb,policy,layout,screen) in variants.items():
+            if xbox_only and name!='normal': continue
             source=pre+'\n#define SCREEN 0x400000u\nstatic int header_calls,snapshot_calls;\n'+pb+'\n'+decls+'\n'+EXTRA+'\n'+widgets+'\n'+bodies+'\n'+policy+'\n#define GAMEFLOW_STATE 0x00925E90u\n#define SIM_INSTANCE 0x009885E0u\n'+layout+'\n'+screen+'\n'+MAIN
             path=tmp/(name+'.c'); exe=tmp/name; path.write_text(source)
             result=subprocess.run(['clang','-std=c11','-g','-w','-DRECOMP_ABICHECK','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I',str(R.parent/'recomp'),'-I',str(R.parent/'recomp/out'),'-I',str(R),str(path),'-o',str(exe)],capture_output=True,text=True)
             assert result.returncode==0,result.stderr[-5000:]
+            if name=='normal':
+                xbox_results=[]
+                for pause in (0,1):
+                    data=tmp/f'xbox-buttons-{pause}'; data.mkdir()
+                    result=subprocess.run([exe,data,'2',str(pause),'xbox-buttons'],capture_output=True,text=True)
+                    print(result.stdout.strip(),flush=True)
+                    xbox_results.append(result)
+                assert all(p.returncode==0 for p in xbox_results), '\n'.join(p.stderr[-2000:] for p in xbox_results)
+                if xbox_only: return
             total=0; total_checks=0; capture_failures=0; p2_failures=0
             for layout_id in range(3):
                 for pause in (0,1):
@@ -603,4 +682,4 @@ def main():
 
 
 if __name__=='__main__':
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]==['--xbox-buttons']))

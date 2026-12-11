@@ -184,7 +184,7 @@ def main():
         check('[ $# -eq 0 ]' in src and 'suite_slot_acquire' in src, 'offline_tests.sh does not take a slot for whole runs')
         # Review 3: a test that leaves a child running (test_apply's signal.pause child) pinned the slot forever; each test
         # and its watchdog start with fd 9 closed. Pin: removing either `9>&-` fails this check.
-        check(src.count('9>&-') >= 2 and 'run_one "$n" "$OT_DIR/work/$n" ) 8>&- 9>&-' in src, 'tests or their watchdog inherit the slot fd')
+        check(src.count('9>&-') >= 2 and 'run_one "$n" "$OT_DIR/work/$n" "$stage" ) 8>&- 9>&-' in src, 'tests or their watchdog inherit the slot fd')
         # Solo/suite exclusion: held suite -> 75, old admission -> 0 with ledger 1/1.
         e = dict(env, NFS_RUNS=str(base/'runs'), NFS_SLOT='solo', NFS_SLOT_WAIT='0', TOOLS_PY=sys.executable)
         h = subprocess.Popen(['sh', '-c', f'. {RT}/suite_slot.sh; suite_slot_acquire; echo held; read release'],

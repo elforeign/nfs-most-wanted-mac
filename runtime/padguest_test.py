@@ -413,7 +413,11 @@ def main():
         def compile_one(name, source):
             c = tmp/(name+'.c'); exe = tmp/name
             # include paths resolve both generated tables and real runtime headers.
-            c.write_text(PRE + pad + bodies + source + MAIN)
+            layout_stubs = '''
+int user32_pad_layout_xbox(void) { return 0; }
+int pad_identity_n(int port,char *name,size_t n) { (void)port; (void)name; (void)n; return PAD_KIND_NONE; }
+'''
+            c.write_text(PRE + layout_stubs + pad + bodies + source + MAIN)
             run(['clang', '-std=c11', '-g', '-w', '-DRECOMP_ABICHECK', '-fsanitize=address,undefined',
                  '-fno-sanitize-recover=all', '-I', str(ROOT/'recomp'), '-I', str(ROOT/'recomp/out'),
                  '-I', str(ROOT/'runtime'), str(c), '-o', str(exe)])

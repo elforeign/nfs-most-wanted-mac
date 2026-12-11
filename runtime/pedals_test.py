@@ -139,6 +139,7 @@ def main():
     pre = h.PRE.replace('void settings_add(Setting *s) { (void)s; }', '')
     pre = re.sub(r'\bput\(', 'fake_put(', pre)
     pre += '\nint pad_identity_n(int port,char *name,size_t n) { (void)port; snprintf(name,n,"Controller (DualSense)"); return PAD_KIND_DUALSENSE; }\nstatic const char *scratch;\nconst char *userdata_dir(void) { return scratch; }\nvoid report_note(const char *fmt, ...) { (void)fmt; }\n'
+    pre += 'int user32_pad_layout_xbox(void) { return 0; }\n'
     app = (R/'app.m').read_text().split('// BEGIN offline prefs', 1)[1].split('\n', 1)[1].split('// END offline prefs', 1)[0]
     pre += '\n#include <errno.h>\n#include <unistd.h>\n#include <fcntl.h>\n#include "durable.h"\n' + app
     pre += '\n#include "settings.c"\n'

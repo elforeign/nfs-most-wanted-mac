@@ -8,7 +8,7 @@
 // by it). A PlayStation pad (DualSense 054C:0CE6, DualShock 4 054C:09CC, DualSense Edge 054C:0DF2) is itself: buttons
 // Cross Circle Square Triangle L1 R1 Create (Share) Options L3 R3, PS, Touchpad (and the Edge's paddles) under those
 // names, the sticks as X/Y and Rx/Ry, L2 / R2 as Z / Rz (centred at rest, full at a full press, so each is one analog
-// half-axis to the game's bindings), the D-pad as POV 0. Other pads keep their Xbox-style identity and 12 buttons
+// half-axis to the game's bindings), the D-pad as POV 0. Other pads keep their Xbox-style identity and 14 buttons
 // (user32.m's layouts), but share the same six-axis contract: X/Y, LT on Z, Rx/Ry, RT on Rz. Both triggers run
 // independently from centre at rest to maximum, including before a controller connects.
 // The game enumerates attached game controllers (FUN_006dc540: type 0x15 = gamepad) and reads DIJOYSTATE2 each frame;
@@ -17,6 +17,7 @@
 #include <stdlib.h>
 
 #include "host.h"
+#include "mw_pad_buttons.h"
 
 extern uint8_t di_keys[256];
 extern int di_mouse_dx, di_mouse_dy, di_mouse_dz;
@@ -33,7 +34,7 @@ void pad_sim_enumerated(void);
 #define E_NOINTERFACE 0x80004002u
 
 enum { DEV_KEYBOARD = 1, DEV_MOUSE = 2, DEV_PAD = 3 };
-#define PAD_BUTTONS 12                  // 10 like the Xbox 360 pad, + 2 for actions the PC defaults leave unbound
+#define PAD_BUTTONS MW_XBOX_BUTTONS
 #define PAD_BUTTONS_PS 16               // user32.m's P_* order (L2 / R2, 10 and 11, are axes and never pressed)
 typedef struct {
     int kind, refs; uint32_t guest; int dev, pad_idx; int acquired; uint32_t buffer_size; int32_t rmin[8], rmax[8];
@@ -182,6 +183,8 @@ static int pad_objects(int idx, PadObj *o) {             // the current pad's ob
         if (ps && (!ps_buttons[b] || (b >= 14 && kind != PAD_KIND_EDGE))) continue;
         o[n] = (PadObj){0xA36D02F0, 48 + (uint32_t)b, 4, (uint32_t)b, ""};
         if (ps) snprintf(o[n].name, 32, "%s", b == 6 && kind == PAD_KIND_DUALSHOCK4 ? "Share" : ps_buttons[b]);
+        else if (b == MW_XBOX_LB || b == MW_XBOX_R3)
+            snprintf(o[n].name, 32, "%s", b == MW_XBOX_LB ? "LB" : "R3");
         else snprintf(o[n].name, 32, "Button %d", b + 1);
         ++n;
     }

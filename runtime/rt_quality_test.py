@@ -1,6 +1,7 @@
 """Exercise the production startup selectors without a game or Metal device.
 
 The inherited bounce and paint selectors fail 4/44 and 2/18 checks.
+With probe bounce added to the bundle expectations, the prior selectors fail 5/46 checks and the new selectors fail 0/46.
 The old paint draw gate can reuse paint state for a carbon-fibre draw (2/5).
 The reported wing tint adds 17 RGB levels of blue over green (limit 2).
 """
@@ -57,10 +58,11 @@ assert wing_tinted([(27, 24, 28)], [(40, 40, 61)])
 def selector(filename, name, latched=False):
     source = (ROOT / filename).read_text()
     include = re.search(r'^#include "rt_quality\.h"$', source, re.M)
+    gate = re.search(r'^#include "rt_osgate\.h"$', source, re.M)
     function = re.search(rf'^int {name}\(void\) \{{.*?^\}}', source, re.M | re.S)
     assert function, f'{filename}: {name} moved or changed signature'
     once = '#define dispatch_once(once, block) ((void)(once), (block)())' if latched else ''
-    return '\n'.join([include[0] if include else '', 'typedef long dispatch_once_t;' if latched else '', once, function[0]])
+    return '\n'.join([include[0] if include else '', gate[0] if gate else '', 'typedef long dispatch_once_t;' if latched else '', once, function[0]])
 
 
 def check(game, name, source, cases):
@@ -100,19 +102,20 @@ failures += check(2, 'rt_sun_requested', sun, [
     ({QUALITY: '1'}, 1), ({QUALITY: 'on'}, 1), ({QUALITY: '1', SUN: 'off'}, 0),
     ({QUALITY: '1', SUN: '0'}, 0), ({QUALITY: 'off', SUN: '1'}, 1), ({SUN: ''}, 0),
 ])
+gi = selector('rt_path.m', 'rt_path_requested') + '\n' + selector('rt_gi.m', 'rt_gi_requested', latched=True)
 bounce = selector('rt_bounce.m', 'rt_bounce_enabled', latched=True)
 bounce_cases = [
     ({}, 0), ({QUALITY: 'off'}, 0), ({QUALITY: 'unknown'}, 0),
-    ({QUALITY: '1'}, 0), ({QUALITY: 'on'}, 0),
+    ({QUALITY: '1'}, 1), ({QUALITY: 'on'}, 1),
     ({QUALITY: 'on', BOUNCE: '0'}, 0), ({QUALITY: 'on', BOUNCE: 'off'}, 0),
     ({QUALITY: 'on', BOUNCE: ''}, 0), ({QUALITY: 'off', BOUNCE: '1'}, 1),
     ({BOUNCE: 'on'}, 1),
 ]
 for game in (1, 2):
-    failures += check(game, 'rt_bounce_enabled', bounce, bounce_cases)
-print(f'RT quality road, sun and bounce selectors: {failures}/44 failures')
+    cases = bounce_cases + [({QUALITY: 'on', GI: 'on'}, int(game == 2))]
+    failures += check(game, 'rt_bounce_enabled', (gi + '\n' if game == 1 else '') + bounce, cases)
+print(f'RT quality road, sun and bounce selectors: {failures}/46 failures')
 
-gi = selector('rt_path.m', 'rt_path_requested') + '\n' + selector('rt_gi.m', 'rt_gi_requested', latched=True)
 gi_cases = [
     ({}, 0), ({QUALITY: '1'}, 0), ({GI: 'off'}, 0), ({QUALITY: '1', GI: '0'}, 0),
     ({GI: 'on'}, 1), ({QUALITY: '1', GI: '1', PATH_TRACE: '0'}, 1), ({GI: '1', PATH_TRACE: '1'}, 0),

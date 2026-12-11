@@ -1,4 +1,4 @@
-"""Audited ProStreet stock engine/exhaust TMX closure and package adapter.
+"""Audited ProStreet engine/exhaust TMX closure and package adapter.
 
 The stock player selects typed NG engine/exhaust filenames at vehicle index zero.
 The first authored exhaust SweetBank supplies the stock CAR_SWTN player.
@@ -17,6 +17,7 @@ ATTRIBUTES = (
     '21a7127c623dc31f0d3d4ad728b5e20e8553475768a2e93653174dfe6f7dc3b6',
 )
 PACKAGE_VERSION = 9
+UPGRADE_PACKAGE_VERSION = 10
 NO_SHIFT_BANK = 0xffffffff
 NG = 0x6d483f8f
 FILENAME = 0x0eb1c9d2
@@ -25,6 +26,39 @@ SWEET_BANKS = 0xa7468316
 MCLARENF1_NG = {0x9aed4ffe: 0xd7710154, 0xb3186761: 0xd2673aa2}
 # Reviewed additions; other source cars remain outside the import contract.
 CARS = frozenset('997GT2 997GT3 BMWM3E92 BMWMZ4 CIVICHB CIVICSI CORVETTE67 COSWORTH CTSV DBR9 FOCUSST GTO65 GTRPROTO INTEGRALS INTEGRATYPER IS350 LANCEREVOX LEONCUPRA MCLARENF1 MUSTANG03 NSX RS4 RSX S2000 S3 S4 SILVIA SKYLINER35 SOLSTICEGXP TTN VEYRON'.split())
+
+# Inclusive MW levels, then the engine and exhaust bank selected by the source
+# engine-kit grade (4 - MW engine cap + installed level). Unlisted grades use
+# the primary pair. DBR9, GTO65, McLaren F1 and Veyron have no alternate pair.
+UPGRADE_PAIRS = {
+    '997GT2': (2, 3, 41, 41),
+    '997GT3': (2, 3, 41, 41),
+    'BMWM3E92': (2, 3, 107, 107),
+    'BMWMZ4': (3, 4, 51, 51),
+    'CIVICHB': (2, 4, 3, 3),
+    'CIVICSI': (2, 4, 3, 3),
+    'CORVETTE67': (1, 2, 12, 12),
+    'COSWORTH': (1, 3, 81, 81),
+    'CTSV': (3, 4, 82, 73),
+    'FOCUSST': (1, 1, 116, 32),
+    'GTRPROTO': (2, 3, 104, 9),
+    'INTEGRALS': (2, 4, 33, 33),
+    'INTEGRATYPER': (2, 4, 8, 33),
+    'IS350': (2, 4, 25, 25),
+    'LANCEREVOX': (1, 3, 116, 116),
+    'LEONCUPRA': (2, 4, 19, 125),
+    'MUSTANG03': (1, 3, 12, 35),
+    'NSX': (2, 3, 112, 112),
+    'RS4': (3, 4, 107, 107),
+    'RSX': (2, 4, 33, 33),
+    'S2000': (2, 4, 116, 3),
+    'S3': (3, 4, 116, 116),
+    'S4': (3, 4, 107, 107),
+    'SILVIA': (1, 3, 19, 125),
+    'SKYLINER35': (2, 3, 104, 9),
+    'SOLSTICEGXP': (2, 4, 116, 6),
+    'TTN': (3, 4, 116, 116),
+}
 
 
 def admitted(attributes, car):
@@ -85,9 +119,20 @@ def describe(attributes, car):
                 layers=layers, secondary=dict(sweetener=sweetener, blower=blower, gear=gear, skid=sorted(skids)))
 
 
-def resource_paths(attributes, car, candidates):
-    selection = describe(attributes, car)
+def upgrade_pair(car):
+    row = UPGRADE_PAIRS.get(car.upper())
+    if row is None:
+        return None
+    first, last, engine, exhaust = row
+    return dict(levels=(first, last), layers=[
+        dict(role=role.lower(), bank=bank, paths=[f'SOUND/ENGINE/CAR_{bank:03d}-{role}.TMX'])
+        for role, bank in (('ENGINE', engine), ('EXHAUST', exhaust))])
+
+
+def _resource_paths(selection, candidates):
     names = {p.casefold() for e in selection['layers'] for p in e['paths']}
+    if selection.get('upgrade'):
+        names.update(e['paths'][0].casefold() for e in selection['upgrade']['layers'])
     names.add(selection['secondary']['sweetener'].casefold())
     gear = selection['secondary']['gear']
     if gear:
@@ -100,6 +145,13 @@ def resource_paths(attributes, car, candidates):
             found[key] = path
     require(found.keys() == names, 'ProStreet audio missing reachable resources')
     return sorted(found.values())
+
+
+def resource_paths(attributes, car, candidates, *, upgrades=True):
+    selection = describe(attributes, car)
+    if upgrades:
+        selection['upgrade'] = upgrade_pair(car)
+    return _resource_paths(selection, candidates)
 
 
 def tmx(data):
@@ -169,7 +221,7 @@ def tmx(data):
         if kind == 0x47494e20:
             from .car_audio_pack import validate_gin
             require(len(raw) >= 40, 'TMX GIN header')
-            require(struct.unpack_from('<I', raw, 28)[0] in (24000, 32000, 36000, 44000, 44100, 48000),
+            require(struct.unpack_from('<I', raw, 28)[0] in (24000, 32000, 36000, 44000, 44100, 48000, 64000),
                     'TMX GIN rate')
             f, c, frames = struct.unpack_from('<3I', raw, 16)
             extent = 40 + 4*(f+c) + ((frames+31)//32)*19
@@ -236,11 +288,16 @@ def _sweetener(data):
     return sounds, plan, identity
 
 
-def _closure(attributes, car, resources):
+def _closure(attributes, car, resources, *, upgrades):
     from .car_audio_pack import execution_plan
 
     description = describe(attributes, car)
-    selected = resource_paths(attributes, car, resources)
+    upgrade = upgrade_pair(car) if upgrades else None
+    layers = description['layers']
+    if upgrade:
+        description['upgrade'] = upgrade
+        layers = layers + upgrade['layers']
+    selected = _resource_paths(description, resources)
     require(set(selected) == set(resources), 'ProStreet audio resource closure differs')
     gear = description['secondary']['gear']
     shift_path = 'sound/shifting/' + gear.casefold() if gear else None
@@ -259,8 +316,9 @@ def _closure(attributes, car, resources):
             plans.append((2, plan, codec.parse_bank(data)))
         else:
             plan = tmx(data)
-            layer = next(e for e in description['layers'] if e['paths'][0].casefold() == path.casefold())
-            layer['rpm'] = list(plan['rpm'])
+            for layer in layers:
+                if layer['paths'][0].casefold() == path.casefold():
+                    layer['rpm'] = list(plan['rpm'])
             row.update(kind='tmx', tracks=[{k: v for k, v in t.items() if k != 'sound'} for t in plan['tracks']])
             plans.append((3, b'', [t['sound'] for t in plan['tracks'] if t['sound'] is not None]))
         rows.append(row)
@@ -271,23 +329,28 @@ def _closure(attributes, car, resources):
 
 
 def graph(attributes, car, resources):
-    return _closure(attributes, car, resources)[0]
+    return _closure(attributes, car, resources, upgrades=True)[0]
 
 
-def build(attributes, car, resources):
+def build(attributes, car, resources, *, upgrades=True):
     from .car_audio_pack import HEADER, MAX_SIZE
-    report, plans = _closure(attributes, car, resources)
+    report, plans = _closure(attributes, car, resources, upgrades=upgrades)
     rows = report['resources']
     indices = {r['path'].casefold(): i for i, r in enumerate(rows)}
-    layers = report['selection']['layers']
-    payload = bytearray(struct.pack('<2I4f', *(indices[e['paths'][0].casefold()] for e in layers),
-                                    *(v for e in layers for v in e['rpm'])))
+    def pair(layers):
+        return struct.pack('<2I4f', *(indices[e['paths'][0].casefold()] for e in layers),
+                           *(v for e in layers for v in e['rpm']))
+
+    payload = bytearray(pair(report['selection']['layers']))
     # Preserve the original v9 package identity for equivalent audio output.
     payload += bytes.fromhex(ATTRIBUTES[0])
     secondary = report['selection']['secondary']
     gear = secondary['gear']
     payload += struct.pack('<2I', indices[secondary['sweetener'].casefold()],
                            indices['sound/shifting/' + gear.casefold()] if gear else NO_SHIFT_BANK)
+    upgrade = report['selection'].get('upgrade')
+    if upgrade:
+        payload += struct.pack('<2I', *upgrade['levels']) + pair(upgrade['layers'])
     for row, (kind, plan, sounds) in zip(rows, plans):
         data = resources[row['path']]
         payload += struct.pack('<4I', kind, len(data), len(plan), len(sounds))
@@ -300,5 +363,6 @@ def build(attributes, car, resources):
             payload += struct.pack('<4I', sound.frames, sound.rate,
                                    0 if sound.loop_start is None else sound.loop_start+1, len(pcm)) + pcm
     require(HEADER.size + len(payload) <= MAX_SIZE, 'ProStreet audio package limit')
-    return HEADER.pack(b'A7CA', PACKAGE_VERSION, HEADER.size+len(payload), len(rows), 1,
+    return HEADER.pack(b'A7CA', UPGRADE_PACKAGE_VERSION if upgrade else PACKAGE_VERSION,
+                       HEADER.size+len(payload), len(rows), 2 if upgrade else 1,
                        car.lower().encode().ljust(16, b'\0'), hashlib.sha256(payload).digest()) + payload

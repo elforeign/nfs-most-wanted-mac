@@ -1742,6 +1742,7 @@ static void pad_diag_bindings(void) {  }
 static const char *pad_mode = "menus", *pad_ctl;   // the last mapping decision, for the diag pad: lines
 int controltype_passthrough(int idx);
 #if NFS_GAME == NFS_GAME_MW
+#include "mw_pad_buttons.h"
 static void pad_apply_layout(int idx, PadState *st, uint32_t phys) {
     uint32_t sim = M32(SIM_INSTANCE);
     // Driving: racing (game-flow 6), the sim not paused, and no menu package in control (the race results come up
@@ -1795,10 +1796,20 @@ static void pad_apply_layout(int idx, PadState *st, uint32_t phys) {
         v = gas << 0 | ebrake << 1 | brake << 2 | speedbreaker << 3 | lookback << 4 | bit(phys, P_CREATE) << 5 | nitrous << 6 |
             bit(phys, P_OPTIONS) << 7;
     st->buttons = v | shift_up << 8 | shift_down << 9 | camera << 10 | bit(phys, P_L3) << 11;   // L3: next song (padbind.c XBOX_L3)
-    // Control Types 2-5 / 7-10 (controltype.c) bind the physical buttons (P_* order) while driving; L3 stays next song.
-    // Drag capture reads the edited page; live input selection intentionally stays Default while listening.
-    if (driving && (remap ? (idx == 0 && padbind_edited_set() == PADBIND_DRAG) : controltype_passthrough(idx)))
-        st->buttons = (phys & 0x3FFu) | bit(phys, P_L3) << 11;
+    if (driving) {
+        // Capture reads the edited page. Driving reads the race's page and Control Type.
+        int mapping;
+        if (remap)
+            mapping = idx == 0 && padbind_edited_set() == PADBIND_DRAG ? MW_PAD_DRAG_BUTTONS : MW_PAD_LAYOUT_BUTTONS;
+        else
+            mapping = controltype_passthrough(idx);
+        // Drag and the presets use the physical P_* bits. L3 stays Next Song.
+        if (mapping != MW_PAD_LAYOUT_BUTTONS)
+            st->buttons = (phys & 0x3FFu) | bit(phys, P_L3) << 11;
+        // Presets still evaluate saved bindings for actions they leave alone.
+        if (xb && mapping != MW_PAD_DRAG_BUTTONS)
+            st->buttons |= bit(phys, P_L1) << MW_XBOX_LB | bit(phys, P_R3) << MW_XBOX_R3;
+    }
     // Keep physical pressures for Z/Rz, including while capturing a binding.
 }
 #else

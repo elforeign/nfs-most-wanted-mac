@@ -26,6 +26,7 @@ import tempfile
 import sys as _source_sys
 _source_sys.path.insert(0, str(Path(__file__).resolve().parent))
 from save_file_fixture import mw_source
+from pipeline_cache_test import rain_cover_variant_enum
 
 ROOT = Path(__file__).resolve().parent
 HEADER, RECORD = 24, 824
@@ -125,9 +126,12 @@ PRELUDE = r'''
 #include "pipeline_cache.h"
 static id<MTLDevice> mtl;
 static int diag_on=1;
+uint32_t render_msaa_levels(uint32_t *counts) { (void)counts; return 0; }
 int render_tree_variants_enabled(void) { return 0; }
 int headlights_enabled(void) { return 0; }
 int headlights_night_enabled(void) { return 0; }
+int settings_get(const char *id) { (void)id; return 0; }
+int float_scene_on;
 int render_gbuffer_compact = 1;
 static uint64_t host_ticks(void) { struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000000000ull+t.tv_nsec; }
 // Catalogue notifications can still log when the fixture prints its result on stdout.
@@ -340,6 +344,7 @@ def review_fixtures(source, td, folder, good):
 
 def main():
     source = mw_source(ROOT / 'pipeline_cache.m').replace('#include "pipeline_cache.h"', '').replace('#include "d3d9_internal.h"', '')
+    source = source.replace('#include "rain_cover.h"', rain_cover_variant_enum())
     include = '#include "pipeline_history.h"\n'
     assert source.count(include) == 1
     source = source.replace(include, mw_source(ROOT / 'pipeline_history.h'))

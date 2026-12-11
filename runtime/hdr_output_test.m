@@ -160,6 +160,8 @@ static void hdrclip_bind(id<MTLRenderCommandEncoder> e,unsigned n){(void)e;(void
 static void hdrclip_scan(id<MTLTexture> t,unsigned n){(void)t;(void)n;}
 static void gpt_render(MTLRenderPassDescriptor *p,const char *s,...){(void)p;(void)s;}
 static uint64_t host_ticks(void) {struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000000000ull+t.tv_nsec;}
+static int settings_get(const char *id){(void)id;return 0;}
+static uint32_t render_msaa_levels(uint32_t *counts){(void)counts;return 0;}
 #include "cache.inc"
 #include "lampglow_shader.h"
 #include "post.inc"

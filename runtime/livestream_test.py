@@ -578,11 +578,38 @@ def fake_ingest_proof(directory):
     print('fake ingest/counts: valid=1 rejected=5; exact tail, duplicate ENDLIST/final, post-final media rejected',flush=True)
 
 
-def main():
-    if sys.platform != 'darwin':
-        print('SKIP: requires macOS NSURLSession and media frameworks')
-        return 3
-    CACHE.mkdir(parents=True, exist_ok=True)
+def mutation_cases():
+    limits = 'segment->bytes.size()<=maxBytes-s->counters.bytes'
+    mutants = [
+        ('uncapped', limits, 'true', 'bytes', 'stall'),
+        ('stop-on-drop', '} else { ++s->counters.dropped; }',
+         '} else { ++s->counters.dropped; s->counters.running=false; }', 'oversize', 'ordered'),
+        ('unaccount-flight', 'sending=std::move(pending.front()); pending.pop_front();',
+         'sending=std::move(pending.front()); pending.pop_front(); subtract(sending);', 'bytes', 'stall'),
+        ('key-log', 'if(!validKey(key)) return {};', 'fprintf(stderr,"%s\\n",key.c_str()); if(!validKey(key)) return {};', 'ordered', 'ordered'),
+        ('key-url-log', 'request=[NSMutableURLRequest requestWithURL:url];',
+         'fprintf(stderr,"%s\\n",url.absoluteString.UTF8String); request=[NSMutableURLRequest requestWithURL:url];', 'ordered', 'ordered'),
+        ('default-on', 'if(!validKey(key)) return {};', 'if(key.empty()) return create("default-on",options); if(!validKey(key)) return {};', 'off', 'ordered'),
+        ('off-socket', 'if(!validKey(key)) return {};',
+         'if(key.empty()) { int fd=socket(AF_INET,SOCK_STREAM,0); if(fd>=0) close(fd); return {}; } if(!validKey(key)) return {};', 'off', 'ordered'),
+        ('wrong-order', '(unsigned long long)nextSequence];', '(unsigned long long)0];', 'ordered', 'ordered'),
+        ('host-policy', 'bool allowed=production;', 'bool allowed=true;', 'policy', 'ordered'),
+        ('no-deadline', 'dispatch_source_set_event_handler(timer,^{ if(auto s=weak.lock()) s->stop(StreamError::deadline); });',
+         'dispatch_source_set_event_handler(timer,^{ if(auto s=weak.lock()) (void)s; });', 'deadline', 'stall'),
+        ('no-cancel', '++counters.cancelled; }\n                [task cancel];',
+         '++counters.cancelled; }\n                return;', 'deadline', 'stall'),
+        ('follow-redirect', 'if(auto s=state.lock()) s->stop(live::StreamError::redirect,(int)response.statusCode);\n    completion(nil);',
+         'completion(request);', 'redirect', 'redirect'),
+        ('ignore-http', 'if((code<200 || code>=300) && code!=500)', 'if(code<0)', 'http', 'http'),
+        ('ignore-error', 'if(error && running) stop(StreamError::transport,(int)responseCode);', 'if(error && running) { counters.running=false; counters.error=StreamError::none; }', 'disconnect', 'disconnect'),
+        ('trust-all', 'else completion(NSURLSessionAuthChallengePerformDefaultHandling,nil);',
+         'else completion(NSURLSessionAuthChallengeUseCredential,[NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust]);',
+         'untrusted', 'ordered'),
+    ]
+    return mutants
+
+
+def prepare(directory):
     source = (RT/'livestream.mm').read_text()
     hook = 'if(!output) output=streamOutput();'
     segment_source = (RT/'live_seg.mm').read_text()
@@ -603,177 +630,183 @@ def main():
         pass
     else:
         raise AssertionError('removed hook control escaped')
-    with tempfile.TemporaryDirectory(prefix='https-', dir=CACHE) as temporary:
-        directory = Path(temporary)
-        certificate(directory)
-        fake_ingest_proof(directory)
-        socket_probe(directory)
-        key = 'stream-sentinel-'+secrets.token_hex(16)+'+/?&=#%é😀'
-        cancellation_fixture_proof(directory)
-        fixed = compile_binary(directory, 'fixed', source)
-        scan = compile_binary(directory, 'process-scan', source, process_scan=True)
-        scan_key = 'scan-'+secrets.token_hex(24)+'+/?&=#%'
-        run(scan,'process-scan','ordered',directory,scan_key)
-        erase = 'erase(keyBytes,sizeof keyBytes); keySize=0;'
-        assert function(source,'    void cancel()').count(erase)==1
-        broken_scan_source=source.replace(function(source,'    void cancel()'),
-            function(source,'    void cancel()').replace(erase,'keySize=0;'))
-        broken_scan=compile_binary(directory,'process-scan-no-erase',broken_scan_source,process_scan=True)
-        run(broken_scan,'process-scan','ordered',directory,scan_key,broken=True)
-        for name,fragment in FINAL_ABORT_FRAGMENTS.items():
-            assert hashlib.sha256(fragment.encode()).hexdigest()==FINAL_ABORT_DIGESTS[name]
-        # Delegate graceful entry back to the reviewed immediate abort, retaining
-        # today's exact stop/cancel fragments for the measured baseline.
-        immediate=source.replace(function(source,'void Poster::finish()'), 'void Poster::finish() { stop(); }')
-        for name,fragment in FINAL_ABORT_FRAGMENTS.items():
-            immediate=immediate.replace(function(immediate,name),fragment)
-        abort=compile_binary(directory,'finish-abort-original',immediate)
-        healthy=('finish-segment','finish-playlist','finish-five','finish-concurrent','finish-retry','finish-tail')
-        for mode in healthy:
-            run(fixed,mode,mode,directory,key)
-            if mode!='finish-tail':
-                failure=run(abort,mode,mode,directory,key,broken=True,abort_control=True)
-                assert re.search(r'cancelled=[1-9]\d*.*finals=0',failure), 'abort control must cancel and send no EOS'
-        lie=source.replace('        send();\n    }\n    void logStop()',
-            '        { std::lock_guard<std::mutex> guard(lock); counters.finalized=true; }\n        send();\n    }\n    void logStop()')
-        assert lie!=source
-        false_ack=compile_binary(directory,'finish-false-ack',lie)
-        run(false_ack,'finish-final-stall','finish-final-stall',directory,key,broken=True)
-        run(fixed,'finish-idle','segments',directory,key)
-        for mode in ('finish-drain-stall','finish-final-stall','finish-total-stall','finish-joined-stall','finish-early-stall','finish-queue-stall'):
-            run(fixed,mode,mode,directory,key)
-        reset_join=source.replace('            if(!active) self->cancel();',
-            '            if(active) self->finishDeadline(3); else self->cancel();')
-        assert reset_join!=source
-        mutant=compile_binary(directory,'finish-reset-join',reset_join)
-        failure=run(mutant,'finish-joined-stall','finish-joined-stall',directory,key,broken=True)
-        assert 'FAIL stream: finish bounded wait' in failure
-        reset_pair=source.replace('        finishDeadline(std::chrono::duration<double>(drainUntil-',
-            '        if(timer) { dispatch_source_cancel(timer); timer=nullptr; }\n        finishDeadline(std::chrono::duration<double>(drainUntil-')
-        assert reset_pair!=source
-        mutant=compile_binary(directory,'finish-reset-pair',reset_pair)
-        failure=run(mutant,'finish-early-stall','finish-early-stall',directory,key,broken=True)
-        assert 'FAIL stream: finish preserves active pair earlier deadline' in failure
-        no_shared_drain=source.replace('        finishDeadline(std::chrono::duration<double>(drainUntil-',
-            '        if(sending) return;\n        finishDeadline(std::chrono::duration<double>(drainUntil-')
-        assert no_shared_drain!=source
-        mutant=compile_binary(directory,'finish-no-shared-drain',no_shared_drain)
-        failure=run(mutant,'finish-queue-stall','finish-queue-stall',directory,key,broken=True)
-        assert 'finals=1 finalized=1' in failure and 'FAIL stream: timeout must not claim' in failure
-        early_snapshot=source.replace('            stoppingStream=std::move(currentStream);',
-            '            stoppingStream=std::move(currentStream);\n            lastStream=stoppingStream->stats();')
-        early_snapshot=early_snapshot.replace('        if(old) lastStream=old->stats();\n','')
-        assert early_snapshot!=source
-        mutant=compile_binary(directory,'finish-early-snapshot',early_snapshot)
-        failure=run(mutant,'finish-concurrent','finish-concurrent',directory,key,broken=True)
-        assert 'last snapshot: posted=0 playlists=0 finals=0' in failure
-        assert 'FAIL stream: global Stop snapshots final counters' in failure
-        assert hashlib.sha256(BASE_STOP_STREAM.encode()).hexdigest() == BASE_STOP_STREAM_SHA256
-        stop_original = source.replace(function(source, 'void stopStream()'), BASE_STOP_STREAM)
-        detached = compile_binary(directory, 'detached-stop-original', stop_original)
-        for mode in ('wipe-concurrent', 'wipe-concurrent-queue'):
-            failure = run(detached, mode, 'stall', directory, key, broken=True)
-            assert 'second_premature=1 held_matches=1' in failure
-            assert 'FAIL stream: concurrent stoppers wait for poster erasure' in failure
-            run(fixed, mode, 'stall', directory, key)
-        key_original = compile_binary(directory, 'key-original', original_key_lifetime(source))
-        for mode in ('wipe-idle','wipe-flight','wipe-failure','wipe-playlist','wipe-retry','wipe-external'):
-            fixture='retry-segment' if mode=='wipe-retry' else 'playlist-stall' if mode=='wipe-playlist' else 'stall'
-            run(key_original,mode,fixture,directory,key,broken=True)
-            run(fixed,mode,fixture,directory,key)
-        # Restarting the timer for the playlist escaped the old two-second check.
-        transition = 'makePlaylist(); playlist=true; attempts=0; send(); return;'
-        assert source.count(transition) == 1
-        reset = source.replace(transition, 'makePlaylist(); playlist=true; attempts=0; '
-            'dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,'
-            '(int64_t)(deadline*NSEC_PER_SEC)),DISPATCH_TIME_FOREVER,0); send(); return;')
-        mutant = compile_binary(directory, 'playlist-deadline-reset', reset)
-        failure = run(mutant, 'playlist-stall', 'playlist-stall', directory, key, broken=True)
-        assert 'FAIL stream: playlist shares absolute deadline' in failure
-        driver = (RT/'livestream_test.mm').read_text()
-        tightened = 's.error==live::StreamError::deadline && elapsed<options.deadlineSeconds+0.15'
-        assert driver.count(tightened) == 1
-        old_driver = directory/'old-deadline-check.mm'
-        old_driver.write_text(driver.replace(tightened, 's.error==live::StreamError::deadline && elapsed<2'))
-        old_check = compile_binary(directory, 'playlist-deadline-reset-old-check', reset, driver=old_driver)
-        run(old_check, 'playlist-stall', 'playlist-stall', directory, key)
-        original_livefix = compile_binary(directory, 'segment-only-original', original_ingest(source))
-        for mode, fixture in [('protocol','protocol'), ('success','accepted202'), ('success','retry-segment'),
-                              ('success','retry-playlist'), ('unauthorized','unauthorized'), ('playlist401','playlist401'),
-                              ('http500','http500'), ('playlist-stall','playlist-stall'), ('detached-stop','stall'), ('count','stall')]:
-            run(original_livefix, mode, fixture, directory, key, broken=True)
-            run(fixed, mode, fixture, directory, key)
-        # Execute the original bug using checksum-pinned callbacks, without history reads.
-        for fragment, digest in ((BASE_POST, BASE_POST_SHA256), (BASE_DATA, BASE_DATA_SHA256)):
-            assert hashlib.sha256(fragment.encode()).hexdigest() == digest
-        begin = source.index('bool Poster::post(')
-        end = source.index('void Poster::stop()', begin)
-        baseline = source[:begin]+BASE_POST+source[end:]
-        begin = baseline.index('- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:')
-        end = baseline.index('- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:', begin)
-        baseline = baseline[:begin]+BASE_DATA+baseline[end:]
-        baseline = 'namespace live { constexpr long long maxTicks=180000; }\n'+baseline
-        original = compile_binary(directory, 'reviewed-base', baseline)
-        for mode, fixture in [('jitter','jitter'), ('oversize','ordered'), ('large-body','large-body')]:
-            run(original, mode, fixture, directory, key, broken=True)
-        for mode, fixture in [('jitter','jitter'), ('oversize','ordered'), ('large-body','large-body'), ('ordered', 'ordered'), ('off', 'ordered'), ('policy', 'ordered'),
-                              ('bytes', 'stall'), ('queued', 'stall'), ('deadline', 'stall'),
-                              ('disconnect', 'disconnect'), ('redirect', 'redirect'), ('http', 'http'),
-                              ('untrusted', 'ordered')]:
-            run(fixed, mode, fixture, directory, key)
-        # A short upload stall: the fixed limits ride through it; the same driver at the old limits
-        # (two held segments, a 3 s per-segment deadline) ends live as the reported stream did.
-        run(fixed, 'ride-stall', 'ride-stall', directory, key)
-        riding = 'options.deadlineSeconds=live::Poster::deadlineSeconds;\n    live::SegmentLimits limits;'
-        assert driver.count(riding) == 1
-        old_limits = directory/'old-ride-limits.mm'
-        old_limits.write_text(driver.replace(riding, 'options.deadlineSeconds=3;\n    live::SegmentLimits limits; limits.heldSegments=2;'))
-        failure = run(compile_binary(directory, 'ride-old-limits', source, driver=old_limits), 'ride-stall', 'ride-stall', directory, key, broken=True)
-        assert 'FAIL stream: segmenter rides through a stalled upload' in failure and 'reason=ingest-backlog' in failure
-        lost_lifetime=compile_binary(directory,'lost-completion-lifetime',source.replace('inFlight=shared_from_this();',''))
-        run(lost_lifetime,'detached-stop','stall',directory,key,broken=True)
-        limits = 'segment->bytes.size()<=maxBytes-s->counters.bytes'
-        mutants = [
-            ('uncapped', limits, 'true', 'bytes', 'stall'),
-            ('stop-on-drop', '} else { ++s->counters.dropped; }',
-             '} else { ++s->counters.dropped; s->counters.running=false; }', 'oversize', 'ordered'),
-            ('unaccount-flight', 'sending=std::move(pending.front()); pending.pop_front();',
-             'sending=std::move(pending.front()); pending.pop_front(); subtract(sending);', 'bytes', 'stall'),
-            ('key-log', 'if(!validKey(key)) return {};', 'fprintf(stderr,"%s\\n",key.c_str()); if(!validKey(key)) return {};', 'ordered', 'ordered'),
-            ('key-url-log', 'request=[NSMutableURLRequest requestWithURL:url];',
-             'fprintf(stderr,"%s\\n",url.absoluteString.UTF8String); request=[NSMutableURLRequest requestWithURL:url];', 'ordered', 'ordered'),
-            ('default-on', 'if(!validKey(key)) return {};', 'if(key.empty()) return create("default-on",options); if(!validKey(key)) return {};', 'off', 'ordered'),
-            ('off-socket', 'if(!validKey(key)) return {};',
-             'if(key.empty()) { int fd=socket(AF_INET,SOCK_STREAM,0); if(fd>=0) close(fd); return {}; } if(!validKey(key)) return {};', 'off', 'ordered'),
-            ('wrong-order', '(unsigned long long)nextSequence];', '(unsigned long long)0];', 'ordered', 'ordered'),
-            ('host-policy', 'bool allowed=production;', 'bool allowed=true;', 'policy', 'ordered'),
-            ('no-deadline', 'dispatch_source_set_event_handler(timer,^{ if(auto s=weak.lock()) s->stop(StreamError::deadline); });',
-             'dispatch_source_set_event_handler(timer,^{ if(auto s=weak.lock()) (void)s; });', 'deadline', 'stall'),
-            ('no-cancel', '++counters.cancelled; }\n                [task cancel];',
-             '++counters.cancelled; }\n                return;', 'deadline', 'stall'),
-            ('follow-redirect', 'if(auto s=state.lock()) s->stop(live::StreamError::redirect,(int)response.statusCode);\n    completion(nil);',
-             'completion(request);', 'redirect', 'redirect'),
-            ('ignore-http', 'if((code<200 || code>=300) && code!=500)', 'if(code<0)', 'http', 'http'),
-            ('ignore-error', 'if(error && running) stop(StreamError::transport,(int)responseCode);', 'if(error && running) { counters.running=false; counters.error=StreamError::none; }', 'disconnect', 'disconnect'),
-            ('trust-all', 'else completion(NSURLSessionAuthChallengePerformDefaultHandling,nil);',
-             'else completion(NSURLSessionAuthChallengeUseCredential,[NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust]);',
-             'untrusted', 'ordered'),
-        ]
-        for name, before, after, mode, fixture in mutants:
-            assert source.count(before) == 1, (name, source.count(before))
-            mutant = compile_binary(directory, name, source.replace(before, after))
-            run(mutant, mode, fixture, directory, key, broken=True, leak=name in ('key-log', 'key-url-log'))
-        packets = (RT/'clip_packets.mm').read_text()
-        before = 'void Fanout::publish(const OwnedPacket& p) { for(auto &s:sinks) s->push(p); }'
-        after = 'void Fanout::publish(const OwnedPacket& p) { for(auto &s:sinks) if(s->failed()) return; for(auto &s:sinks) s->push(p); }'
-        assert packets.count(before) == 1
-        path = directory/'coupled-packets.mm'
-        path.write_text(packets.replace(before, after))
-        mutant = compile_binary(directory, 'coupled-failure', source, path)
-        run(mutant, 'bytes', 'stall', directory, key, broken=True)
-        print(f'livestream PASS: 13 legacy + 10 protocol cases; original ingest and {len(mutants)+3} compiled mutants + removed hook rejected; '
-              'playlist timer reset passes old check; key output redacted', flush=True)
+    socket_probe(directory)
+    compile_binary(directory, 'fixed', source)
+    compile_binary(directory, 'process-scan', source, process_scan=True)
+    erase = 'erase(keyBytes,sizeof keyBytes); keySize=0;'
+    assert function(source,'    void cancel()').count(erase)==1
+    broken_scan_source=source.replace(function(source,'    void cancel()'),
+        function(source,'    void cancel()').replace(erase,'keySize=0;'))
+    compile_binary(directory,'process-scan-no-erase',broken_scan_source,process_scan=True)
+    for name,fragment in FINAL_ABORT_FRAGMENTS.items():
+        assert hashlib.sha256(fragment.encode()).hexdigest()==FINAL_ABORT_DIGESTS[name]
+    # Delegate graceful entry back to the reviewed immediate abort, retaining
+    # today's exact stop/cancel fragments for the measured baseline.
+    immediate=source.replace(function(source,'void Poster::finish()'), 'void Poster::finish() { stop(); }')
+    for name,fragment in FINAL_ABORT_FRAGMENTS.items():
+        immediate=immediate.replace(function(immediate,name),fragment)
+    compile_binary(directory,'finish-abort-original',immediate)
+    lie=source.replace('        send();\n    }\n    void logStop()',
+        '        { std::lock_guard<std::mutex> guard(lock); counters.finalized=true; }\n        send();\n    }\n    void logStop()')
+    assert lie!=source
+    compile_binary(directory,'finish-false-ack',lie)
+    reset_join=source.replace('            if(!active) self->cancel();',
+        '            if(active) self->finishDeadline(3); else self->cancel();')
+    assert reset_join!=source
+    compile_binary(directory,'finish-reset-join',reset_join)
+    reset_pair=source.replace('        finishDeadline(std::chrono::duration<double>(drainUntil-',
+        '        if(timer) { dispatch_source_cancel(timer); timer=nullptr; }\n        finishDeadline(std::chrono::duration<double>(drainUntil-')
+    assert reset_pair!=source
+    compile_binary(directory,'finish-reset-pair',reset_pair)
+    no_shared_drain=source.replace('        finishDeadline(std::chrono::duration<double>(drainUntil-',
+        '        if(sending) return;\n        finishDeadline(std::chrono::duration<double>(drainUntil-')
+    assert no_shared_drain!=source
+    compile_binary(directory,'finish-no-shared-drain',no_shared_drain)
+    early_snapshot=source.replace('            stoppingStream=std::move(currentStream);',
+        '            stoppingStream=std::move(currentStream);\n            lastStream=stoppingStream->stats();')
+    early_snapshot=early_snapshot.replace('        if(old) lastStream=old->stats();\n','')
+    assert early_snapshot!=source
+    compile_binary(directory,'finish-early-snapshot',early_snapshot)
+    assert hashlib.sha256(BASE_STOP_STREAM.encode()).hexdigest() == BASE_STOP_STREAM_SHA256
+    stop_original = source.replace(function(source, 'void stopStream()'), BASE_STOP_STREAM)
+    compile_binary(directory, 'detached-stop-original', stop_original)
+    compile_binary(directory, 'key-original', original_key_lifetime(source))
+    # Restarting the timer for the playlist escaped the old two-second check.
+    transition = 'makePlaylist(); playlist=true; attempts=0; send(); return;'
+    assert source.count(transition) == 1
+    reset = source.replace(transition, 'makePlaylist(); playlist=true; attempts=0; '
+        'dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,'
+        '(int64_t)(deadline*NSEC_PER_SEC)),DISPATCH_TIME_FOREVER,0); send(); return;')
+    compile_binary(directory, 'playlist-deadline-reset', reset)
+    driver = (RT/'livestream_test.mm').read_text()
+    tightened = 's.error==live::StreamError::deadline && elapsed<options.deadlineSeconds+0.15'
+    assert driver.count(tightened) == 1
+    old_driver = directory/'old-deadline-check.mm'
+    old_driver.write_text(driver.replace(tightened, 's.error==live::StreamError::deadline && elapsed<2'))
+    compile_binary(directory, 'playlist-deadline-reset-old-check', reset, driver=old_driver)
+    compile_binary(directory, 'segment-only-original', original_ingest(source))
+    # Execute the original bug using checksum-pinned callbacks, without history reads.
+    for fragment, digest in ((BASE_POST, BASE_POST_SHA256), (BASE_DATA, BASE_DATA_SHA256)):
+        assert hashlib.sha256(fragment.encode()).hexdigest() == digest
+    begin = source.index('bool Poster::post(')
+    end = source.index('void Poster::stop()', begin)
+    baseline = source[:begin]+BASE_POST+source[end:]
+    begin = baseline.index('- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:')
+    end = baseline.index('- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:', begin)
+    baseline = baseline[:begin]+BASE_DATA+baseline[end:]
+    baseline = 'namespace live { constexpr long long maxTicks=180000; }\n'+baseline
+    compile_binary(directory, 'reviewed-base', baseline)
+    riding = 'options.deadlineSeconds=live::Poster::deadlineSeconds;\n    live::SegmentLimits limits;'
+    assert driver.count(riding) == 1
+    old_limits = directory/'old-ride-limits.mm'
+    old_limits.write_text(driver.replace(riding, 'options.deadlineSeconds=3;\n    live::SegmentLimits limits; limits.heldSegments=2;'))
+    compile_binary(directory,'lost-completion-lifetime',source.replace('inFlight=shared_from_this();',''))
+    compile_binary(directory, 'ride-old-limits', source, driver=old_limits)
+    for name, before, after, _, _ in mutation_cases():
+        assert source.count(before) == 1, (name, source.count(before))
+        compile_binary(directory, name, source.replace(before, after))
+    packets = (RT/'clip_packets.mm').read_text()
+    before = 'void Fanout::publish(const OwnedPacket& p) { for(auto &s:sinks) s->push(p); }'
+    after = 'void Fanout::publish(const OwnedPacket& p) { for(auto &s:sinks) if(s->failed()) return; for(auto &s:sinks) s->push(p); }'
+    assert packets.count(before) == 1
+    path = directory/'coupled-packets.mm'
+    path.write_text(packets.replace(before, after))
+    compile_binary(directory, 'coupled-failure', source, path)
+
+
+def verify(directory):
+    mutants = mutation_cases()
+    fixed = directory/'fixed'
+    certificate(directory)
+    fake_ingest_proof(directory)
+    key = 'stream-sentinel-'+secrets.token_hex(16)+'+/?&=#%é😀'
+    cancellation_fixture_proof(directory)
+    scan_key = 'scan-'+secrets.token_hex(24)+'+/?&=#%'
+    run(directory/'process-scan','process-scan','ordered',directory,scan_key)
+    run(directory/'process-scan-no-erase','process-scan','ordered',directory,scan_key,broken=True)
+    healthy=('finish-segment','finish-playlist','finish-five','finish-concurrent','finish-retry','finish-tail')
+    for mode in healthy:
+        run(fixed,mode,mode,directory,key)
+        if mode!='finish-tail':
+            failure=run(directory/'finish-abort-original',mode,mode,directory,key,broken=True,abort_control=True)
+            assert re.search(r'cancelled=[1-9]\d*.*finals=0',failure), 'abort control must cancel and send no EOS'
+    run(directory/'finish-false-ack','finish-final-stall','finish-final-stall',directory,key,broken=True)
+    run(fixed,'finish-idle','segments',directory,key)
+    for mode in ('finish-drain-stall','finish-final-stall','finish-total-stall','finish-joined-stall','finish-early-stall','finish-queue-stall'):
+        run(fixed,mode,mode,directory,key)
+    failure=run(directory/'finish-reset-join','finish-joined-stall','finish-joined-stall',directory,key,broken=True)
+    assert 'FAIL stream: finish bounded wait' in failure
+    failure=run(directory/'finish-reset-pair','finish-early-stall','finish-early-stall',directory,key,broken=True)
+    assert 'FAIL stream: finish preserves active pair earlier deadline' in failure
+    failure=run(directory/'finish-no-shared-drain','finish-queue-stall','finish-queue-stall',directory,key,broken=True)
+    assert 'finals=1 finalized=1' in failure and 'FAIL stream: timeout must not claim' in failure
+    failure=run(directory/'finish-early-snapshot','finish-concurrent','finish-concurrent',directory,key,broken=True)
+    assert 'last snapshot: posted=0 playlists=0 finals=0' in failure
+    assert 'FAIL stream: global Stop snapshots final counters' in failure
+    for mode in ('wipe-concurrent', 'wipe-concurrent-queue'):
+        failure = run(directory/'detached-stop-original', mode, 'stall', directory, key, broken=True)
+        assert 'second_premature=1 held_matches=1' in failure
+        assert 'FAIL stream: concurrent stoppers wait for poster erasure' in failure
+        run(fixed, mode, 'stall', directory, key)
+    for mode in ('wipe-idle','wipe-flight','wipe-failure','wipe-playlist','wipe-retry','wipe-external'):
+        fixture='retry-segment' if mode=='wipe-retry' else 'playlist-stall' if mode=='wipe-playlist' else 'stall'
+        run(directory/'key-original',mode,fixture,directory,key,broken=True)
+        run(fixed,mode,fixture,directory,key)
+    failure = run(directory/'playlist-deadline-reset', 'playlist-stall', 'playlist-stall', directory, key, broken=True)
+    assert 'FAIL stream: playlist shares absolute deadline' in failure
+    run(directory/'playlist-deadline-reset-old-check', 'playlist-stall', 'playlist-stall', directory, key)
+    for mode, fixture in [('protocol','protocol'), ('success','accepted202'), ('success','retry-segment'),
+                          ('success','retry-playlist'), ('unauthorized','unauthorized'), ('playlist401','playlist401'),
+                          ('http500','http500'), ('playlist-stall','playlist-stall'), ('detached-stop','stall'), ('count','stall')]:
+        run(directory/'segment-only-original', mode, fixture, directory, key, broken=True)
+        run(fixed, mode, fixture, directory, key)
+    for mode, fixture in [('jitter','jitter'), ('oversize','ordered'), ('large-body','large-body')]:
+        run(directory/'reviewed-base', mode, fixture, directory, key, broken=True)
+    for mode, fixture in [('jitter','jitter'), ('oversize','ordered'), ('large-body','large-body'), ('ordered', 'ordered'), ('off', 'ordered'), ('policy', 'ordered'),
+                          ('bytes', 'stall'), ('queued', 'stall'), ('deadline', 'stall'),
+                          ('disconnect', 'disconnect'), ('redirect', 'redirect'), ('http', 'http'),
+                          ('untrusted', 'ordered')]:
+        run(fixed, mode, fixture, directory, key)
+    # A short upload stall: the fixed limits ride through it; the same driver at the old limits
+    # (two held segments, a 3 s per-segment deadline) ends live as the reported stream did.
+    run(fixed, 'ride-stall', 'ride-stall', directory, key)
+    failure = run(directory/'ride-old-limits', 'ride-stall', 'ride-stall', directory, key, broken=True)
+    assert 'FAIL stream: segmenter rides through a stalled upload' in failure and 'reason=ingest-backlog' in failure
+    run(directory/'lost-completion-lifetime','detached-stop','stall',directory,key,broken=True)
+    for name, _, _, mode, fixture in mutants:
+        run(directory/name, mode, fixture, directory, key, broken=True, leak=name in ('key-log', 'key-url-log'))
+    run(directory/'coupled-failure', 'bytes', 'stall', directory, key, broken=True)
+    print(f'livestream PASS: 13 legacy + 10 protocol cases; original ingest and {len(mutants)+3} compiled mutants + removed hook rejected; '
+          'playlist timer reset passes old check; key output redacted', flush=True)
+
+
+
+def fixture_main(cache, prefix, prepare, verify):
+    # The suite owns a fresh scratch directory across both phases. Standalone
+    # invocations prepare and verify the same fixtures in one temporary directory.
+    cache.mkdir(parents=True, exist_ok=True)
+    if len(sys.argv) != 1:
+        if len(sys.argv) != 3 or sys.argv[1] not in ('--prepare', '--prepared'):
+            raise SystemExit('expected --prepare DIR or --prepared DIR')
+        directory = Path(sys.argv[2]).resolve()
+        if sys.argv[1] == '--prepare':
+            directory.mkdir()
+            prepare(directory)
+        else:
+            verify(directory)
+    else:
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=cache) as temporary:
+            directory = Path(temporary)
+            prepare(directory)
+            verify(directory)
     return 0
+
+
+def main():
+    if sys.platform != 'darwin':
+        print('SKIP: requires macOS NSURLSession and media frameworks')
+        return 3
+    return fixture_main(CACHE, 'https-', prepare, verify)
 
 
 if __name__ == '__main__':

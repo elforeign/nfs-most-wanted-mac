@@ -113,7 +113,9 @@ int car_audio_tmx_parse(CarAudioTmx *out,const uint8_t *p,size_t n) {
                 s->frames=terminal+1;
             }
             uint64_t bytes=tables+((s->frames+31ull)/32)*19;
-            if(!f || f>65536 || !c || c>1048576 || !s->frames || (s->rate!=24000 && s->rate!=32000 && !(uc && s->rate==34000) && s->rate!=36000 && s->rate!=44000 && s->rate!=44100 && s->rate!=48000) ||
+            if(!f || f>65536 || !c || c>1048576 || !s->frames ||
+               (s->rate!=24000 && s->rate!=32000 && !(uc && s->rate==34000) && s->rate!=36000 &&
+                s->rate!=44000 && s->rate!=44100 && s->rate!=48000 && !(!uc && s->rate==64000)) ||
                !isfinite(f32(raw+8)) || !isfinite(f32(raw+12)) || f32(raw+8)<=0 || f32(raw+8)>=f32(raw+12) ||
                bytes>s->size || s->size-bytes>3 || !zero(raw+bytes,s->size-(size_t)bytes)) return -1;
             s->size=(uint32_t)bytes;

@@ -96,9 +96,9 @@ LOCK = 'tools/installer/deps.lock.json'
 SETUP_PYTHON = 'build/installer/dmg/NFS Most Wanted Native Setup.app/Contents/Resources/python/bin/python3'
 PIN =re.compile(r'^PACKAGED_POLICY_SHA256 = .*$', re.M)
 # Generated from actual PC/X360 conversions by --refresh-converter-pins.
-MEASURED_OUTPUTS = '{"pc":{"converter":{"policy":"74f480c956685b2b0974eddceb041b1ede7d681768fe456445f5bbe205c735b9","revision":2},"outputs":{"AUDIO.BIN":{"sha256":"fbe66eb609a07e9c7ee3519ee42433ec8e7ce50b77e4d0c51f25e811ad04c5cb","size":4028804},"COLLISION.BIN":{"sha256":"3c7c590819521ec3b8d00123ea59cc685d2848a2e4e063eee278f40b710707f4","size":804},"GEOMETRY.BIN":{"sha256":"176851d91c89debdd7989f9e8d19e473b79e09af8c4cb6a74f7bf7b8cdf7e55a","size":31821188},"GRIP.BIN":{"sha256":"af08088289f1d5272e85c066a78f0ca263c6bba137e35791cfac11a96a2b79da","size":1096},"PAINT.BIN":{"sha256":"4f93698a8357e5605dc0c4c4460842833f503d81b25c5059a1710abd8d7b7474","size":32},"PERFORMANCE.BIN":{"sha256":"a7d33579b17de01751d311f0b6e3e35ebb48d0deaa6f5da2bd0e85fb9eddf8cc","size":344},"PHYSICS.BIN":{"sha256":"90a7dfcd6832bd149d945587e22f5c6c87b315be6ca3e80f58ef43a6106dc042","size":36},"SOLIDMAP.BIN":{"sha256":"fecf6712465dd21dfbcfdb41adf825e4f15a872c2871822cb8e06d9bcc4a42ad","size":8600},"TEXTURES.BIN":{"sha256":"130f958a3932f42c42a5dd13b8c8f961b503b8b22a29890ece199b9e0b56b36e","size":894620},"WHEELFIT.BIN":{"sha256":"b03e5a0b5b8d80548926363400de7c7f91f1a5acda157c8b2ba93c12a0f5eba9","size":380}},"slot":0},"x360":{"converter":{"policy":"5a19170c403ecee662050e5b6532709df6db57081e681b2599aecd1ead1bc261","revision":2},"outputs":{"AUDIO.BIN":{"sha256":"09f8cfc744202d6af67aff6b49f5240341f0d94a3debe0ae8ed558f53d0f14df","size":1087690},"COLLISION.BIN":{"sha256":"3c7c590819521ec3b8d00123ea59cc685d2848a2e4e063eee278f40b710707f4","size":804},"GEOMETRY.BIN":{"sha256":"8fc2ae2f49fce608fb39b3c012505115317ae0ff549f1af26f875ac5249f5e02","size":24033149},"GRIP.BIN":{"sha256":"af08088289f1d5272e85c066a78f0ca263c6bba137e35791cfac11a96a2b79da","size":1096},"PAINT.BIN":{"sha256":"4f93698a8357e5605dc0c4c4460842833f503d81b25c5059a1710abd8d7b7474","size":32},"PERFORMANCE.BIN":{"sha256":"a7d33579b17de01751d311f0b6e3e35ebb48d0deaa6f5da2bd0e85fb9eddf8cc","size":344},"PHYSICS.BIN":{"sha256":"90a7dfcd6832bd149d945587e22f5c6c87b315be6ca3e80f58ef43a6106dc042","size":36},"SOLIDMAP.BIN":{"sha256":"fecf6712465dd21dfbcfdb41adf825e4f15a872c2871822cb8e06d9bcc4a42ad","size":8600},"TEXTURES.BIN":{"sha256":"2bd3ebccf9d75de9e773b140297ca7283fe1f1a1345ae08ed308ddda659f0e39","size":931484},"WHEELFIT.BIN":{"sha256":"b03e5a0b5b8d80548926363400de7c7f91f1a5acda157c8b2ba93c12a0f5eba9","size":380}},"slot":0}}\n'
-MEASURED_OUTPUTS_SHA256 = 'aae7809ff091b995909d0585144ecd681d3112ab6f9076d9867dbed217c1d11c'
-PROSTREET_OUTPUTS = (217, '33c1add8ab71f3ed4de2a3b1a142be6cf13ac6fb76d830378cbb5f295d250bf7')
+MEASURED_OUTPUTS = '{"pc":{"converter":{"policy":"b7c029bd4a2cde615455ceb3614930fdc9f1942a0b048cb799c1210c0c2bd3dc","revision":2},"outputs":{"AUDIO.BIN":{"sha256":"fbe66eb609a07e9c7ee3519ee42433ec8e7ce50b77e4d0c51f25e811ad04c5cb","size":4028804},"COLLISION.BIN":{"sha256":"3c7c590819521ec3b8d00123ea59cc685d2848a2e4e063eee278f40b710707f4","size":804},"GEOMETRY.BIN":{"sha256":"176851d91c89debdd7989f9e8d19e473b79e09af8c4cb6a74f7bf7b8cdf7e55a","size":31821188},"GRIP.BIN":{"sha256":"af08088289f1d5272e85c066a78f0ca263c6bba137e35791cfac11a96a2b79da","size":1096},"PAINT.BIN":{"sha256":"4f93698a8357e5605dc0c4c4460842833f503d81b25c5059a1710abd8d7b7474","size":32},"PERFORMANCE.BIN":{"sha256":"a7d33579b17de01751d311f0b6e3e35ebb48d0deaa6f5da2bd0e85fb9eddf8cc","size":344},"PHYSICS.BIN":{"sha256":"90a7dfcd6832bd149d945587e22f5c6c87b315be6ca3e80f58ef43a6106dc042","size":36},"SOLIDMAP.BIN":{"sha256":"fecf6712465dd21dfbcfdb41adf825e4f15a872c2871822cb8e06d9bcc4a42ad","size":8600},"TEXTURES.BIN":{"sha256":"130f958a3932f42c42a5dd13b8c8f961b503b8b22a29890ece199b9e0b56b36e","size":894620},"WHEELFIT.BIN":{"sha256":"b03e5a0b5b8d80548926363400de7c7f91f1a5acda157c8b2ba93c12a0f5eba9","size":380}},"slot":0},"x360":{"converter":{"policy":"ca631bf1c7b47b9ce71e765790f734e290efa42e327801f00f6a82f6e7288b3a","revision":2},"outputs":{"AUDIO.BIN":{"sha256":"09f8cfc744202d6af67aff6b49f5240341f0d94a3debe0ae8ed558f53d0f14df","size":1087690},"COLLISION.BIN":{"sha256":"3c7c590819521ec3b8d00123ea59cc685d2848a2e4e063eee278f40b710707f4","size":804},"GEOMETRY.BIN":{"sha256":"8fc2ae2f49fce608fb39b3c012505115317ae0ff549f1af26f875ac5249f5e02","size":24033149},"GRIP.BIN":{"sha256":"af08088289f1d5272e85c066a78f0ca263c6bba137e35791cfac11a96a2b79da","size":1096},"PAINT.BIN":{"sha256":"4f93698a8357e5605dc0c4c4460842833f503d81b25c5059a1710abd8d7b7474","size":32},"PERFORMANCE.BIN":{"sha256":"a7d33579b17de01751d311f0b6e3e35ebb48d0deaa6f5da2bd0e85fb9eddf8cc","size":344},"PHYSICS.BIN":{"sha256":"90a7dfcd6832bd149d945587e22f5c6c87b315be6ca3e80f58ef43a6106dc042","size":36},"SOLIDMAP.BIN":{"sha256":"fecf6712465dd21dfbcfdb41adf825e4f15a872c2871822cb8e06d9bcc4a42ad","size":8600},"TEXTURES.BIN":{"sha256":"2bd3ebccf9d75de9e773b140297ca7283fe1f1a1345ae08ed308ddda659f0e39","size":931484},"WHEELFIT.BIN":{"sha256":"b03e5a0b5b8d80548926363400de7c7f91f1a5acda157c8b2ba93c12a0f5eba9","size":380}},"slot":0}}\n'
+MEASURED_OUTPUTS_SHA256 = 'fb67eeadea22d8521facba99d0f9b53b59a0cc9b9316223913c3ab29f540522d'
+PROSTREET_OUTPUTS = (217, '3129576a23f5281d144ac75c1bd46520b005994495b312f4b1a5f5c96a6ff8f4')
 FORBIDDEN = (
     'tools_snapshot/carbon_car.py', 'tools_snapshot/carbon_batch.py',
     'tools_snapshot/private_cars.py', 'tools_snapshot/carbon_namespace.py',
@@ -601,17 +601,19 @@ def refresh_pc_source_variants(policy, previous, refreshed):
 
 
 def generate_prostreet_runtime_pins(root, rows):
-    """Reproduce native v9 car/package identities from measured writer receipts."""
+    """Reproduce native v10 car/package identities from measured writer receipts."""
+    from setup_kit.car_audio_prostreet import UPGRADE_PAIRS
     entries=sorted((r['origin']['folder'].lower(),r['outputs']['AUDIO.BIN']['sha256'])
-                   for r in rows if r['origin']['game']=='prostreet')
-    if len(entries)!=31 or len({name for name,_ in entries})!=31:
-        raise ValueError('incomplete stock player package inventory')
-    table='static const struct { const char *car, *sha; } prostreet_shift_packages[] = {\n'
+                   for r in rows if r['origin']['game']=='prostreet' and
+                   r['origin']['folder'] in UPGRADE_PAIRS)
+    if {name for name,_ in entries} != {car.lower() for car in UPGRADE_PAIRS} or len(entries)!=len(UPGRADE_PAIRS):
+        raise ValueError('incomplete upgrade player package inventory')
+    table='static const struct { const char *car, *sha; } prostreet_upgrade_packages[] = {\n'
     table+=''.join('    {"'+name+'","'+sha+'"},\n' for name,sha in entries)+'};'
     path=root/'runtime/car_audio.c'
-    text,count=re.subn(r'static const struct \{ const char \*car, \*sha; \} prostreet_shift_packages\[\] = \{.*?\n\};',
+    text,count=re.subn(r'static const struct \{ const char \*car, \*sha; \} prostreet_upgrade_packages\[\] = \{.*?\n\};',
                        lambda _:table,path.read_text(),flags=re.S)
-    if count!=1:raise ValueError('native stock player pin table must occur once')
+    if count!=1:raise ValueError('native upgrade player pin table must occur once')
     path.write_text(text)
 
 
@@ -654,14 +656,14 @@ def refresh_converter_pins(pc, x360, mw, prostreet, undercover, uc_x360=None):
         assert cc.slot_compatibility(before) == cc.slot_compatibility(after)
         replacement = dict(contract=cc.contract_hash(after), compatibility=cc.slot_compatibility(after))
         if replacement != variant:
-            variants[index] = dict(variant, legacy=27)
+            variants[index] = dict(variant, legacy=30)
             variants.append(replacement)
     for before, after in zip(car_selection.pc_audio_variants(rows), car_selection.pc_audio_variants(refreshed)):
         variants = policy['slots'][before['slot']]['variants']
         variant = dict(contract=cc.contract_hash(before), compatibility=cc.slot_compatibility(before))
         replacement = dict(contract=cc.contract_hash(after), compatibility=cc.slot_compatibility(after))
         if replacement != variant:
-            variants[variants.index(variant)] = dict(variant, legacy=27)
+            variants[variants.index(variant)] = dict(variant, legacy=30)
             variants.append(replacement)
     for row in x360_donor_rows(refreshed) + undercover_donor_rows(refreshed):
         variants = policy['slots'][row['slot']]['variants']
@@ -669,7 +671,7 @@ def refresh_converter_pins(pc, x360, mw, prostreet, undercover, uc_x360=None):
         if variant not in variants:
             variants.append(variant)
     refresh_pc_source_variants(policy, rows, refreshed)
-    policy['revision'] = max(policy['revision'], 30)
+    policy['revision'] = max(policy['revision'], 33)
     (ROOT / POLICY).write_bytes(cc.encoded(policy))
     generate(ROOT)
     cc.PACKAGED_POLICY_SHA256 = cc.digest(policy)
@@ -1324,25 +1326,47 @@ class CarRelease(unittest.TestCase):
     def test_generated_trust_artifacts(self):
         doc = verify_policy(ROOT)
         self.assertEqual(len(doc['slots']), 90)
-        self.assertEqual(doc['revision'], 31)
+        self.assertEqual(doc['revision'], 33)
 
-    def test_prostreet_stock_player_audio_is_approved(self):
+    def test_pre_failure_log_approvals_are_retained(self):
+        doc = verify_policy(ROOT)
+        entries = sorted((slot['slot'], variant['contract'], variant['compatibility'])
+                         for slot in doc['slots'] for variant in slot['variants'] if variant.get('legacy') == 29)
+        self.assertEqual(len(entries), 103)
+        self.assertEqual(cc.digest(entries), '88cce4d545eec3c3ac7a975a479f41353bac25d321ef229607496a36dfb175d2')
+
+    def test_pre_upgrade_audio_approvals_are_retained(self):
+        doc = verify_policy(ROOT)
+        entries = sorted((slot['slot'], variant['contract'], variant['compatibility'])
+                         for slot in doc['slots'] for variant in slot['variants'] if variant.get('legacy') == 30)
+        self.assertEqual(len(entries), 103)
+        self.assertEqual(cc.digest(entries), '34a60b1a45e8d251752aea4c0a3bb34d8685dd522e70617f3d0053aacd15a908')
+
+    def test_prostreet_player_audio_is_approved(self):
         from setup_kit import car_selection
         rows=[r for r in car_selection.load() if r['origin']['game']=='prostreet']
         self.assertEqual(len(rows),31)
         absent=set()
+        stock_only=set()
         for row in rows:
             names={n for n in row['inputs']['source'] if n.startswith('SOUND/')}
-            self.assertEqual(sum(n.endswith('.TMX') for n in names),2)
+            tracks={n for n in names if n.endswith('.TMX')}
+            self.assertTrue(2 <= len(tracks) <= 4)
+            if len(tracks)==2:
+                stock_only.add(row['origin']['folder'])
             self.assertEqual(sum(n.startswith('SOUND/ENGINE/SWTN_CAR_') and n.endswith('.ABK') for n in names),1)
             gear={n for n in names if n.startswith('SOUND/SHIFTING/') and n.endswith('.ABK')}
             if not gear:
                 absent.add(row['origin']['folder'])
             else:
                 self.assertEqual(len(gear),1)
-            self.assertEqual(len(names),3+len(gear))
+            self.assertEqual(len(names),len(tracks)+1+len(gear))
             self.assertGreater(row['outputs']['AUDIO.BIN']['size'],68)
         self.assertEqual(absent,{'GTO65','MUSTANG03'})
+        self.assertEqual(stock_only,{'DBR9','GTO65','MCLARENF1','VEYRON'})
+        civic=next(r for r in rows if r['origin']['folder']=='CIVICHB')
+        self.assertEqual({n for n in civic['inputs']['source'] if n.endswith('.TMX')},
+            {f'SOUND/ENGINE/CAR_{bank:03d}-{role}.TMX' for bank in (119,3) for role in ('ENGINE','EXHAUST')})
         row=next(r for r in rows if r['origin']['folder']=='VEYRON')
         self.assertEqual({n for n in row['inputs']['source'] if n.startswith('SOUND/')},
             {'SOUND/ENGINE/CAR_106-ENGINE.TMX','SOUND/ENGINE/CAR_126-EXHAUST.TMX',

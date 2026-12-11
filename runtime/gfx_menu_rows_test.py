@@ -1,5 +1,7 @@
 """Offline test: every graphics switch the port added is reachable in the F10 menu (MW and Carbon), with help text.
 
+The quality-bounce startup cases had 6 failed assertions before the fix and 0 after.
+
 Checks (all against production sources):
   1. switches.tsv: every opt/user/private graphics switch either has F10 row = yes with a row whose `.env` names it,
      or is on the env-only allowlist below, each with its reason.
@@ -157,6 +159,7 @@ HARNESS = r'''
 #include <strings.h>
 #include "settings.h"
 #include "roots.h"
+#include "rt_quality.h"
 int diag_on = 0;
 const char *game_dir;
 static char store[64][2][512];
@@ -195,12 +198,19 @@ static void setv(const char *id, int v) { Setting *s = settings_find(id); if (s)
 static const char *const kNew[] = {@@IDS@@};
 static const char *const kDef[] = {@@DEFS@@};
 int main(int argc, char **argv) {
-    (void)argc;
     hw_rt = atoi(argv[1]); hw_path = atoi(argv[2]);
     unsetenv("NFS_DAYNIGHT"); unsetenv("NFS_WORLD_LIGHTING");
     settings_add(&m_aa); settings_add(&m_hdr);
+    if (argc > 3 && strcmp(argv[3], "unset")) app_pref_set("@@RT1@@", argv[3]);
     @@REGISTER@@
     settings_init();
+    if (argc > 3) {
+        const char *e = getenv("NFS_RT_BOUNCE");
+        CHECK(settings_get("@@RT1@@") == atoi(argv[4]));
+        CHECK(!strcmp(e ? e : "unset", argv[5]));
+        printf("failures %d\n", failures);
+        return failures != 0;
+    }
     int n = N(kNew);
     for (int i = 0; i < n; ++i) {
         Setting *s = settings_find(kNew[i]);
@@ -306,7 +316,7 @@ def head_macro(port):
     return re.search(r"#define HEAD\(.*", port).group(0)
 
 
-def build_run(tag, d, game, mutate=None, hw=(1, 1)):
+def build_run(tag, d, game, mutate=None, hw=(1, 1), quality=False):
     port = (RUNTIME / "settings_port.c").read_text()
     st = (RUNTIME / "settings.c").read_text()
     if game == "mw":
@@ -351,11 +361,20 @@ def build_run(tag, d, game, mutate=None, hw=(1, 1)):
     for rt, path in ((hw[0], hw[1]),) if hw else ((0, 0), (1, 1)):
         env = {"PATH": os.environ["PATH"], "HOME": str(d), "NFS_ROOTS": str(d / "roots.txt")}
         (d / "roots.txt").write_text("pc_root=/nonexistent/pc\n")
-        p = subprocess.run([str(exe), str(rt), str(path)], env=env, capture_output=True, text=True)
-        bad = "".join(l + "\n" for l in p.stderr.splitlines() if l.startswith(("FAIL", "  ")))
-        sys.stdout.write(f"[{tag} rt={rt} path={path}] {p.stdout.strip()}\n{bad}")
-        m = re.search(r"failures (\d+)", p.stdout)
-        out.append(int(m.group(1)) if m else 99)
+        cases = [((), {})]
+        if quality:
+            on = "2" if game == "mw" else "1"
+            off = "off" if game == "mw" else "0"
+            probes = "probes" if game == "mw" else "1"
+            mode = {"NFS_RT_QUALITY": "1"}
+            cases = [(("unset", on, "unset"), mode), ((off, "0", "0"), mode),
+                     ((probes, on, "unset"), mode), ((off, "0", "unset"), {})]
+        for args, switches in cases:
+            p = subprocess.run([str(exe), str(rt), str(path), *args], env=env | switches, capture_output=True, text=True)
+            bad = "".join(l + "\n" for l in p.stderr.splitlines() if l.startswith(("FAIL", "  ")))
+            sys.stdout.write(f"[{tag} rt={rt} path={path} {args[:1]}] {p.stdout.strip()}\n{bad}")
+            m = re.search(r"failures (\d+)", p.stdout)
+            out.append(int(m.group(1)) if m else 99)
     return sum(out)
 
 
@@ -381,6 +400,8 @@ def main():
             for hw in ((0, 0), (1, 1)):
                 n = build_run(f"{game}{hw[0]}", d, game, hw=hw)
                 check(n == 0, f"{game} rt={hw[0]}: {n} harness failures")
+            n = build_run(f"{game}-quality", d, game, quality=True)
+            check(n == 0, f"{game} quality: {n} harness failures")
         if "--mutants" in sys.argv:
             def no_klook(src, st):
                 return src, re.sub(r'    \{"graphics\.(rt_|path_trace|daynight_lamps|flare_streaks|traffic_headlights|car_ground|headlight_projection|auto_beam|lamp_reflections|car_locallight)[^\n]*\n', "", st)

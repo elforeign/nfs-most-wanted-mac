@@ -18,4 +18,9 @@ static inline int simrate_launch_setting(void) {
     return value ? (strcmp(value, "0") && strcmp(value, "off")) : simrate_all_setting();
 }
 
+static inline int simrate_steer_setting(void) {
+    const char *value = getenv("NFS_SIMRATE_STEER");
+    return value ? (!strcmp(value, "1") || !strcmp(value, "on")) : simrate_all_setting();
+}
+
 #endif

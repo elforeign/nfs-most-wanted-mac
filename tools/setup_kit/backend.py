@@ -77,10 +77,10 @@ FFMPEG_SHA = "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
 PUBLIC_NAME = "NFS Most Wanted Native"
 PUBLIC_ID = PUBLIC_BUNDLE_ID  # also the 3.x id: the Dock icon carries over. Never local.nfsmw-port.
 PUBLIC_EXEC = "NFSMostWanted"  # never NFSMW: a distinct name, so this app is never mistaken for another build
-PUBLIC_VERSION = "4.14.0"
+PUBLIC_VERSION = "4.14.1"
 # Carbon's app: its names (install.CARBON), its data, Setup state and update folder name, and its own version.
 CARBON_PRODUCT = dict(CARBON, data="Carbon")
-CARBON_VERSION = "1.7.0"
+CARBON_VERSION = "1.7.1"
 CARBON_EXE_SHA256 = "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3"  # NFSC.exe (car_sources.json pin)
 CARBON_RUNNING = re.compile(re.escape(CARBON_PRODUCT["name"]) + r"\.app/Contents/MacOS/")
 CARBON_X360_BYTES = 40_000_000  # the two Xbox archives (38.4 MB), kept whole
@@ -324,15 +324,17 @@ class Events:
                 self.emit("done", app=str(self.installed))
         return True
 
-    def emit(self, ev, **fields):
+    def emit(self, ev, *, log_only=False, **fields):
         obj = dict(ev=ev, **fields)
         line = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
         try:
             self.log.write((line + "\n").encode())
             self.log.flush()
         except OSError:
-            if ev not in ("done", "ready", "cars-result"):
+            if not log_only and ev not in ("done", "ready", "cars-result"):
                 raise
+        if log_only:
+            return
         try:
             if self.enabled:
                 print(line, file=self.stream, flush=True)
@@ -2645,6 +2647,10 @@ def cars_command(args):
         events = Events(args.events, log)
         events.current = 'cars'
         events.emit('stage', id='cars', title='Checking and preparing optional extras')
+
+        def diagnostic(ev, **fields):
+            events.emit(ev, log_only=True, **fields)
+
         try:
             recognition = None
             if carbon:
@@ -2733,8 +2739,9 @@ def cars_command(args):
                 if not specs:
                     result = engine.list_cars()
                 else:
-                    result = engine.reimport(carbon, mw_pc=mw, cars=specs, uc_x360=uc_x360, cancel=cancel, progress=progress) if args.cars_repair else \
-                        engine.import_cars(carbon, mw_pc=mw, cars=specs, uc_x360=uc_x360, cancel=cancel, progress=progress)
+                    prepare = engine.reimport if args.cars_repair else engine.import_cars
+                    result = prepare(carbon, mw_pc=mw, cars=specs, uc_x360=uc_x360,
+                                     cancel=cancel, progress=progress, diagnostic=diagnostic)
             elif operation == 'remove':
                 result = engine.remove(args.cars_remove, cancel=cancel, progress=progress)
             elif operation == 'restore':
@@ -2768,10 +2775,13 @@ def cars_command(args):
             message = str(exc)
             # Qualify the closest release here so wording changes keep converter fingerprints valid.
             prefix = 'Car source not recognised: '
-            if message.startswith(prefix) and (isinstance(exc, car_sources.SourceError) or
-                                               isinstance(exc.__cause__, car_sources.SourceError)):
-                message = (prefix + 'these files match no known Carbon, ProStreet or Undercover copy. Closest: '
-                           + message[len(prefix):])
+            source_error = exc if isinstance(exc, car_sources.SourceError) else exc.__cause__
+            if isinstance(source_error, car_sources.SourceError):
+                for mismatch in source_error.mismatches:
+                    diagnostic('cars-source-mismatch', **mismatch)
+                if message.startswith(prefix):
+                    message = (prefix + 'these files match no known Carbon, ProStreet or Undercover copy. Closest: '
+                               + message[len(prefix):])
             try:
                 log.write(traceback.format_exc().encode())
             except OSError:
