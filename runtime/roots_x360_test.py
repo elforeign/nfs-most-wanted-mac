@@ -178,7 +178,7 @@ const char *game_dir;
 enum { HD_NEW };
 typedef struct { uint32_t hash; char *path; int state; } HdTex;
 static HdTex *hd, *hd_tone, *hd_later;
-static int nhd, nhd_tone, nhd_later, diag_on;
+static int nhd, nhd_world, nhd_tone, nhd_later, diag_on;
 static void diag_event(const char *fmt, ...) { (void)fmt; }
 static const char *later_root(char *out, size_t n) { (void)out; (void)n; return NULL; }
 """

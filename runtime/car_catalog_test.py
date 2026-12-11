@@ -488,6 +488,7 @@ class NativeCatalogTests(unittest.TestCase):
                        cc.PRE_SIBLING_DRIVETRAIN_POLICY_SHA256,
                        cc.PRE_CAR_FAILURE_LOG_POLICY_SHA256,
                        cc.PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256,
+                       cc.PRE_CARBON_X360_ROSTER_POLICY_SHA256,
                        cc.PRE_SOURCE_DIAGNOSTICS_POLICY_SHA256):
             self.rewrite(lambda doc: doc.update(policy_sha256=digest))
             self.good_result()

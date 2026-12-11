@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.14.2
+
+- **Smoother start:** the hitch when the world appears after loading is shorter, and the first frames no longer stall on shader builds.
+- **Grass:** fewer stutters from grass shader builds while driving in free roam on HDR displays.
+- **Setup:** if you import from the Carbon Xbox 360 disc, Setup now offers 25 Carbon cars (was 14).
+
 ## 4.14.1
 
 - **Controllers (GitHub #31):** Xbox-layout pads (Xbox Default) now read LB and R3 again; LB is also Look Back as on the console.

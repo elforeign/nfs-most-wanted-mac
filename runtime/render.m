@@ -958,7 +958,8 @@ void render_init(void) {
 #if NFS_GAME == NFS_GAME_MW
 void f_00662950_orig(Cpu *c);
 void f_00662950(Cpu *c) { // BeginWorldLoad initializes the simulation.
-    if (pipeline_catalogue_ready()) {
+    int x360_world_textures_ready(void);
+    if (pipeline_catalogue_ready() && x360_world_textures_ready()) {
         f_00662950_orig(c);
         return;
     }

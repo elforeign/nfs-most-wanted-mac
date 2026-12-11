@@ -34,7 +34,7 @@ Off/stock: 120,320 equal PCM bytes across four comparisons, plus CPU/controller
 bytes. Eleven targeted serving/export/PCM/GIN/descriptor/profile/lifetime/gain/
 headroom/activity controls must fail. The float headroom fixture retains +1.25
 and -1.5 through the native conversion boundary; the old int16 stage fails 2/2.
-Carbon Xenon renders all 208 declared XMA slots. The cross-car bank control
+Carbon Xenon renders all 272 declared XMA slots. The cross-car bank control
 is rejected with the package pin (1/1) and accepted with it removed (0/1).
 """
 import sys as _inputs_sys
@@ -1210,7 +1210,7 @@ def x360_package_arguments(folder, iso, pc_attributes, pc_resources):
     from setup_kit.x360 import Source
     selections = json.loads((ROOT / 'tools/setup_kit/car_selections.json').read_text())
     roster = [row for row in selections if row['origin']['platform'] == 'x360']
-    assert len(roster) == 14
+    assert len(roster) == 25
     source = Source(iso)
     try:
         logical = car_sources._logical(source, car_sources._physical(source))
@@ -1303,8 +1303,8 @@ def x360_package_arguments(folder, iso, pc_attributes, pc_resources):
                     raise AssertionError('PC bank accepted in Xenon source closure')
     finally:
         source.close()
-    assert (len(banks), sum(banks.values()), len(loop_intros), len(gins)) == (26, 208, 3, 52)
-    assert len(gin_comparisons) == 53 and sum(gin_comparisons.values()) == 52
+    assert (len(banks), sum(banks.values()), len(loop_intros), len(gins)) == (34, 272, 3, 67)
+    assert len(gin_comparisons) == 69 and sum(gin_comparisons.values()) == 67
 
     # Replace one engine bank record, keeping car, version, tier calibration,
     # GIN identities and resource index intact. Recompute both length and checksum.
@@ -1317,8 +1317,8 @@ def x360_package_arguments(folder, iso, pc_attributes, pc_resources):
     swapped[36:68] = hashlib.sha256(swapped[68:]).digest()
     negative = folder / 'wrong-x360-bank.bin'
     negative.write_bytes(swapped)
-    assert layers == 44
-    print('Carbon Xenon plan: 14 cars, 44 layers, 26 banks/208 slots, 3 loop intros and 53 GINs; PC ABK refused')
+    assert layers == 78
+    print('Carbon Xenon plan: 25 cars, 78 layers, 34 banks/272 slots, 3 loop intros and 69 GINs; PC ABK refused')
     return arguments, ['wrong', '997TT', str(negative)], ['wrong-platform', '997TT', str(folder / '997TT.bin')]
 
 

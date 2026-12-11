@@ -1004,6 +1004,7 @@ class CarImporter:
                 dict(sha256=catalog.PRE_SIBLING_DRIVETRAIN_POLICY_SHA256, revision=30),
                 dict(sha256=catalog.PRE_CAR_FAILURE_LOG_POLICY_SHA256, revision=31),
                 dict(sha256=catalog.PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256, revision=32),
+                dict(sha256=catalog.PRE_CARBON_X360_ROSTER_POLICY_SHA256, revision=33),
             )
             _require(retained_policy or identity['approval'] == dict(sha256=policy.sha256,
                 revision=catalog._policy(policy)['revision']), 'cache approval revision is stale')

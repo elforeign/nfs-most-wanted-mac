@@ -4,11 +4,49 @@ GIL ownership, concurrent readers, failures and host timings. No game launch.
 Optional --baseline <old x360_textures.m> must fail the cache/GIL assertions.
 """
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+WORLD_HARNESS = r'''
+#include <stdio.h>
+#include <dispatch/dispatch.h>
+#include "hd_file_cache.h"
+typedef struct { uint32_t hash; const char *path; } HdTex;
+static HdTex texture, *hd = &texture;
+static int nhd_world = 1;
+@COMPARE@
+@VERDICT@
+static HdVerdict stored;
+static void hv_add(const HdVerdict *v) { stored = *v; hv = &stored; nhv = 1; }
+@KEY@
+@DDS@
+@PACK@
+int main(int argc, char **argv) {
+    uint8_t bytes[512];
+    FILE *pack = fopen(argv[1], "rb");
+    if (!pack) return 2;
+    size_t size = fread(bytes, 1, sizeof bytes, pack);
+    fclose(pack);
+    texture = (HdTex){0x12345678, argv[2]};
+    HdScratch scratch = {0};
+    hd_prepare_pack((HdChunk){bytes, size}, bytes, &scratch);
+    for (int i = 0; i < 3; ++i) free(scratch.buf[i]);
+    struct stat stamp;
+    if (stat(texture.path, &stamp)) return 2;
+    HdPcLevel pc = {bytes + size - 8, NULL, 4, 4, 0x31545844};
+    HdVerdict key, hit;
+    int matched = hv_key_level(&key, texture.hash, pc, &stamp) &&
+                  hv_find(&key, &hit) && hit.verdict == 1 && hit.drgb == 0 && hit.da == 0;
+    bytes[size - 8] ^= 0x01;
+    int stale = hv_key_level(&key, texture.hash, pc, &stamp) && hv_find(&key, &hit);
+    while (hd_files) hd_file_remove(&hd_files);
+    printf("world pack verdict: matching=%d changed=%d\n", matched, stale);
+    return !matched || stale;
+}
+'''
 HARNESS = r'''
 #include <stdio.h>
 #include <time.h>
@@ -75,6 +113,19 @@ int main(int argc, char **argv) {
         g=hd_read(b,&n); CHECK(g && hd_file_bytes<=HD_FILE_CACHE_LIMIT); if(g) gfree(g);
         CHECK(pinned && pinned->bytes[123]==(uint8_t)(123*37+7)); hd_file_release(pinned);
         before=reads; g=hd_read(a,&n); CHECK(g && reads>before); if(g) gfree(g); // LRU eviction
+        hd_file_cache_limit(2 * HD_FILE_CACHE_LIMIT);
+        held=0;
+        hd_file_release(hd_file_get(a));
+        hd_file_release(hd_file_get(b));
+        held=1;
+        before=reads;
+        g=hd_read(a,&n); CHECK(g && G[g]==7); if(g) gfree(g);
+        g=hd_read(b,&n); CHECK(g && G[g]==9); if(g) gfree(g);
+        CHECK(reads==before && hd_file_bytes==2*98304);
+        hd_file_cache_limit(HD_FILE_CACHE_LIMIT);
+        CHECK(hd_file_bytes==98304);
+        before=reads; g=hd_read(b,&n); CHECK(g && reads==before); if(g) gfree(g);
+        g=hd_read(a,&n); CHECK(g); if(g) gfree(g);
         fixture(a,98304,11); before=reads; g=hd_read(a,&n);
         CHECK(g && reads>before && G[g]==11); if(g) gfree(g); // same-size rewrite invalidates
         fixture(a,127,0); n=42; CHECK(!hd_read(a,&n) && n==42);
@@ -116,10 +167,65 @@ def run(source, directory, limit, args, expected=0):
         print('old implementation: cache/GIL assertions rejected as expected')
 
 
+def world_pack_check(source, directory):
+    """The aligned PC level reuses the staged verdict, while a changed level misses."""
+    def chunk(kind, data):
+        return struct.pack('<II', kind, len(data)) + data
+
+    def excerpt(start, end):
+        return source[source.index(start):source.index(end, source.index(start))]
+
+    dxt1 = 0x31545844
+    level = struct.pack('<HHI', 0xf800, 0, 0)
+    info, platform = bytearray(124), bytearray(32)
+    struct.pack_into('<I', info, 0x24, 0x12345678)
+    struct.pack_into('<I', info, 0x38, len(level))
+    struct.pack_into('<HH', info, 0x44, 4, 4)
+    struct.pack_into('<I', platform, 0x14, dxt1)
+    header = chunk(0xb3310000, chunk(0x33310001, struct.pack('<I', 5)) +
+                   chunk(0x33310004, info) + chunk(0x33310005, platform))
+    padding = bytes([0x11]) * (-(len(header) + 16) & 127)
+    pack = directory / 'world.pack'
+    pack.write_bytes(header + chunk(0xb3320000, chunk(0x33320002, padding + level)))
+    words = [0] * 32
+    words[0], words[1], words[3], words[4], words[7] = 0x20534444, 124, 4, 4, 1
+    words[19:22] = 32, 4, dxt1
+    dds = directory / 'world.dds'
+    dds.write_bytes(struct.pack('<32I', *words) + level)
+
+    harness = WORLD_HARNESS
+    for marker, implementation in {
+        'COMPARE': excerpt('static void rgb565(', '// Diag: <dir>/hd_compare/') +
+                   excerpt('typedef struct {\n    uint8_t *buf[3];', 'static HdPcLevel hd_pc_level('),
+        'VERDICT': excerpt('typedef struct { uint32_t hash; uint64_t xsize;', 'static void hv_write('),
+        'KEY': excerpt('static size_t hd_pc_level_size(', '// The key of ti') +
+               excerpt('static int hv_find(', 'void f_006DDD90_orig('),
+        'DDS': excerpt('static int hd_compressed_layout(', '// Obj owns each appended allocation'),
+        'PACK': excerpt('typedef struct { const uint8_t *data; size_t size; } HdChunk;',
+                        'static void hd_prepare_section('),
+    }.items():
+        harness = harness.replace('@' + marker + '@', implementation)
+    code, binary = directory / 'world_test.c', directory / 'world_test'
+    misaligned = harness.replace('size_t pad = (-(size_t)(pixels.data - section)) & 127;', 'size_t pad = 0;')
+    assert misaligned != harness
+    # Real parser matching=1, changed=0. Ignoring pixel alignment matching=0, changed=0.
+    for variant, expected in ((harness, 0), (misaligned, 1)):
+        code.write_text(variant)
+        build = subprocess.run(['clang', '-std=c11', '-D_DARWIN_C_SOURCE', '-fblocks', '-O2',
+                                '-fsanitize=address,undefined', '-I', str(ROOT / 'runtime'),
+                                str(code), '-o', str(binary)], capture_output=True, text=True)
+        assert build.returncode == 0, build.stderr
+        result = subprocess.run([str(binary), str(pack), str(dds)], capture_output=True, text=True)
+        print(result.stdout, end='')
+        assert result.returncode == expected, result.stderr
+        assert f'matching={1 - expected} changed=0' in result.stdout, result.stdout + result.stderr
+
+
 def main():
     source = (ROOT / 'runtime/x360_textures.m').read_text()
     with tempfile.TemporaryDirectory(prefix='nfsmw-hd-read-') as directory:
         run(source, directory, 128 << 10, [directory])
+        world_pack_check(source, Path(directory))
         files = sorted((ROOT.parent / 'x360/hd_textures_mips_alpha').glob('*.dds'))[:64]
         # Absent-DDS proof: old assertion exits 1; synthetic checks + SKIP exit 3.
         if not files:

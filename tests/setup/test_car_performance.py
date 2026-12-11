@@ -188,7 +188,7 @@ def main():
     mw = FitAttributes(donor.read_bytes())
     variants = [r for r in json.loads((ROOT / 'tools/setup_kit/car_selections.json').read_bytes())
                 if r['origin']['game'] == 'carbon']
-    assert len(variants) == 44 and sum(r['origin']['platform'] == 'x360' for r in variants) == 14
+    assert len(variants) == 55 and sum(r['origin']['platform'] == 'x360' for r in variants) == 25
 
     with tempfile.TemporaryDirectory(prefix='car-performance-') as td:
         work = Path(td)

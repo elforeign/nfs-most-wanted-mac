@@ -1047,6 +1047,31 @@ static void prewarm_car_contact(dispatch_queue_t queue) {
     }});
 }
 
+// HDR draws the scene into a float attachment with the same side-buffer state.
+// Warm its startup AA count so switching the attachment does not rebuild the
+// world catalogue during the drive.
+static void prewarm_float_scene_recipes(dispatch_queue_t __strong queues[4], NSMutableSet<NSData *> *scheduled) {
+    if (!float_scene_on) return;
+    NSArray<NSData *> *base=scheduled.allObjects;
+    for (size_t i=0; i<base.count; ++i) {
+        PipelineRecipe r;
+        [base[i] getBytes:&r length:sizeof r];
+        if (!r.gbuffer || r.samples != scene_sample_count || r.color != MTLPixelFormatBGRA8Unorm ||
+            r.depth != MTLPixelFormatDepth32Float_Stencil8) continue;
+        r.color=MTLPixelFormatRGBA16Float;
+        dispatch_queue_t queue=queues[i%4];
+        prewarm_recipe(queue,scheduled,r,i);
+        // The world program used for grass also draws a multiplicative pass.
+        if (r.gbuffer == GBUFFER_PRESERVE && r.blend && r.vertex == grass_beam_pairs[0].vertex &&
+            r.fragment == grass_beam_pairs[0].fragment && r.srcRGB == MTLBlendFactorSourceAlpha &&
+            r.dstRGB == MTLBlendFactorOne) {
+            r.srcRGB=r.srcAlpha=MTLBlendFactorZero;
+            r.dstRGB=r.dstAlpha=MTLBlendFactorOneMinusSourceColor;
+            prewarm_recipe(queue,scheduled,r,i);
+        }
+    }
+}
+
 // The draw state supplies the alpha test dynamically, so the PSO key alone
 // cannot distinguish alpha-tested and opaque uses of the same shader.
 static int alpha_cutout_recipe(const PipelineRecipe *r) {
@@ -1094,6 +1119,8 @@ static void prewarm_setting_recipes(dispatch_queue_t __strong queues[4], NSMutab
     const int chrome=materials == 2 || materials == 3;
     const int film=settings_get("graphics.road_film") > 0;
     const int x360_particles=settings_get("graphics.particles") == 3;
+    const uint32_t night_chrome=MAT_VARIANT_REAL_CHROME | HL_RECEIVER;
+    const int float_night_chrome=chrome && float_scene_on && headlights_night_enabled();
     if (!a2c && !chrome && !film && !x360_particles) return;
 
     // Walk the unique resolved descriptors, including the derived side-buffer shells.
@@ -1109,8 +1136,11 @@ static void prewarm_setting_recipes(dispatch_queue_t __strong queues[4], NSMutab
             cutout.a2c=1;
             prewarm_recipe(queue,scheduled,cutout,i);
         }
-        if (chrome && !r.blend)
+        if (chrome && !r.blend) {
             prewarm_material_recipe(queue,scheduled,r,i,MAT_VARIANT_REAL_CHROME,MAT_VARIANT_REAL_CHROME,a2c);
+            if (float_night_chrome && r.gbuffer && r.color == MTLPixelFormatRGBA16Float)
+                prewarm_material_recipe(queue,scheduled,r,i,night_chrome,night_chrome,a2c);
+        }
         if (film && !r.blend) {
             prewarm_material_recipe(queue,scheduled,r,i,0,MAT_VARIANT_ROAD_FILM,a2c);
             prewarm_material_recipe(queue,scheduled,r,i,MAT_VARIANT_RAIN_COVER,MAT_VARIANT_RAIN_COVER_FILM,a2c);
@@ -1163,6 +1193,7 @@ void pipeline_prewarm(dispatch_queue_t __strong queues[4], NSUInteger scene_samp
             prewarm_grass_shells(queues, scheduled, HL_RECEIVER);
         }
     }
+    prewarm_float_scene_recipes(queues,scheduled);
     prewarm_setting_recipes(queues,scheduled);
     if (diag_on) {
         diag_event("pipeline_prewarm: catalogue_scheduled=%lu",(unsigned long)scheduled.count);

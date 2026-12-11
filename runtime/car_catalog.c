@@ -57,6 +57,7 @@
 #define PRE_SIBLING_DRIVETRAIN_POLICY_SHA256 "4ce04b715bd08374278c3079a2967d87cdaf0374502acd1893b81078e2503157"
 #define PRE_CAR_FAILURE_LOG_POLICY_SHA256 "1c8fd7aa27aaf9e479fa14a51e7a421c24cb41dc6c72579d08dec99fc823d11f"
 #define PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256 "bdd4136dbc6c7dac68921a104908232765b095fd1c2789f10498cd2ac8154822"
+#define PRE_CARBON_X360_ROSTER_POLICY_SHA256 "3e4006bcd978cf5de07e0eb47002d6be62ec21447314319fd0eba0aff2bda1a9"
 #define LEGACY_POLICY_SHA256 "cf1965a6ad93a2da2ea28001f29e298912c1d61c3883d6842231f98162918a9c"
 #define RELEASE_471_POLICY_SHA256 "6abf1306f3b5a1f2595604df25ab1539c6a0d0ecf0469aedcd7f6aada1b299c2"
 #define PRE_471_RESTORE_POLICY_SHA256 "d2300c9bcb690e5b223bda581134ae842c97d37b4182274d7d46878c29c6d5e0"
@@ -375,7 +376,7 @@ static int policy_load(Json *p, int slots[CAR_CATALOG_SLOTS], char digest[65]) {
             uint64_t legacy;
             NEED((FIELDS(p,v,"contract","compatibility") ||
                   (FIELDS(p,v,"contract","compatibility","legacy") &&
-                   !number(p,field(p,v,"legacy"),30,&legacy) && legacy)) &&
+                   !number(p,field(p,v,"legacy"),31,&legacy) && legacy)) &&
                  !hash_field(p,v,"contract",contracts[used]) &&
                  !hash_field(p,v,"compatibility",c),"invalid approval variant");
             for (unsigned k=0;k<used;++k) NEED(strcmp(contracts[k],contracts[used]),"duplicate approval variant");
@@ -857,6 +858,7 @@ static int load(const char *root) {
          strcmp(claimed,PRE_SIBLING_DRIVETRAIN_POLICY_SHA256) &&
          strcmp(claimed,PRE_CAR_FAILURE_LOG_POLICY_SHA256) &&
          strcmp(claimed,PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256) &&
+         strcmp(claimed,PRE_CARBON_X360_ROSTER_POLICY_SHA256) &&
          strcmp(claimed,PRE_SOURCE_DIAGNOSTICS_POLICY_SHA256) && strcmp(claimed,PRE_UC_BRAKE_POLICY_SHA256))) {
         bad("catalog schema or packaged approval policy mismatch"); goto done;
     }

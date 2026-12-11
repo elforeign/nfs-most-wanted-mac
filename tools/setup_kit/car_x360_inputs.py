@@ -601,6 +601,25 @@ def resolve(source, car, donor=None, *, recognition=None):
         extra = array_entries(cc.unpack_file(read.snapshot_dependency('GLOBAL/INGAMEA.BUN')))
         for hs in absent & extra.keys():
             array[hs] = extra[hs]
+    # These two distant body draws carry the same unresolved hash and texture
+    # slots as PC, where their material labels select the existing fallbacks.
+    # The Xbox 360 solids omit those labels.
+    for hs, solid, name in ((0xC155F278, 'ROADRUNNER_KIT00_BODY_E', 'GRILL_02'),
+                            (0x615D8CE0, 'ZONDA_KIT00_BODY_E', 'WINDOW_FRONT')):
+        if hs not in absent or hs in extra:
+            continue
+        users = {m['name'] for m in models.values() if hs in m['textures']}
+        if users != {solid}:
+            continue
+        target = cc.name_hash(name)
+        aliases[hs] = target, name
+        static.remove(hs)
+        if name in names:
+            runtime[target] = name
+        elif target not in textures:
+            static.add(target)
+            if target in extra:
+                array.setdefault(target, extra[target])
     shared = {}
     for hs in sorted(static):
         if hs in shared_blobs:

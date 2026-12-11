@@ -1,9 +1,9 @@
 """Check driven axles in every approved PERFORMANCE.BIN variant.
 
 Retail sibling copy: 1/8 matches (exit 1). Stock drivetrain overrides: 8/8.
-Approved catalog: 89/89 axle matches and output hashes.
-With the original GTI and Eclipse GT splits, 86/89 match: the two R32
-variants and the Eclipse go FWD.
+Approved catalog: 100/100 axle matches and output hashes.
+With the original GTI and Eclipse GT splits, 96/100 match. Both R32 and
+both Eclipse variants go FWD.
 """
 from contextlib import closing
 import hashlib
@@ -175,8 +175,8 @@ def main():
            if car not in ('R32', 'ECLIPSE')}
     with patch.object(car_performance, 'DRIVETRAINS', old):
         broken = catalog_axles(rows, mw, native, vaults, verify_output=False)
-    assert broken == {('carbon', 'pc', 'R32'): 'FWD', ('carbon', 'x360', 'R32'): 'FWD',
-                      ('carbon', 'pc', 'ECLIPSE'): 'FWD'}, broken
+    assert broken == {('carbon', platform, car): 'FWD'
+                      for platform in ('pc', 'x360') for car in ('R32', 'ECLIPSE')}, broken
     print(f'Old FWD control: {len(broken)}/{len(rows)} rejected')
     return 0
 

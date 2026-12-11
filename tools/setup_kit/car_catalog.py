@@ -28,7 +28,7 @@ MAX_JSON = 4 << 20
 MAX_FILE = 2 << 30
 # Filled by the release's approval step, together with the runtime trust root.
 # A digest supplied in a local catalog or beside a policy is never a trust root.
-PACKAGED_POLICY_SHA256 = '3e4006bcd978cf5de07e0eb47002d6be62ec21447314319fd0eba0aff2bda1a9'
+PACKAGED_POLICY_SHA256 = 'ec6c6f3b4fd050afda0a0a2e257bcedaca2da187038ed4258ab9899c499d4874'
 PRE_UC_BRAKE_POLICY_SHA256 = '60e2c4e98ddde754f406637816b056c1412a11273d2134c0869c04375add910b'
 PRE_UC_BRAKE_POLICY_REVISION = 26
 PRE_SOURCE_DIAGNOSTICS_POLICY_SHA256 = 'cda222e5d47ff08ddf77660684f73a9e04ffd09d0bddb9ec249ba33d65c4e8a5'
@@ -68,6 +68,7 @@ PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256 = 'b1dfbdeb6e02fbb240ffadf1d6d49e6
 PRE_SIBLING_DRIVETRAIN_POLICY_SHA256 = '4ce04b715bd08374278c3079a2967d87cdaf0374502acd1893b81078e2503157'
 PRE_CAR_FAILURE_LOG_POLICY_SHA256 = '1c8fd7aa27aaf9e479fa14a51e7a421c24cb41dc6c72579d08dec99fc823d11f'
 PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256 = 'bdd4136dbc6c7dac68921a104908232765b095fd1c2789f10498cd2ac8154822'
+PRE_CARBON_X360_ROSTER_POLICY_SHA256 = '3e4006bcd978cf5de07e0eb47002d6be62ec21447314319fd0eba0aff2bda1a9'
 POLICY_PATH = Path(__file__).with_name('car_approvals.json')
 _HEX = re.compile(r'[0-9a-f]{64}\Z')
 _TOKEN = re.compile(r'[A-Z0-9_]{1,31}\Z')
@@ -410,8 +411,8 @@ def _unique(pairs):
     return result
 
 
-def _decode(data):
-    _require(len(data) <= MAX_JSON, 'JSON exceeds limit')
+def _decode(data, *, limit=MAX_JSON):
+    _require(len(data) <= limit, 'JSON exceeds limit')
     try:
         value = json.loads(data, object_pairs_hook=_unique,
                            parse_constant=lambda _: (_ for _ in ()).throw(CatalogError('nonfinite JSON')))
@@ -481,7 +482,7 @@ def _policy(policy):
         for variant in row['variants']:
             if type(variant) is dict and 'legacy' in variant:
                 _keys(variant, ('contract', 'compatibility', 'legacy'))
-                _integer(variant['legacy'], 1, 30)
+                _integer(variant['legacy'], 1, 31)
             else:
                 _keys(variant, ('contract', 'compatibility'))
             _hex(variant['contract'])
@@ -622,7 +623,8 @@ def _catalog(doc, policy):
                                      PRE_UC_BRAKE_POLICY_SHA256, PRE_PROSTREET_SWTN_POLICY_SHA256,
                                      PRE_PROSTREET_SHIFT_POLICY_SHA256, PRE_PROSTREET_RETAIL_ATTRIBUTES_POLICY_SHA256,
                                      PRE_SIBLING_DRIVETRAIN_POLICY_SHA256, PRE_CAR_FAILURE_LOG_POLICY_SHA256,
-                                     PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256),
+                                     PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256,
+                                     PRE_CARBON_X360_ROSTER_POLICY_SHA256),
              'catalog policy or compatibility mismatch')
     _require(dict(doc, policy_sha256=policy.sha256) == make_catalog(doc['cars'], policy),
              'catalog policy or compatibility mismatch')

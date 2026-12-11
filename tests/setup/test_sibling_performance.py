@@ -248,7 +248,7 @@ def main(control):
               if row['origin']['folder'] in expected]
     assert {row['origin']['folder'] for row in roster} == expected.keys() == car_performance.SIBLINGS.keys()
     assert {row['origin']['folder'] for row in roster if row['origin']['platform'] == 'x360'} == {
-        '997GT3RS', '997TT', 'CORVETTEZ06', 'R32',
+        '997GT3RS', '997TT', 'CORVETTEZ06', 'ECLIPSE', 'MURCIELAGO640', 'R32',
     }
 
     with tempfile.TemporaryDirectory(prefix='sibling-performance-') as td:

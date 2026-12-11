@@ -12,6 +12,7 @@ from . import car_sources
 METADATA = Path(__file__).with_name('car_selections.json')
 PC_AUDIO = Path(__file__).with_name('car_audio_undercover_pc.json')
 SPEC_FIELDS = ('slot', 'display', 'bindings', 'donors', 'parts')
+MAX_SELECTION_JSON = 8 << 20
 
 
 def validate(rows, policy=None):
@@ -60,8 +61,9 @@ def pc_audio_variants(rows):
 
 
 def load(path=METADATA, *, policy=None):
-    data = Path(path).read_bytes()
-    rows = validate(catalog._decode(data), policy)
+    with Path(path).open('rb') as source:
+        data = source.read(MAX_SELECTION_JSON + 1)
+    rows = validate(catalog._decode(data, limit=MAX_SELECTION_JSON), policy)
     catalog._require(data == catalog.encoded(rows), 'noncanonical car selections')
     return rows
 
@@ -87,5 +89,6 @@ def available_specs(specs, recognition):
 def generate(rows, path=METADATA):
     """Reproduce the payload from measured rows; refuse any unapproved input."""
     data = catalog.encoded(validate(rows))
+    catalog._require(len(data) <= MAX_SELECTION_JSON, 'JSON exceeds limit')
     Path(path).write_bytes(data)
     return data

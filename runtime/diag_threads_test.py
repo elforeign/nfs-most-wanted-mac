@@ -8,6 +8,8 @@
 
 
 
+
+
 """
 from pathlib import Path
 import hashlib
@@ -179,11 +181,11 @@ static const char *log_name(void) { return "test"; }
 void diag_flush(void) {}
 static void dump_ring(FILE *f, int n) { (void)n; fputs("events sentinel\n",f); }
 void sstr_pool_stats(uint32_t *a,uint32_t *b,uint32_t *c,uint32_t *d,uint32_t *e) {
-    if (report_begin) report_begin();
     *a=*b=*c=*d=*e=0;
 }
 static void guest_state(FILE *f, Cpu *c, uint32_t tid) { (void)c; fprintf(f,"guest %u\n",tid); }
 int threads_list(pthread_t *ths, Cpu **cpus, uint32_t *tids, int cap) {
+    if (report_begin) report_begin();
     if(cap<game_thread_count)abort();
     for(int i=0;i<game_thread_count;++i) { ths[i]=game_threads[i]; cpus[i]=NULL; tids[i]=i+1; }
     return game_thread_count;
@@ -227,10 +229,11 @@ static atomic_int notified, steps, guest_released;
 static int diag_on, sign_diag_on, diag_fixed_step, sim_hz, lock_tick;
 static unsigned presents;
 static float timestep[2];
-#define MF32(addr) timestep[(addr) / 4]
+#define MF32(addr) timestep[((addr) / 4) % 2]
 static int sign_diag_active(void) { return 0; }
 static int lockstep_now(void) { return 0; }
-static void f_00661280_orig(Cpu *c) { (void)c; atomic_fetch_add(&steps, 1); }
+static void count_pass(Cpu *c) { (void)c; atomic_fetch_add(&steps, 1); }
+#define f_00661280_orig count_pass
 static uint64_t host_ticks(void) { return 0; }
 static void report_note(const char *fmt, ...) { (void)fmt; }
 static void session_summary(void) {}
@@ -239,6 +242,17 @@ void gil_release(void) {
     if (pthread_mutex_unlock(&guest_lock)) abort();
     atomic_store(&guest_released, 1);
 }
+'''
+
+CARBON_FATAL_PRE = r'''
+#define M32(addr) 0u
+static uint64_t carbon_frames, carbon_one, carbon_zero, carbon_multi;
+static void portmenu_pass(Cpu *c) { (void)c; }
+static int portmenu_hold(void) { return 0; }
+static int postfx_ab_hold(void) { return 0; }
+static int rt_path_hold(void) { return 0; }
+static void carbon_simrate_real_time(void) {}
+void diag_warp_pass(Cpu *c) { (void)c; }
 '''
 
 FATAL_MAIN = r'''
@@ -281,7 +295,7 @@ int main(int argc, char **argv) {
         while (!atomic_load(&notified)) usleep(1000);
     }
     Cpu c = {0};
-    for (int i = 0; i < ATTEMPTS; ++i) f_00661280(&c);
+    for (int i = 0; i < ATTEMPTS; ++i) run_pass(&c);
     if (fatal) for (;;) pause();
     printf("steps=%d\n", atomic_load(&steps));
     return pthread_mutex_unlock(&guest_lock);
@@ -289,19 +303,31 @@ int main(int argc, char **argv) {
 '''
 
 
-def fatal_boundary(tmp, shared, mw):
+def fatal_boundary(tmp, shared, diagnostics, image):
     assert hashlib.sha256(OLD_FATAL.encode()).hexdigest() == OLD_FATAL_SHA
-    pacing = (ROOT / 'runtime/pacing.c').read_text()
+    tmp.mkdir()
     report_m = (ROOT / 'runtime/report.m').read_text()
     fixture = tmp / 'fatal.c'
     binary = tmp / 'fatal'
+    wait = function(diagnostics, 'void diag_wait_for_crash(')
+    crash_handler = function(diagnostics, 'static void crash_signal(')
     source = [PRE, shared, FATAL_PRE, function(report_m, 'void report_auto('),
-              function(mw, 'void diag_report('), function(mw, 'void diag_wait_for_crash('),
-              function(pacing, 'void f_00661280('), FATAL_MAIN]
-    # With the original handler no fatal state is published, so the same boundary stays open.
-    for label, handler, expected in [('original', OLD_FATAL, 32),
-                                      ('fixed', function(mw, 'static void crash_signal('), 0)]:
-        fixture.write_text('\n'.join(source[:-1] + [handler, source[-1]]))
+              function(diagnostics, 'void diag_report('), wait]
+    if image == 'carbon':
+        clock = (ROOT / 'recomp/private_runtime/carbon_picture_clock.c').read_text()
+        boundary = function(clock, 'void carbon_prepare_real_timestep(')
+        source += [CARBON_FATAL_PRE]
+        runner = 'static void run_pass(Cpu *c) { carbon_prepare_real_timestep(c, count_pass); }'
+        control = boundary.replace('    diag_wait_for_crash();\n', '')
+        cases = [('original', control, crash_handler, 32), ('fixed', boundary, crash_handler, 0)]
+    else:
+        pacing = (ROOT / 'runtime/pacing.c').read_text()
+        boundary = function(pacing, 'void f_00661280(')
+        runner = 'static void run_pass(Cpu *c) { f_00661280(c); }'
+        # The original MW handler published no fatal state.
+        cases = [('original', boundary, OLD_FATAL, 32), ('fixed', boundary, crash_handler, 0)]
+    for label, boundary, handler, expected in cases:
+        fixture.write_text('\n'.join(source + [boundary, runner, handler, FATAL_MAIN]))
         build = subprocess.run(['clang', '-O1', '-g', '-fno-omit-frame-pointer', '-I'+str(ROOT / 'runtime'),
                                 str(fixture), str(ROOT / 'runtime/blackbox.c'), '-o', str(binary)],
                                capture_output=True, text=True)
@@ -311,7 +337,7 @@ def fatal_boundary(tmp, shared, mw):
             normal.mkdir()
             run = subprocess.run([str(binary), str(normal), 'normal'], capture_output=True, text=True, timeout=12)
             assert run.returncode == 0 and run.stdout.strip() == 'steps=32' and not list(normal.iterdir()), run
-            print(f'normal boundary: {run.stdout.strip()}')
+            print(f'{image} normal boundary: {run.stdout.strip()}')
         out = tmp / ('fatal-' + label)
         out.mkdir()
         run = subprocess.run([str(binary), str(out), 'fatal'], capture_output=True, text=True, timeout=12)
@@ -325,7 +351,7 @@ def fatal_boundary(tmp, shared, mw):
         assert 'main' in target
         complete = (out / 'complete.txt').read_text()
         result = complete.splitlines()[1].split(' attachment=')[0]
-        print(f'{label} fatal boundary: {result} report_complete=1 exit={run.returncode}')
+        print(f'{image} {label} fatal boundary: {result} report_complete=1 exit={run.returncode}')
         assert complete == f'{why}\nsteps={expected} lock_available={int(not expected)} attachment={crash}\n', complete
 
 
@@ -337,11 +363,13 @@ def main():
     for source in (private, mw):
         assert '#include "diag_threads.h"' in source
     init = function(private, 'void diag_init(')
+    assert init.index('signal(SIGSEGV, crash_signal);') < init.index('if (!diag_dir) return;')
     assert init.index('if (!diag_dir) return;') < init.index('pthread_create(')
     with tempfile.TemporaryDirectory(prefix='diag-threads-') as tmp:
         tmp = Path(tmp)
         event_rings(tmp, mw)
-        fatal_boundary(tmp, shared, mw)
+        for name, diagnostics in [('carbon', private), ('mw', mw)]:
+            fatal_boundary(tmp / ('boundary-' + name), shared, diagnostics, name)
         for name, source in [('carbon', private), ('mw', mw), ('original', None)]:
             report = function(source, 'void diag_report(') if source else OLD
             fixture = tmp / 'fixture.c'

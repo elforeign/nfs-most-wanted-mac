@@ -680,7 +680,7 @@ func backendArguments(mode: RunMode, pc: URL, x360: URL?, dest: URL, work: URL, 
 }
 
 // Generated from the policy-validated metadata by test_car_release.py --generate-selections.
-let carSelectionsSHA256 = "e0def07586577bb061954a0d8dd734b7374af6e8e5a61e111c69b3a7fc593d35"
+let carSelectionsSHA256 = "32ba8f4525d0e9c65f967673ac6379e2c4e784d5dbb8d68e3a8c137b818c4377"
 let carGameNames = ["carbon": "Carbon", "prostreet": "ProStreet", "undercover": "Undercover"]
 
 func carSourceName(_ game: String, _ platform: String) -> String {

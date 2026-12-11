@@ -41,9 +41,11 @@ X360 MUSTANGSHLBYN refuses source parity: KIT00_REAR_WINDOW_T0_A UV error
 Carbon PC roster regression: 0/14 new permanent identities on the old
 package (16 PC selections), 14/14 on the expanded package (30 PC selections).
 The 112 promoted output hashes match the approved local install.
-Packaged selection metadata: 44/44 reviewed rows (PC 30, X360 14); edited
+Packaged selection metadata: 100/100 reviewed rows (PC 75, X360 25); edited
 display/source/slot/parts/output and omitted/extra rows: 7 FAIL refusals,
 original canonical metadata: PASS. Generator reproduces identical bytes.
+Carbon Xbox 360 roster: 0/11 new choices before, 11/11 after.
+The 11 disc contracts refuse 559 changed input pins and 110 changed output pins.
 Exported metadata edit: --verify-policy FAIL exit 1; original PASS exit 0.
 Current converter inventories: original rows match 0/19 measured inventories
 (FAIL: 19 missing GRIP.BIN); regenerated rows match and approve 19/19 (PASS).
@@ -96,8 +98,8 @@ LOCK = 'tools/installer/deps.lock.json'
 SETUP_PYTHON = 'build/installer/dmg/NFS Most Wanted Native Setup.app/Contents/Resources/python/bin/python3'
 PIN =re.compile(r'^PACKAGED_POLICY_SHA256 = .*$', re.M)
 # Generated from actual PC/X360 conversions by --refresh-converter-pins.
-MEASURED_OUTPUTS = '{"pc":{"converter":{"policy":"b7c029bd4a2cde615455ceb3614930fdc9f1942a0b048cb799c1210c0c2bd3dc","revision":2},"outputs":{"AUDIO.BIN":{"sha256":"fbe66eb609a07e9c7ee3519ee42433ec8e7ce50b77e4d0c51f25e811ad04c5cb","size":4028804},"COLLISION.BIN":{"sha256":"3c7c590819521ec3b8d00123ea59cc685d2848a2e4e063eee278f40b710707f4","size":804},"GEOMETRY.BIN":{"sha256":"176851d91c89debdd7989f9e8d19e473b79e09af8c4cb6a74f7bf7b8cdf7e55a","size":31821188},"GRIP.BIN":{"sha256":"af08088289f1d5272e85c066a78f0ca263c6bba137e35791cfac11a96a2b79da","size":1096},"PAINT.BIN":{"sha256":"4f93698a8357e5605dc0c4c4460842833f503d81b25c5059a1710abd8d7b7474","size":32},"PERFORMANCE.BIN":{"sha256":"a7d33579b17de01751d311f0b6e3e35ebb48d0deaa6f5da2bd0e85fb9eddf8cc","size":344},"PHYSICS.BIN":{"sha256":"90a7dfcd6832bd149d945587e22f5c6c87b315be6ca3e80f58ef43a6106dc042","size":36},"SOLIDMAP.BIN":{"sha256":"fecf6712465dd21dfbcfdb41adf825e4f15a872c2871822cb8e06d9bcc4a42ad","size":8600},"TEXTURES.BIN":{"sha256":"130f958a3932f42c42a5dd13b8c8f961b503b8b22a29890ece199b9e0b56b36e","size":894620},"WHEELFIT.BIN":{"sha256":"b03e5a0b5b8d80548926363400de7c7f91f1a5acda157c8b2ba93c12a0f5eba9","size":380}},"slot":0},"x360":{"converter":{"policy":"ca631bf1c7b47b9ce71e765790f734e290efa42e327801f00f6a82f6e7288b3a","revision":2},"outputs":{"AUDIO.BIN":{"sha256":"09f8cfc744202d6af67aff6b49f5240341f0d94a3debe0ae8ed558f53d0f14df","size":1087690},"COLLISION.BIN":{"sha256":"3c7c590819521ec3b8d00123ea59cc685d2848a2e4e063eee278f40b710707f4","size":804},"GEOMETRY.BIN":{"sha256":"8fc2ae2f49fce608fb39b3c012505115317ae0ff549f1af26f875ac5249f5e02","size":24033149},"GRIP.BIN":{"sha256":"af08088289f1d5272e85c066a78f0ca263c6bba137e35791cfac11a96a2b79da","size":1096},"PAINT.BIN":{"sha256":"4f93698a8357e5605dc0c4c4460842833f503d81b25c5059a1710abd8d7b7474","size":32},"PERFORMANCE.BIN":{"sha256":"a7d33579b17de01751d311f0b6e3e35ebb48d0deaa6f5da2bd0e85fb9eddf8cc","size":344},"PHYSICS.BIN":{"sha256":"90a7dfcd6832bd149d945587e22f5c6c87b315be6ca3e80f58ef43a6106dc042","size":36},"SOLIDMAP.BIN":{"sha256":"fecf6712465dd21dfbcfdb41adf825e4f15a872c2871822cb8e06d9bcc4a42ad","size":8600},"TEXTURES.BIN":{"sha256":"2bd3ebccf9d75de9e773b140297ca7283fe1f1a1345ae08ed308ddda659f0e39","size":931484},"WHEELFIT.BIN":{"sha256":"b03e5a0b5b8d80548926363400de7c7f91f1a5acda157c8b2ba93c12a0f5eba9","size":380}},"slot":0}}\n'
-MEASURED_OUTPUTS_SHA256 = 'fb67eeadea22d8521facba99d0f9b53b59a0cc9b9316223913c3ab29f540522d'
+MEASURED_OUTPUTS = '{"pc":{"converter":{"policy":"b7c029bd4a2cde615455ceb3614930fdc9f1942a0b048cb799c1210c0c2bd3dc","revision":2},"outputs":{"AUDIO.BIN":{"sha256":"fbe66eb609a07e9c7ee3519ee42433ec8e7ce50b77e4d0c51f25e811ad04c5cb","size":4028804},"COLLISION.BIN":{"sha256":"3c7c590819521ec3b8d00123ea59cc685d2848a2e4e063eee278f40b710707f4","size":804},"GEOMETRY.BIN":{"sha256":"176851d91c89debdd7989f9e8d19e473b79e09af8c4cb6a74f7bf7b8cdf7e55a","size":31821188},"GRIP.BIN":{"sha256":"af08088289f1d5272e85c066a78f0ca263c6bba137e35791cfac11a96a2b79da","size":1096},"PAINT.BIN":{"sha256":"4f93698a8357e5605dc0c4c4460842833f503d81b25c5059a1710abd8d7b7474","size":32},"PERFORMANCE.BIN":{"sha256":"a7d33579b17de01751d311f0b6e3e35ebb48d0deaa6f5da2bd0e85fb9eddf8cc","size":344},"PHYSICS.BIN":{"sha256":"90a7dfcd6832bd149d945587e22f5c6c87b315be6ca3e80f58ef43a6106dc042","size":36},"SOLIDMAP.BIN":{"sha256":"fecf6712465dd21dfbcfdb41adf825e4f15a872c2871822cb8e06d9bcc4a42ad","size":8600},"TEXTURES.BIN":{"sha256":"130f958a3932f42c42a5dd13b8c8f961b503b8b22a29890ece199b9e0b56b36e","size":894620},"WHEELFIT.BIN":{"sha256":"b03e5a0b5b8d80548926363400de7c7f91f1a5acda157c8b2ba93c12a0f5eba9","size":380}},"slot":0},"x360":{"converter":{"policy":"fba389b4c02df3a2caa8a30b832aaa257fd9aed25f1b3ba057a15dff812597e1","revision":2},"outputs":{"AUDIO.BIN":{"sha256":"09f8cfc744202d6af67aff6b49f5240341f0d94a3debe0ae8ed558f53d0f14df","size":1087690},"COLLISION.BIN":{"sha256":"3c7c590819521ec3b8d00123ea59cc685d2848a2e4e063eee278f40b710707f4","size":804},"GEOMETRY.BIN":{"sha256":"8fc2ae2f49fce608fb39b3c012505115317ae0ff549f1af26f875ac5249f5e02","size":24033149},"GRIP.BIN":{"sha256":"af08088289f1d5272e85c066a78f0ca263c6bba137e35791cfac11a96a2b79da","size":1096},"PAINT.BIN":{"sha256":"4f93698a8357e5605dc0c4c4460842833f503d81b25c5059a1710abd8d7b7474","size":32},"PERFORMANCE.BIN":{"sha256":"a7d33579b17de01751d311f0b6e3e35ebb48d0deaa6f5da2bd0e85fb9eddf8cc","size":344},"PHYSICS.BIN":{"sha256":"90a7dfcd6832bd149d945587e22f5c6c87b315be6ca3e80f58ef43a6106dc042","size":36},"SOLIDMAP.BIN":{"sha256":"fecf6712465dd21dfbcfdb41adf825e4f15a872c2871822cb8e06d9bcc4a42ad","size":8600},"TEXTURES.BIN":{"sha256":"2bd3ebccf9d75de9e773b140297ca7283fe1f1a1345ae08ed308ddda659f0e39","size":931484},"WHEELFIT.BIN":{"sha256":"b03e5a0b5b8d80548926363400de7c7f91f1a5acda157c8b2ba93c12a0f5eba9","size":380}},"slot":0}}\n'
+MEASURED_OUTPUTS_SHA256 = 'c69cace77d974933a319ff13a5f7c574e82d7f73b0edbc69749523671c6c0722'
 PROSTREET_OUTPUTS = (217, '3129576a23f5281d144ac75c1bd46520b005994495b312f4b1a5f5c96a6ff8f4')
 FORBIDDEN = (
     'tools_snapshot/carbon_car.py', 'tools_snapshot/carbon_batch.py',
@@ -126,6 +128,8 @@ CARBON_PC_PROMOTIONS = {
     'LANCEREVO9': 103, 'MURCIELAGO640': 106, 'MUSTANGSHLBYO': 108,
     'ROADRUNNER': 111, 'SKYLINE': 112, 'ZONDA': 113,
 }
+CARBON_X360_PROMOTIONS = frozenset(('CHARGER06', 'CHARGER69', 'CHEVELLE', 'COROLLA',
+    'CUDA', 'ECLIPSE', 'MURCIELAGO640', 'MUSTANGSHLBYO', 'ROADRUNNER', 'SKYLINE', 'ZONDA'))
 
 
 def derive_addition_specs(pc, mw, additions=None):
@@ -327,6 +331,7 @@ def review_additions(pc, x360, mw, work):
     previous = [row for row in car_selection.load() if row['origin']['game'] == 'carbon']
     refreshed = refreshed_converter_rows(previous)
     specs = {(row['origin']['platform'], row['origin']['folder']): row for row in refreshed}
+    parity_cars = {row[1] for row in ADDITIONS} | CARBON_X360_PROMOTIONS
     contracts, refusals = [], []
     for platform, source in (('pc', pc), ('x360', x360)):
         for before in previous:
@@ -339,7 +344,7 @@ def review_additions(pc, x360, mw, work):
                 # These additions were admitted by strict PC/X360 source
                 # parity. Earlier contracts retain their separately reviewed
                 # platform models; their exact source pins must stay unchanged.
-                if platform == 'x360' and spec['folder'] in {row[1] for row in ADDITIONS}:
+                if platform == 'x360' and spec['folder'] in parity_cars:
                     with closing(Source(source)) as reader:
                         logical = car_sources._logical(reader, car_sources._physical(reader))
                         compare_car(spec['folder'], pc / 'CARS', reader, logical)
@@ -1096,7 +1101,7 @@ class CarRelease(unittest.TestCase):
         rows = car_selection.load()
         counts = Counter((r['origin']['game'], r['origin']['platform']) for r in rows)
         self.assertEqual(len({r['slot'] for r in rows}), 75)
-        self.assertEqual(counts, {('carbon', 'pc'): 30, ('carbon', 'x360'): 14,
+        self.assertEqual(counts, {('carbon', 'pc'): 30, ('carbon', 'x360'): 25,
                                   ('prostreet', 'pc'): 31, ('undercover', 'pc'): 14})
         # Compact digests over the independently approved local output hashes.
         approvals = {
@@ -1193,7 +1198,7 @@ class CarRelease(unittest.TestCase):
         rows = car_selection.load()
         carbon_outputs = {(row['origin']['platform'], row['origin']['folder']): row['outputs']
                           for row in rows if row['origin']['game'] == 'carbon'}
-        self.assertEqual(len(carbon_outputs), 44)
+        self.assertEqual(len(carbon_outputs), 55)
         retail_attributes = next(row['inputs']['dependencies']['GLOBAL/ATTRIBUTES.BIN']
                                  for row in rows if row['origin']['game'] == 'prostreet')
         siblings = 0
@@ -1204,7 +1209,7 @@ class CarRelease(unittest.TestCase):
             is_sibling = row['origin']['folder'] in car_performance.SIBLINGS
             self.assertEqual(pin, retail_attributes if is_sibling else None)
             siblings += is_sibling
-        self.assertEqual(siblings, 12)
+        self.assertEqual(siblings, 14)
         for (platform, folder), outputs in carbon_outputs.items():
             self.assertGreater(outputs['AUDIO.BIN']['size'], 68)
             pin = outputs['PERFORMANCE.BIN']
@@ -1212,6 +1217,19 @@ class CarRelease(unittest.TestCase):
             if platform == 'x360':
                 for name in ('PERFORMANCE.BIN', 'WHEELFIT.BIN', 'GRIP.BIN'):
                     self.assertEqual(outputs[name], carbon_outputs['pc', folder][name])
+
+    def test_carbon_x360_promotions(self):
+        from setup_kit import car_selection
+        promoted = {r['origin']['folder']: r for r in car_selection.load()
+                    if (r['origin']['game'], r['origin']['platform']) == ('carbon', 'x360')
+                    and r['origin']['folder'] in CARBON_PC_PROMOTIONS}
+        self.assertEqual(promoted.keys(), CARBON_X360_PROMOTIONS)
+        self.assertEqual({name: row['id'] for name, row in promoted.items()},
+                         {name: CARBON_PC_PROMOTIONS[name] for name in CARBON_X360_PROMOTIONS})
+        outputs = {name: row['outputs'] for name, row in promoted.items()}
+        self.assertEqual(cc.digest(outputs), 'ff094adf8309242870c6ae6cd74e91c5d47954db80dd68d0d5e9f1366deec48d')
+        proof = verify_contracts(ROOT, list(promoted.values()))
+        self.assertEqual(proof['rejected'], dict(inputs=559, outputs=110))
 
     def test_prostreet_performance_contracts(self):
         from setup_kit import car_performance, car_selection
@@ -1240,7 +1258,7 @@ class CarRelease(unittest.TestCase):
         from setup_kit import car_selection as selection
         rows = selection.load()
         self.assertEqual({p: sum(r['origin']['platform'] == p for r in rows)
-                          for p in ('pc', 'x360')}, dict(pc=75, x360=14))
+                          for p in ('pc', 'x360')}, dict(pc=75, x360=25))
         data = (ROOT / SELECTIONS).read_bytes()
         self.assertIn('let carSelectionsSHA256 = "' + hashlib.sha256(data).hexdigest() + '"',
                       (ROOT / 'tools/installer/SetupApp.swift').read_text())
@@ -1265,6 +1283,10 @@ class CarRelease(unittest.TestCase):
                 path.write_bytes(cc.encoded(altered))
                 with self.assertRaises(cc.CatalogError):
                     selection.load(path)
+            with path.open('wb') as oversized:
+                oversized.truncate(selection.MAX_SELECTION_JSON + 1)
+            with self.assertRaisesRegex(cc.CatalogError, 'JSON exceeds limit'):
+                selection.load(path)
         self.assertEqual(len(faults), 7)
         print(f'selection metadata: PASS {len(rows)} approved; FAIL controls 7/7 refused')
 
@@ -1287,7 +1309,7 @@ class CarRelease(unittest.TestCase):
                       f'mismatched, {report["accepted"]}/{report["rows"]} measured contracts approved')
                 self.assertEqual(report['mismatched'], 0, report['first'])
                 self.assertEqual(report['accepted'], len(rows))
-                self.assertEqual(report['console_donor_approved'], 14)
+                self.assertEqual(report['console_donor_approved'], 25)
         self.assertEqual(hashlib.sha256(MEASURED_OUTPUTS.encode('ascii')).hexdigest(),
                          MEASURED_OUTPUTS_SHA256)
         measured = json.loads(MEASURED_OUTPUTS)
@@ -1326,7 +1348,7 @@ class CarRelease(unittest.TestCase):
     def test_generated_trust_artifacts(self):
         doc = verify_policy(ROOT)
         self.assertEqual(len(doc['slots']), 90)
-        self.assertEqual(doc['revision'], 33)
+        self.assertEqual(doc['revision'], 34)
 
     def test_pre_failure_log_approvals_are_retained(self):
         doc = verify_policy(ROOT)
@@ -1341,6 +1363,13 @@ class CarRelease(unittest.TestCase):
                          for slot in doc['slots'] for variant in slot['variants'] if variant.get('legacy') == 30)
         self.assertEqual(len(entries), 103)
         self.assertEqual(cc.digest(entries), '34a60b1a45e8d251752aea4c0a3bb34d8685dd522e70617f3d0053aacd15a908')
+
+    def test_pre_carbon_x360_roster_approvals_are_retained(self):
+        doc = verify_policy(ROOT)
+        entries = sorted((slot['slot'], variant['contract'], variant['compatibility'])
+                         for slot in doc['slots'] for variant in slot['variants'] if variant.get('legacy') == 31)
+        self.assertEqual(len(entries), 103)
+        self.assertEqual(cc.digest(entries), 'eabc3f3396b1d704bb3dc8c7d184fee051888603139d7ac12c17df3fbbbf1b86')
 
     def test_prostreet_player_audio_is_approved(self):
         from setup_kit import car_selection

@@ -38,6 +38,8 @@ pair): old prewarm 0/4, derived 4/4, without the night grass derivation 0/4 (exi
 2x cutout startup: 1 matching A2C recipe, 0 with the settings prewarm omitted (exit 1).
 AA Off, default settings and a blended draw each produce 0 A2C recipes.
 The 2x chrome cutout also needs both changes in the same descriptor, 1 versus 0.
+HDR grass startup covers the captured 1x side-buffer descriptor on the branch (1/1).
+Main and the omitted float-scene prewarm control cover 0/1 (exit 1). SDR adds no float copy.
 --race-diag DIR rejects any gameplay build, including unlisted descriptors.
 Original fixed-night races: 31 builds / 7 after 30 seconds each, exit 1.
 Final matched repeats: 0 gameplay / 0 race-late builds each, exit 0;
@@ -51,11 +53,13 @@ Omitting the nine recipes on the same binary restores 6 noon builds (exit 1).
 --opening-diag DIR isolates the Carbon load-to-race interval.
 Original midnight opening: 21 synchronous builds, 233.855 ms total (exit 1).
 --diag DIR checks Carbon race builds, Most Wanted gameplay builds from the
-first world frame, and Most Wanted listed frame-path builds.
+first world frame, and Most Wanted listed frame-path builds. It also reports
+the first Most Wanted world Present and its synchronous build passes.
 """
 from pathlib import Path
 from decimal import Decimal
 from bisect import bisect_right
+from collections import Counter
 import hashlib
 import re
 import struct
@@ -277,12 +281,18 @@ def setting_recipe_check(source, directory):
     types = re.search(r'typedef struct .*?_Static_assert\(sizeof\(PipelineRecipe\).*?;', source, re.S)[0]
     history = (ROOT / 'pipeline_history.h').read_text()
     hash_fn = re.search(r'static uint64_t history_hash\(.*?\n}', history, re.S)[0]
-    derivation = source.partition('static int alpha_cutout_recipe(')
-    setup = (derivation[1] + derivation[2]).split('\nvoid pipeline_prewarm(', 1)[0] if derivation[1] else ''
+    start = 'static void prewarm_float_scene_recipes('
+    if start not in source:
+        start = 'static int alpha_cutout_recipe('
+    setup = start + source.split(start, 1)[1].split('\nvoid pipeline_prewarm(', 1)[0]
     prewarm = source.split('void pipeline_prewarm(', 1)[1].split('\n}', 1)[0]
     hook = 'prewarm_setting_recipes(queues,scheduled);'
+    float_hook = 'prewarm_float_scene_recipes(queues,scheduled);'
     witness = next(row for row in recipe_rows(source, 'recipes')
                    if '.fragment=0x102FE4DEE25A72E6ull,.samples=0,.a2c=0,.color=80' in row)
+    grass = next(row for row in recipe_rows(source, 'gbuffer_recipes')
+                 if '.vertex=0xA8675322356567FDull,.fragment=0xFB0484B8DD537EEFull,' in row)
+    pairs = re.search(r'static const struct \{[^}]*\} grass_beam_pairs\[\] = \{.*?\n\};', source, re.S)[0]
     fixture = directory / 'cutout.m'
     exe = directory / 'cutout'
     code = r'''
@@ -291,11 +301,16 @@ def setting_recipe_check(source, directory):
 #include "render_gbuffer.h"
 #include "realworld_materials.h"
 #include "roadfilm.h"
+#define HEADLIGHTS_CORE_ONLY
+#include "headlights.h"
 RAIN_COVER_VARIANTS
 TYPES
+GRASS_PAIRS
 static pthread_mutex_t pipeline_cache_mu=PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary *functions;
 static int float_scene_on;
+static NSUInteger scene_sample_count=1;
+int headlights_night_enabled(void) { return 0; }
 static int alpha_to_coverage;
 static int settings_get(const char *id) {
     if (!strcmp(id,"graphics.alpha_to_coverage")) return alpha_to_coverage;
@@ -340,22 +355,38 @@ int main(void) { @autoreleasepool {
     printf("pipeline cutout: 2x=%u chrome+2x=%u defaults=%u AA-off=%u blended=%u\n",
            coverage[0],chrome_coverage[0],coverage[1]+chrome_coverage[1],
            coverage[2]+chrome_coverage[2],blended);
+    unsigned float_coverage[2]={0};
+    for (unsigned hdr=0; hdr<2; ++hdr) {
+        float_scene_on=hdr;
+        PipelineRecipe grass=GRASS_WITNESS;
+        grass.samples=1;
+        NSMutableSet<NSData *> *scheduled=[NSMutableSet new];
+        dispatch_queue_t queues[4]={0};
+        prewarm_recipe(NULL,scheduled,grass,0);
+        FLOAT_SCHEDULE
+        grass.color=MTLPixelFormatRGBA16Float;
+        float_coverage[hdr]=[scheduled containsObject:[NSData dataWithBytes:&grass length:sizeof grass]];
+    }
+    printf("pipeline float grass: HDR=%u/1 SDR=%u/1\n",float_coverage[1],float_coverage[0]);
     return coverage[0]!=1 || chrome_coverage[0]!=1 || coverage[1] || chrome_coverage[1] ||
-           coverage[2] || chrome_coverage[2] || blended;
+           coverage[2] || chrome_coverage[2] || blended || float_coverage[0] || float_coverage[1]!=1;
 }}
 '''
     results = []
-    for call in (hook if hook in prewarm else '', ''):
+    hook = hook if hook in prewarm else ''
+    float_hook = float_hook if float_hook in prewarm else ''
+    for call, float_call in ((hook, float_hook), ('', float_hook), (hook, '')):
         fixture.write_text(code.replace('RAIN_COVER_VARIANTS', rain_cover_variant_enum())
                            .replace('TYPES', types).replace('HASH', hash_fn)
+                           .replace('GRASS_PAIRS', pairs).replace('GRASS_WITNESS', grass.rstrip(','))
                            .replace('SETUP', setup).replace('WITNESS', witness.rstrip(','))
-                           .replace('SCHEDULE', call))
+                           .replace('FLOAT_SCHEDULE', float_call).replace('SCHEDULE', call))
         subprocess.run(['clang', '-fobjc-arc', '-I', str(ROOT), str(fixture),
                         '-framework', 'Foundation', '-o', str(exe)], check=True, capture_output=True)
         p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         print(p.stdout.strip())
         results.append(p.returncode)
-    assert results[1] == 1
+    assert results[1:] == [1, 1]
     return results[0]
 
 
@@ -382,6 +413,13 @@ def diagnostic(path):
     assert sync, 'missing post source-compile diagnostics'
     source_compiles = max(len(re.findall(r'pipeline_library_sync:', text)), *sync)
     world = gameplay_builds(text)
+    opening = re.search(r'^f(\d+) t\d+ gameflow state 5 -> 6$', text, re.M)
+    if opening:
+        frame = int(opening[1])
+        # The draw and post passes feed the next Present.
+        builds = Counter(re.findall(rf'^f{frame - 1} t\d+ pipeline_build: pass=(.+)$', text, re.M))
+        print(f'MW first world Present f{frame}: builds={sum(builds.values())}'
+              + ''.join(f', {name}={count}' for name, count in builds.items()))
     print(f'pipeline check: listed builds={total} gameplay builds={world if world is not None else "n/a"} '
           f'load failures={failures} source compiles={source_compiles}')
     return int(bool(total or world or failures or source_compiles))
@@ -484,6 +522,8 @@ static void wait_for_test_catalogue(dispatch_group_t jobs) {
 MAIN = r'''
 static int failures;
 #define CHECK(x) do {if(!(x)){__atomic_add_fetch(&failures,1,__ATOMIC_RELAXED);fprintf(stderr,"failed: %s\n",#x);}}while(0)
+static int textures_ready=1;
+int x360_world_textures_ready(void) { return textures_ready; }
 void f_00662950_orig(Cpu *c) {
     pthread_mutex_lock(&pipeline_cache_mu);
     c->ready=states.count;
@@ -576,6 +616,13 @@ int main(int argc,const char **argv) { @autoreleasepool {
     if (at_startup != 0 || started_pending || world.ready != ((skip || !enabled())?0:5)) return 1;
     f_00662950(&world);
     CHECK(world.calls==2 && !catalogue_jobs);
+    textures_ready=0;
+    f_00662950(&world);
+    printf("world started with texture reads pending: %d\n", world.calls-2);
+    CHECK(world.calls==2 && M32(0x00925E70u)==0x00662950u);
+    textures_ready=1;
+    f_00662950(&world);
+    CHECK(world.calls==3);
     pipeline_gbuffer_register(side_stage); // the demand path always has access to the side functions
     // Embedded source variants and secondary attachments must not alias.
     MTLRenderPipelineDescriptor *embedded=descriptor(&recipes[0]);
@@ -1040,7 +1087,7 @@ def main():
             assert p.returncode == 1 and 'pipeline live AA: frame builds=2' in p.stdout, p.stdout + p.stderr
         startup_wait = source.replace('    history_replay(queues,scheduled);',
                                       '    wait_for_test_catalogue(catalogue_jobs);\n    history_replay(queues,scheduled);', 1)
-        no_sim_wait = world_hook.replace('if (pipeline_catalogue_ready())', 'if (1)', 1)
+        no_sim_wait = world_hook.replace('if (pipeline_catalogue_ready() &&', 'if (1 &&', 1)
         assert startup_wait != source and no_sim_wait != world_hook
         for label, production, hook, states in [
                 ('startup wait restored', startup_wait, world_hook, 'startup=5 sim_start=5 started_pending=0'),
@@ -1049,6 +1096,12 @@ def main():
             p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
             print(label + ':', p.stdout.strip())
             assert p.returncode == 1 and f'pipeline catalogue ready: {states}' in p.stdout, p.stdout + p.stderr
+        no_texture_wait = world_hook.replace(' && x360_world_textures_ready()', '', 1)
+        assert no_texture_wait != world_hook
+        build(source, no_texture_wait)
+        p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        print('world preload gate removed:', p.stdout.strip())
+        assert p.returncode == 1 and 'world started with texture reads pending: 1' in p.stdout, p.stdout + p.stderr
         broken = source.replace('return !s || atoi(s);', 'return s && atoi(s);')
         assert broken != source
         build(broken)

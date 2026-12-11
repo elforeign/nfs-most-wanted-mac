@@ -34,6 +34,7 @@
 #include "sign_diag.h"
 #include "decal_depth.h"
 #include "night_barrier.h"
+#include "x360audio.h"
 
 // state: what the first look at this texture decided, for good (streamed textures load again and again)
 enum { HD_NEW, HD_SWAP, HD_KEEP };                         // not looked at yet / swap it / keep the PC texture
@@ -54,7 +55,7 @@ static int later_pin(const HdTex *hx, const uint8_t *p, size_t size) {
     (void)hx; (void)p; (void)size; return 0;
 }
 #endif
-static int nhd = -1, nhd_tone;
+static int nhd = -1, nhd_world, nhd_tone;
 static uint32_t hd_loaded, hd_bytes, hd_tone_loaded;
 // The private builder emits a complete chain, with explicit BGRA alpha masks.
 // Validate before hd_verify (which assumes sane dimensions), including cached reads.
@@ -134,6 +135,7 @@ static void hd_scan(void) {
     int n = main_off ? 0 : hd_list(dir, &hd, 0);
     const char *ui = getenv("NFS_X360_UI_TEXTURES");        // the same-size UI set (hd_textures_ui): after the main set, which wins on a shared hash
     int nmain = n;
+    nhd_world = n > 0 ? n : 0;
     if (!ui || (strcmp(ui, "off") && strcmp(ui, "0"))) {
         char uidir[1100];
         roots_asset_dir("hd_textures_ui", uidir, sizeof uidir);
@@ -233,14 +235,29 @@ static void hd_compare_png(uint32_t hash, const char *name, int verdict, const u
     free(img);
 }
 // 1: swap, 0: keep PC (no level at the PC size, or the images differ), -1: can't tell (keep PC). img: the whole DDS file.
-static uint8_t *scratch(int k, size_t need) {              // the check's pixel buffers: kept between textures (big mallocs page-fault afresh each time)
-    static uint8_t *buf[3]; static size_t cap[3];
-    if (cap[k] < need) { free(buf[k]); buf[k] = malloc(cap[k] = need); }
-    return buf[k];
+typedef struct {
+    uint8_t *buf[3];
+    size_t cap[3];
+    const uint8_t *compared;
+} HdScratch;
+typedef struct {
+    const uint8_t *pixels, *palette;
+    uint32_t w, h, fmt;
+} HdPcLevel;
+static uint8_t *hd_scratch(HdScratch *s, int k, size_t need) {
+    if (s->cap[k] < need) {
+        uint8_t *grown = realloc(s->buf[k], need);
+        if (!grown) return NULL;
+        s->buf[k] = grown;
+        s->cap[k] = need;
+    }
+    return s->buf[k];
 }
-static int hd_verify(uint32_t ti, uint32_t pi, const uint8_t *img, size_t imgsize, uint32_t ww, uint32_t hh, uint32_t mips, uint32_t fmt, float *out_rgb, float *out_a) {
+static int hd_compare(HdScratch *scratch, HdPcLevel pc, const uint8_t *img, size_t imgsize,
+                      uint32_t ww, uint32_t hh, uint32_t mips, uint32_t fmt,
+                      float *out_rgb, float *out_a) {
     *out_rgb = *out_a = -1;                                 // -1: no level to compare
-    uint32_t pw = M16(ti + 0x44), ph = M16(ti + 0x46), pcfmt = M32(pi + 0x14), hash = M32(ti + 0x24);
+    uint32_t pw = pc.w, ph = pc.h, pcfmt = pc.fmt;
     uint32_t w = ww, h = hh, off = 128, l = 0;
     int bpb = fmt == 0x31545844 ? 8 : fmt == 21 ? 0 : 16;
     // the smallest level covering the PC size; when the X360 texture has another aspect (2x on one side), that level
@@ -249,13 +266,11 @@ static int hd_verify(uint32_t ti, uint32_t pi, const uint8_t *img, size_t imgsiz
         off += fmt == 21 ? w * h * 4 : ((w + 3) / 4) * ((h + 3) / 4) * (uint32_t)bpb;
         w = w > 1 ? w / 2 : 1; h = h > 1 ? h / 2 : 1;
     }
-    if (l == mips || w < pw || h < ph || w % pw || h % ph || pw < 4 || ph < 4 || pw > 2048 || ph > 2048) {
-        if (diag_on) diag_event("x360: HD texture %08X %s %ux%u -> %ux%u: no level covering the PC size, kept", hash, (const char *)G + ti + 0x0c, pw, ph, ww, hh);
+    if (l == mips || pw < 4 || ph < 4 || pw > 2048 || ph > 2048 || w < pw || h < ph || w % pw || h % ph)
         return 0;
-    }
     uint32_t fx = w / pw, fy = h / ph;
     size_t lsz = fmt == 21 ? (size_t)w * h * 4 : (size_t)(w / 4) * (h / 4) * (size_t)bpb;
-    const uint8_t *pcpal = M32(ti + 0x74) ? G + M32(ti + 0x74) : NULL;
+    const uint8_t *pcpal = pc.palette;
     int ok = off + lsz <= imgsize && decode_ok(fmt, w, h, NULL) && decode_ok(pcfmt, pw, ph, pcpal);
     uint8_t *a = NULL, *b = NULL;
     double drgb = 0, da = 0;
@@ -267,11 +282,13 @@ static int hd_verify(uint32_t ti, uint32_t pi, const uint8_t *img, size_t imgsiz
         enum { MAXB = 8 };
         uint32_t gran = ph % 4 ? 1 : ph / 4, nb = (size_t)w * h >= 32768 ? MAXB : 1;
         if (nb > gran) nb = gran;
-        a = scratch(0, (size_t)w * h * 4); b = scratch(1, (size_t)pw * ph * 4);
-        uint8_t *f = fx > 1 || fy > 1 ? scratch(2, (size_t)pw * ph * 4) : a;      // the X360 level at the PC size
-        uint64_t (*sums)[2] = calloc(MAXB, sizeof *sums);
-        const uint8_t *src = img + off, *pcsrc = G + M32(ti + 0x70);
-        dispatch_apply(nb, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t band) {
+        a = hd_scratch(scratch, 0, (size_t)w * h * 4);
+        b = hd_scratch(scratch, 1, (size_t)pw * ph * 4);
+        uint8_t *f = fx > 1 || fy > 1 ? hd_scratch(scratch, 2, (size_t)pw * ph * 4) : a;
+        if (!a || !b || !f) return -1;
+        uint64_t sums_buf[MAXB][2], (*sums)[2] = sums_buf;
+        const uint8_t *src = img + off, *pcsrc = pc.pixels;
+        void (^compare_band)(size_t) = ^(size_t band) {
             uint32_t y0 = nb == 1 ? 0 : 4 * (gran * (uint32_t)band / nb), y1 = nb == 1 ? ph : 4 * (gran * ((uint32_t)band + 1) / nb);
             uint32_t xr0 = fmt == 21 || fmt == 22 ? y0 * fy : y0 * fy / 4, xr1 = y1 == ph ? decode_nrows(fmt, h) : fmt == 21 || fmt == 22 ? y1 * fy : y1 * fy / 4;
             uint32_t pr0 = pcfmt == 21 || pcfmt == 22 || pcfmt == 0x29 ? y0 : y0 / 4, pr1 = y1 == ph ? decode_nrows(pcfmt, ph) : pcfmt == 21 || pcfmt == 22 || pcfmt == 0x29 ? y1 : y1 / 4;
@@ -293,19 +310,41 @@ static int hd_verify(uint32_t ti, uint32_t pi, const uint8_t *img, size_t imgsiz
                 sa += (uint32_t)abs(f[4 * i + 3] - b[4 * i + 3]);
             }
             sums[band][0] = srgb; sums[band][1] = sa;
-        });
+        };
+        if (nb == 1) compare_band(0);
+        else dispatch_apply(nb, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), compare_band);
         for (uint32_t k = 0; k < nb; ++k) { drgb += (double)sums[k][0]; da += (double)sums[k][1]; }
-        free(sums);
-        a = f;
+        scratch->compared = f;
         drgb /= 3.0 * pw * ph; da /= (double)pw * ph;
         *out_rgb = (float)drgb; *out_a = (float)da;
     }
-    int verdict = !ok ? -1 : (drgb <= 12.0 && da <= 16.0) ? 1 : 0;
+    return !ok ? -1 : drgb <= 12.0 && da <= 16.0;
+}
+static HdPcLevel hd_pc_level(uint32_t ti, uint32_t pi) {
+    uint32_t palette = M32(ti + 0x74);
+    return (HdPcLevel){G + M32(ti + 0x70), palette ? G + palette : NULL,
+                       M16(ti + 0x44), M16(ti + 0x46), M32(pi + 0x14)};
+}
+static int hd_verify(uint32_t ti, uint32_t pi, const uint8_t *img, size_t imgsize, uint32_t ww, uint32_t hh,
+                     uint32_t mips, uint32_t fmt, float *out_rgb, float *out_a) {
+    static HdScratch scratch;
+    HdPcLevel pc = hd_pc_level(ti, pi);
+    int verdict = hd_compare(&scratch, pc, img, imgsize, ww, hh, mips, fmt, out_rgb, out_a);
+    if (!diag_on) return verdict;
+    uint32_t hash = M32(ti + 0x24);
+    const char *name = (const char *)G + ti + 0x0c;
+    if (verdict == 0 && *out_rgb < 0) {
+        diag_event("x360: HD texture %08X %s %ux%u -> %ux%u: no level covering the PC size, kept",
+                   hash, name, pc.w, pc.h, ww, hh);
+        return verdict;
+    }
     static int compare_png = -1;                            // BOOT_DIAG_HDCOMPARE=1: the hd_compare/ images (~300 per track)
     if (compare_png < 0) compare_png = getenv("BOOT_DIAG_HDCOMPARE") != NULL;
-    if (diag_on && ok && compare_png) hd_compare_png(hash, (const char *)G + ti + 0x0c, verdict, b, a, pw, ph);
-    if (diag_on) diag_event("x360: HD texture %08X %s %ux%u -> %ux%u: rgb diff %.1f alpha diff %.1f -> %s", hash, (const char *)G + ti + 0x0c,
-                            pw, ph, ww, hh, drgb, da, verdict > 0 ? "swap" : verdict == 0 ? "kept (differs)" : "kept (can't compare)");
+    if (verdict >= 0 && compare_png)
+        hd_compare_png(hash, name, verdict, scratch.buf[1], scratch.compared, pc.w, pc.h);
+    diag_event("x360: HD texture %08X %s %ux%u -> %ux%u: rgb diff %.1f alpha diff %.1f -> %s",
+               hash, name, pc.w, pc.h, ww, hh, *out_rgb, *out_a,
+               verdict > 0 ? "swap" : verdict == 0 ? "kept (differs)" : "kept (can't compare)");
     return verdict;
 }
 // ---------------- X360-only textures ----------------
@@ -655,32 +694,40 @@ static void hv_add(const HdVerdict *v) {
     pthread_mutex_unlock(&hv_lock);
     if (sched) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ hv_write(); });
 }
-// The key of ti's check against the file at path (stat failure: 0).
-static int hv_key(HdVerdict *k, uint32_t ti, uint32_t pi, const char *path) {
-    struct stat st;
-    if (stat(path, &st)) return 0;
-    uint32_t pw = M16(ti + 0x44), ph = M16(ti + 0x46), pcfmt = M32(pi + 0x14), pal = M32(ti + 0x74);
-    size_t sz = pcfmt == 21 || pcfmt == 22 ? (size_t)pw * ph * 4 : pcfmt == 0x31545844 ? (size_t)pw * ph / 2 : (size_t)pw * ph;
+static size_t hd_pc_level_size(HdPcLevel pc) {
+    size_t pixels = (size_t)pc.w * pc.h;
+    return pc.fmt == 21 || pc.fmt == 22 ? pixels * 4 : pc.fmt == 0x31545844 ? pixels / 2 : pixels;
+}
+static int hv_key_level(HdVerdict *k, uint32_t hash, HdPcLevel pc, const struct stat *st) {
+    size_t sz = hd_pc_level_size(pc);
     if (sz > (64u << 20)) return 0;
     memset(k, 0, sizeof *k);
-    k->hash = M32(ti + 0x24); k->xsize = (uint64_t)st.st_size; k->xsec = st.st_mtimespec.tv_sec; k->xnsec = st.st_mtimespec.tv_nsec;
-    k->pcfmt = pcfmt; k->pcsize = pw | ph << 16;
-    uint64_t sum = hd_sum(G + M32(ti + 0x70), sz);
-    if (pcfmt == 0x29 && pal) sum = sum * 31 + hd_sum(G + pal, 1024);
+    k->hash = hash; k->xsize = (uint64_t)st->st_size; k->xsec = st->st_mtimespec.tv_sec; k->xnsec = st->st_mtimespec.tv_nsec;
+    k->pcfmt = pc.fmt; k->pcsize = pc.w | pc.h << 16;
+    uint64_t sum = hd_sum(pc.pixels, sz);
+    if (pc.fmt == 0x29 && pc.palette) sum = sum * 31 + hd_sum(pc.palette, 1024);
     k->pcsum_lo = (uint32_t)sum; k->pcsum_hi = (uint32_t)(sum >> 32);
     return 1;
 }
-static const HdVerdict *hv_find(const HdVerdict *k) {
-    const HdVerdict *r = NULL;
+// The key of ti's check against the file at path (stat failure: 0).
+static int hv_key(HdVerdict *k, uint32_t ti, uint32_t pi, const char *path) {
+    struct stat st;
+    return !stat(path, &st) && hv_key_level(k, M32(ti + 0x24), hd_pc_level(ti, pi), &st);
+}
+static int hv_find(const HdVerdict *k, HdVerdict *out) {
+    int found = 0;
     pthread_mutex_lock(&hv_lock);
     for (int i = 0; i < nhv; ++i)
         if (hv[i].hash == k->hash) {
             if (hv[i].xsize == k->xsize && hv[i].xsec == k->xsec && hv[i].xnsec == k->xnsec && hv[i].pcfmt == k->pcfmt && hv[i].pcsize == k->pcsize &&
-                hv[i].pcsum_lo == k->pcsum_lo && hv[i].pcsum_hi == k->pcsum_hi) r = &hv[i];
+                hv[i].pcsum_lo == k->pcsum_lo && hv[i].pcsum_hi == k->pcsum_hi) {
+                *out = hv[i];
+                found = 1;
+            }
             break;
         }
     pthread_mutex_unlock(&hv_lock);
-    return r;                                               // entries are only replaced, never moved, once the load batch has begun; read at once
+    return found;
 }
 void f_006DDD90_orig(Cpu *c);
 int vinyls_init(Cpu *c);
@@ -861,6 +908,150 @@ static void hd_append_tail(uint32_t pi, const uint8_t *dds, uint32_t ww, uint32_
     t->levels = count; t->dirty = 1;
 }
 // HD_MIP_TAIL_END
+
+typedef struct { const uint8_t *data; size_t size; } HdChunk;
+
+static uint32_t hd_u32(const uint8_t *data) {
+    uint32_t value;
+    memcpy(&value, data, sizeof value);
+    return value;
+}
+static void hd_dds_info(const uint8_t *dds, uint32_t *w, uint32_t *h, uint32_t *mips, uint32_t *fmt) {
+    *w = hd_u32(dds + 16);
+    *h = hd_u32(dds + 12);
+    *mips = hd_u32(dds + 28);
+    if (!*mips) *mips = 1;
+    uint32_t fourcc = hd_u32(dds + 84);
+    *fmt = fourcc == 0x31545844 || fourcc == 0x33545844 || fourcc == 0x35545844 ?
+           fourcc : (dds[80] & 0x40) ? 21 : 0;
+}
+static int hd_next_chunk(HdChunk *parent, uint32_t *type, HdChunk *child) {
+    if (parent->size < 8) return 0;
+    uint32_t size = hd_u32(parent->data + 4);
+    if (size > parent->size - 8) return 0;
+    *type = hd_u32(parent->data);
+    *child = (HdChunk){parent->data + 8, size};
+    parent->data += 8 + size;
+    parent->size -= 8 + size;
+    return 1;
+}
+static HdChunk hd_find_chunk(HdChunk parent, uint32_t wanted) {
+    uint32_t type;
+    HdChunk child;
+    while (hd_next_chunk(&parent, &type, &child))
+        if (type == wanted) return child;
+    return (HdChunk){0};
+}
+
+static void hd_prepare_verdict(HdScratch *scratch, const HdTex *tex, HdPcLevel pc) {
+    HdFile *file = hd_file_get(tex->path);
+    if (!file) return;
+    const uint8_t *dds = file->bytes;
+    HdVerdict key, cached;
+    if (!memcmp(dds, "DDS ", 4) && hv_key_level(&key, tex->hash, pc, &file->stamp) &&
+        !hv_find(&key, &cached)) {
+        uint32_t bytes;
+        hd_dds_info(dds, &key.ww, &key.hh, &key.mips, &key.fmt);
+        if (key.ww && key.ww <= 4096 && key.hh && key.hh <= 4096 && key.mips <= 16 &&
+            (key.fmt == 21 || hd_compressed_layout(dds, file->size, key.ww, key.hh, key.mips, key.fmt, &bytes))) {
+            key.verdict = hd_compare(scratch, pc, dds, file->size, key.ww, key.hh, key.mips, key.fmt,
+                                     &key.drgb, &key.da);
+            struct stat current;
+            if (key.verdict >= 0 && !stat(tex->path, &current) && hd_file_same(&file->stamp, &current))
+                hv_add(&key);
+        }
+    }
+    hd_file_release(file);
+}
+
+// The PC loader aligns the pixel payload to 128 bytes and uses the offsets in
+// the 124-byte TextureInfo records. Only stock uncompressed pack layouts are staged.
+static void hd_prepare_pack(HdChunk pack, const uint8_t *section, HdScratch *scratch) {
+    HdChunk header = hd_find_chunk(pack, 0xb3310000u), vram = hd_find_chunk(pack, 0xb3320000u);
+    HdChunk version = hd_find_chunk(header, 0x33310001u);
+    HdChunk infos = hd_find_chunk(header, 0x33310004u), platforms = hd_find_chunk(header, 0x33310005u);
+    HdChunk pixels = hd_find_chunk(vram, 0x33320002u);
+    if (version.size < 4 || hd_u32(version.data) != 5 || !pixels.size ||
+        infos.size % 124 || platforms.size != infos.size / 124 * 32) return;
+    size_t pad = (-(size_t)(pixels.data - section)) & 127;
+    if (pad > pixels.size) return;
+    pixels.data += pad;
+    pixels.size -= pad;
+    for (size_t i = 0; i < infos.size / 124; ++i) {
+        const uint8_t *ti = infos.data + i * 124, *pi = platforms.data + i * 32;
+        uint32_t hash = hd_u32(ti + 0x24), offset = hd_u32(ti + 0x30);
+        uint32_t dimensions = hd_u32(ti + 0x44), fmt = hd_u32(pi + 0x14);
+        if (offset >= pixels.size || (fmt != 0x31545844 && fmt != 0x33545844 && fmt != 0x35545844)) continue;
+        HdPcLevel pc = {pixels.data + offset, NULL, dimensions & 0xffff, dimensions >> 16, fmt};
+        size_t size = hd_pc_level_size(pc);
+        if (!size || size > pixels.size - offset || size > hd_u32(ti + 0x38)) continue;
+        for (int j = 0; j < nhd_world; ++j)
+            if (hd[j].hash == hash) { hd_prepare_verdict(scratch, &hd[j], pc); break; }
+    }
+}
+
+static void hd_prepare_section(uint32_t offset, uint32_t size) {
+    char path[4096];
+    if (!game_dir || !x360audio_case_find(game_dir, "TRACKS/STREAML2RA.BUN", path, sizeof path)) return;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    uint8_t *section = malloc(size);
+    size_t loaded = 0;
+    while (section && loaded < size) {
+        ssize_t n = pread(fd, section + loaded, size - loaded, (off_t)offset + loaded);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        loaded += (size_t)n;
+    }
+    close(fd);
+    if (loaded == size) {
+        HdScratch scratch = {0};
+        HdChunk contents = {section, size}, chunk;
+        uint32_t type;
+        while (hd_next_chunk(&contents, &type, &chunk))
+            if (type == 0xb3300000u) hd_prepare_pack(chunk, section, &scratch);
+        for (int i = 0; i < 3; ++i) free(scratch.buf[i]);
+    }
+    free(section);
+}
+
+static int hd_world_section(uint32_t *offset, uint32_t *size) {
+    const uint32_t streamer = 0x009AA9D0u;
+    uint32_t sections = M32(streamer), count = M32(streamer + 4);
+    if (!sections || count > 10000) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t section = sections + i * 0x5c;
+        if (M16(section + 8) != 2500) continue;    // Y0, the resident world texture packs
+        *offset = M32(section + 0x14);
+        *size = M32(section + 0x18);
+        return *size && *size <= (128u << 20) && *size == M32(section + 0x1c) && !(*offset & 127);
+    }
+    return 0;
+}
+
+// BeginWorldLoad keeps presenting the loading screen until the host has prepared
+// Y0. TextureInfo::Init still checks the live PC level and replacement stamp.
+int x360_world_textures_ready(void) {
+    static int started;
+    static atomic_int ready;
+    if (!started) {
+        uint32_t offset, size;
+        if (!nhd_world || (diag_on && getenv("BOOT_DIAG_HDCOMPARE")) || !hd_world_section(&offset, &size))
+            return 1;
+        started = 1;
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_async(queue, ^{
+            hd_file_cache_limit(2u * HD_FILE_CACHE_LIMIT);
+            hd_prepare_section(offset, size);
+            atomic_store_explicit(&ready, 1, memory_order_release);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), queue, ^{
+                hd_file_cache_limit(HD_FILE_CACHE_LIMIT);
+            });
+        });
+    }
+    return atomic_load_explicit(&ready, memory_order_acquire);
+}
+
 void f_006DDD90(Cpu *c) {                                  // TextureInfoPlatInterface::Init (thiscall, TextureInfo* in ecx)
     if (!extra_done) {                                     // the X360-only textures, once, at the first pack load
         void prompts_textures(Cpu *c);
@@ -896,10 +1087,8 @@ hd_lookup: ;
     uint32_t size = 0, raw = 0;
     if (hx->state == HD_NEW) {                              // first look: the X360 mip at the PC size against the PC texture
         HdVerdict key, got;
-        const HdVerdict *cv = NULL;
         int haskey = !is_later && hv_key(&key, ti, pi, hx->path); // MW verdict cache never authorizes changed art
-        if (haskey && (cv = hv_find(&key))) {               // decided on an earlier run, nothing changed since
-            got = *cv;                                      // copied: hv can be reallocated by a later add
+        if (haskey && hv_find(&key, &got)) {                // the original PC level and the replacement still match
             if (diag_on) {
                 if (got.drgb < 0) diag_event("x360: HD texture %08X %s %ux%u -> %ux%u: no level covering the PC size, kept (cached)", got.hash, (const char *)G + ti + 0x0c, M16(ti + 0x44), M16(ti + 0x46), got.ww, got.hh);
                 else diag_event("x360: HD texture %08X %s %ux%u -> %ux%u: rgb diff %.1f alpha diff %.1f -> %s (cached)", got.hash, (const char *)G + ti + 0x0c,
@@ -912,10 +1101,7 @@ hd_lookup: ;
             raw = hd_read(hx->path, &size);
             const uint8_t *head = G + raw;
             if (!raw || size < 128 || memcmp(head, "DDS ", 4) || (is_later && !later_header(head, size))) { if (raw) gfree(raw); hx->state = HD_KEEP; if (is_later) goto hd_lookup; f_006DDD90_orig(c); ui_diag_upload(ti, pi, 0, 0); return; }
-            uint32_t fourcc;
-            memcpy(&hx->hh, head + 12, 4); memcpy(&hx->ww, head + 16, 4); memcpy(&hx->mips, head + 28, 4); memcpy(&fourcc, head + 84, 4);
-            if (!hx->mips) hx->mips = 1;
-            hx->fmt = fourcc == 0x31545844 || fourcc == 0x33545844 || fourcc == 0x35545844 ? fourcc : (head[80] & 0x40) ? 21 : 0;
+            hd_dds_info(head, &hx->ww, &hx->hh, &hx->mips, &hx->fmt);
             if (is_later && !later_pin(hx, head, size)) { gfree(raw); hx->state = HD_KEEP; goto hd_lookup; }
             uint32_t checked_payload;
             if (hx->fmt != 21 && !hd_compressed_layout(head, size, hx->ww, hx->hh, hx->mips, hx->fmt, &checked_payload)) {

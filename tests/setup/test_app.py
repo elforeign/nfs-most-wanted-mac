@@ -834,8 +834,8 @@ int main(int argc, char **argv) { @autoreleasepool {
             self.assertEqual(disc_got['arguments'][disc_got['arguments'].index('--cars-uc-x360') + 1], str(disc))
             self.assertIn('Chrysler 300C', got['names'])
             self.assertIn('Porsche 911 GT3 RS', got['names'])
-            self.assertEqual(got['names'].count('Pagani Zonda F'), 1)
-            self.assertEqual(len(got['names']), 89)
+            self.assertEqual(got['names'].count('Pagani Zonda F'), 2)
+            self.assertEqual(len(got['names']), 100)
             for name in ('Nissan 240SX', 'Porsche 911 Turbo', 'Chevrolet Camaro Concept',
                          'Infiniti G35', 'Mazdaspeed3', 'Shelby GT500'):
                 self.assertEqual(got['names'].count(name), 1 if name == 'Shelby GT500' else 2)
@@ -845,6 +845,12 @@ int main(int argc, char **argv) { @autoreleasepool {
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(got['arguments'], [])
                 self.assertEqual(got['spec'], '')
+            console_zonda = next(r for r in rows if r['origin'] ==
+                                dict(game='carbon', platform='x360', folder='ZONDA'))
+            result, got = call(self.real, ['x360:' + str(console_zonda['slot'])],
+                               source=dict(recognition, platform='x360'))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(Path(got['spec']).read_text()), [car_selection.spec(console_zonda)])
             for game in ('prostreet', 'undercover'):
                 matches = [r for r in rows if r['origin']['game'] == game]
                 source = dict(recognition, game=game, cars=[

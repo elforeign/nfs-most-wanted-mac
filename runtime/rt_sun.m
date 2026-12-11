@@ -15,6 +15,7 @@
 #include <simd/simd.h>
 #if NFS_GAME == NFS_GAME_MW
 #include "car_shadow.h"
+#include "hdrclip.h"
 #include "particles_physical.h"
 #endif
 
@@ -95,6 +96,32 @@ static void sun_make_shaders(unsigned mode) {
         fprintf(stderr,"directional ray shadows mode %u unavailable: %s\n",mode,error.localizedDescription.UTF8String ?: "missing resource");
 }
 
+static id<MTLRenderPipelineState> sun_apply_pipeline(MTLPixelFormat format, NSUInteger samples, unsigned mode) {
+    if (!apply_pipelines) apply_pipelines = [NSMutableDictionary new];
+    NSNumber *key = @((format<<10)|(samples<<2)|mode);
+    id cached = apply_pipelines[key];
+    if (cached) return cached == NSNull.null ? nil : cached;
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = triangles[mode];
+    d.fragmentFunction = apply[mode];
+    d.rasterSampleCount = samples;
+    MTLRenderPipelineColorAttachmentDescriptor *color = d.colorAttachments[0];
+    color.pixelFormat = format;
+    color.writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+    color.blendingEnabled = YES;
+    color.sourceRGBBlendFactor = MTLBlendFactorZero;
+    color.destinationRGBBlendFactor = MTLBlendFactorSourceColor;
+    NSError *error = nil;
+#if NFS_GAME == NFS_GAME_MW
+    id<MTLRenderPipelineState> pipeline = pipeline_build(d,"sun composite",&error);
+#else
+    id<MTLRenderPipelineState> pipeline = [mtl newRenderPipelineStateWithDescriptor:d error:&error];
+#endif
+    apply_pipelines[key] = pipeline ? (id)pipeline : NSNull.null;
+    if (!pipeline) fprintf(stderr,"directional shadow composite: %s\n",error.localizedDescription.UTF8String);
+    return pipeline;
+}
+
 void rt_sun_warm(void) {
     if (!rt_scene_supported(mtl) || !mtl.supportsRaytracingFromRender) return;
 #if NFS_GAME == NFS_GAME_MW
@@ -103,7 +130,13 @@ void rt_sun_warm(void) {
 #endif
     empty_atlas = [mtl newBufferWithLength:1 options:MTLResourceStorageModeShared];
     sun_make_shaders(0);
-#if NFS_GAME == NFS_GAME_PRIVATE
+#if NFS_GAME == NFS_GAME_MW
+    if (trace_pipelines[0]) {
+        // The treatment reads a single-sample copy of the scene at every AA level.
+        sun_apply_pipeline(MTLPixelFormatBGRA8Unorm,1,0);
+        if (float_scene_on) sun_apply_pipeline(MTLPixelFormatRGBA16Float,1,0);
+    }
+#else
     sun_make_shaders(1);
     sun_make_shaders(2);
 #endif
@@ -116,28 +149,6 @@ void rt_sun_reset(void) {
     previous_world = nil;
     filters[0] = filters[1] = nil;
     bound_atlas[0] = bound_atlas[1] = nil;
-}
-
-static id<MTLRenderPipelineState> sun_apply_pipeline(id<MTLTexture> target, unsigned mode) {
-    if (!apply_pipelines) apply_pipelines = [NSMutableDictionary new];
-    NSNumber *key = @((target.pixelFormat<<10)|(target.sampleCount<<2)|mode);
-    id cached = apply_pipelines[key];
-    if (cached) return cached == NSNull.null ? nil : cached;
-    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = triangles[mode];
-    d.fragmentFunction = apply[mode];
-    d.rasterSampleCount = target.sampleCount;
-    MTLRenderPipelineColorAttachmentDescriptor *color = d.colorAttachments[0];
-    color.pixelFormat = target.pixelFormat;
-    color.writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
-    color.blendingEnabled = YES;
-    color.sourceRGBBlendFactor = MTLBlendFactorZero;
-    color.destinationRGBBlendFactor = MTLBlendFactorSourceColor;
-    NSError *error = nil;
-    id<MTLRenderPipelineState> pipeline = [mtl newRenderPipelineStateWithDescriptor:d error:&error];
-    apply_pipelines[key] = pipeline ? (id)pipeline : NSNull.null;
-    if (!pipeline) fprintf(stderr,"directional shadow composite: %s\n",error.localizedDescription.UTF8String);
-    return pipeline;
 }
 
 static int sun_grid(NSUInteger width, NSUInteger height, unsigned stride) {
@@ -273,7 +284,7 @@ static int sun_post(RenderTex *scene, RenderTex *depth, id<MTLTexture> surface, 
         last_frame == frame_serial || __atomic_load_n(&gpu_failed,__ATOMIC_RELAXED)) return 0;
     id<MTLTexture> target = scene->ms ?: scene->tex, z = depth->tex;
     if (!target || !z || z.width != target.width || z.height != target.height) return 0;
-    id<MTLRenderPipelineState> composite = sun_apply_pipeline(target,mode);
+    id<MTLRenderPipelineState> composite = sun_apply_pipeline(target.pixelFormat,target.sampleCount,mode);
     // Increase the stride above the grid's ray budget.
     unsigned grid_scale = mw_reconstruction ? 2 : 1;
     unsigned max_width = SUN_MAX_GRID_WIDTH*grid_scale, max_height = SUN_MAX_GRID_HEIGHT*grid_scale;

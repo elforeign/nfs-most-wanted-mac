@@ -1,4 +1,6 @@
 // Metal fixture luma: world .23922, vehicle .32157, open 1.00000.
+// With HDR active, 2/2 directional composite pipelines are ready at startup.
+// The former lazy composite path leaves 0/2 ready (exit 1).
 // A vehicle-surface receiver reads .32157 under the world caster (no contact
 // term) and 1.00000 under a vehicle caster; without the receiver test it
 // reads .23529 and .32157.
@@ -25,6 +27,7 @@
 // difference of two unprojected positions).
 #include "rt_sun.m"
 #include "car_shadow_msl.h"
+#include "hdrclip.h"
 
 id<MTLDevice> mtl;
 id<MTLCommandBuffer> cmd;
@@ -52,6 +55,9 @@ void gpt_render(MTLRenderPassDescriptor *p, const char *fmt, ...) { abort(); }
 void gpt_name(id<MTLCommandEncoder> e) { abort(); }
 id<MTLLibrary> pipeline_library_source(NSString *s, const char *pass, NSError **err) {
     return [mtl newLibraryWithSource:s options:nil error:err];
+}
+id<MTLRenderPipelineState> pipeline_build(MTLRenderPipelineDescriptor *d, const char *pass, NSError **err) {
+    return [mtl newRenderPipelineStateWithDescriptor:d error:err];
 }
 int rt_scene_supported(id<MTLDevice> d) { return d.supportsRaytracingFromRender; }
 id<MTLAccelerationStructure> rt_world_tlas(void) { return world_scene[0]; }
@@ -308,8 +314,17 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc > 1) return failures != 0;
     car_contact_fixture(1,1);
     G = calloc(1,1024);
+    float_scene_on = 1;
     rt_sun_warm();
     if (!trace_pipelines[0]) return 1;
+    const MTLPixelFormat scene_formats[] = {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float};
+    unsigned ready = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        id state = apply_pipelines[@((scene_formats[i] << 10) | (1 << 2))];
+        ready += state && state != NSNull.null;
+    }
+    printf("sun composite: %u/2 scene pipelines ready before first draw\n",ready);
+    CHECK(ready == 2);
     world_scene = blocker(-1.7,1.6,4.60,0xff);
     vehicle_scene = blocker(2,1,3,0xff);
     RenderTex scene={.tex=texture(MTLPixelFormatRGBA8Unorm)}, depth={.tex=texture(MTLPixelFormatDepth32Float)};

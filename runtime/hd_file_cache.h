@@ -24,6 +24,7 @@ typedef struct HdFile {
 } HdFile;
 static HdFile *hd_files;
 static size_t hd_file_bytes;
+static size_t hd_file_limit = HD_FILE_CACHE_LIMIT;
 static pthread_mutex_t hd_file_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void hd_file_release(HdFile *file) {
@@ -42,6 +43,19 @@ static void hd_file_remove(HdFile **link) {
     *link = file->next;
     hd_file_bytes -= file->size;
     hd_file_release(file); // drop cache ownership; an active reader retains its bytes
+}
+static void hd_file_trim(size_t limit) {
+    while (hd_file_bytes > limit) {
+        HdFile **last = &hd_files;
+        while ((*last)->next) last = &(*last)->next;
+        hd_file_remove(last);
+    }
+}
+static void hd_file_cache_limit(size_t limit) {
+    pthread_mutex_lock(&hd_file_lock);
+    hd_file_limit = limit;
+    hd_file_trim(limit);
+    pthread_mutex_unlock(&hd_file_lock);
 }
 static HdFile *hd_file_get(const char *path) {
     int fd = open(path, O_RDONLY);
@@ -87,11 +101,7 @@ static HdFile *hd_file_get(const char *path) {
         if (!strcmp((*link)->path, path)) hd_file_remove(link);
         else link = &(*link)->next;
     }
-    while (hd_file_bytes + file->size > HD_FILE_CACHE_LIMIT && hd_files) {
-        HdFile **last = &hd_files;
-        while ((*last)->next) last = &(*last)->next;
-        hd_file_remove(last);
-    }
+    hd_file_trim(hd_file_limit - file->size);
     atomic_fetch_add(&file->refs, 1); // cache ownership
     file->next = hd_files;
     hd_files = file;

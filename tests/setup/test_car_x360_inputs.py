@@ -9,7 +9,9 @@ No source data is embedded. Fixtures use non-symmetric typed components.
 Dangling normal regression: pinned original rejects 1/1; current rejects 0/1.
 Original-function swap: 1/1 regression test fails (exit 1); current 1/1 passes (exit 0);
 unknown identity, absent fallback, and four wrong-role controls still reject.
-Good: 17 synthetic tests. Broken endian projection: 9 errors, exit 1;
+Missing diffuse aliases: original resolves 0/2, current resolves 2/2, and
+both references on the wrong solid are refused.
+Good: 21 synthetic tests. Broken endian projection: 9 errors, exit 1;
 broken packed-top origin: 12 subcase failures, exit 1. The real shared proof
 compares 11 selected logical files (72,388,472 bytes), 162 material identities,
 155 paint swatches, 257 array textures, and 302 indexed shared textures.
@@ -615,6 +617,28 @@ class BundleTests(unittest.TestCase):
         bundle = self.resolve()
         self.assertEqual(bundle.texture_aliases, {})
         self.assertIn(cc.name_hash('GRILL_05_N'), bundle.shared_textures)
+
+    def test_missing_diffuse_uses_stock_fallback_only_on_its_body(self):
+        self.replace_input('GLOBAL/INGAMEA.BUN', array_pack('GRILL_02')[1])
+        self.source = Source(self.root)
+        self.addCleanup(self.source.close)
+        model, = cx.source_models(self.files['CARS/SYNTH/GEOMETRY.BIN']).values()
+        for solid, missing, fallback, is_runtime in (
+            ('ROADRUNNER_KIT00_BODY_E', 0xC155F278, 'GRILL_02', False),
+            ('ZONDA_KIT00_BODY_E', 0x615D8CE0, 'WINDOW_FRONT', True),
+        ):
+            with self.subTest(solid=solid):
+                candidate = dict(model, name=solid, textures=[model['textures'][0], missing])
+                with mock.patch.object(cx, 'source_models', return_value={solid: candidate}):
+                    with self.assertRaisesRegex(cc.FormatError, 'unresolved source texture'):
+                        original_resolve()(self.source, 'SYNTH', 'DONOR', recognition=self.recognition)
+                    bundle = self.resolve()
+                    target = cc.name_hash(fallback)
+                    self.assertEqual(bundle.texture_aliases, {missing: (target, fallback)})
+                    self.assertIn(target, bundle.runtime_bindings if is_runtime else bundle.shared_textures)
+                    candidate['name'] = model['name']
+                    with self.assertRaisesRegex(cc.FormatError, 'unresolved source texture'):
+                        self.resolve()
 
     def test_shared_metadata_corruptions(self):
         data = global_chunks()

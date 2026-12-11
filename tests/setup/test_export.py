@@ -108,7 +108,7 @@ class ExportTests(unittest.TestCase):
 const char *game_dir;
 #define mlog(...) ((void)0)
 #define diag_event(...) ((void)0)
-static int nhd, nhd_later, nhd_tone, diag_on;
+static int nhd, nhd_world, nhd_later, nhd_tone, diag_on;
 static void *hd, *hd_later, *hd_tone;
 static int hd_list(const char *dir, void **list, int n) {
     (void)list;
