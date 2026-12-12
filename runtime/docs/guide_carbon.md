@@ -49,9 +49,9 @@ immediately and list only the members still needing a restart. Unlimited nitrous
 Unlimited Speedbreaker and Crew always ready turn On and Off live; Off restores
 normal consumption and readiness rules without removing charge already gained. **Reset** on a row restores
 its shipped default. A switch supplied by a launcher takes priority and locks its row.
-Native Video and Audio settings keep their own controls and saved values. To drive at 120 Hz, set
-`NFS_SIMHZ_PRESET=120` when launching the game. Carbon and Combined use the 120 Hz player and rival vehicle
-cadence and rolling-start hand-over. The normal launch keeps native 60 Hz.
+Native Video and Audio settings keep their own controls and saved values. For smoother, more responsive driving,
+turn on the experimental **120 Hz simulation** setting under **Display & performance**, then choose
+**Restart game**. The option starts Off in Carbon and Combined, which normally run at 60 Hz.
 
 ## Recording and replay
 
@@ -67,7 +67,7 @@ Under **Display & performance > Live streaming**, choose **Enter stream key**. *
 
 ## Controller text entry
 
-Selecting the report's **Note** with a controller opens the on-screen keyboard. It also follows native game text fields. Use the D-pad or left stick to choose a key, Cross / A to type, Circle / B to delete (hold to repeat), and R3 alone to clear on release. The keyboard includes accept, cancel, shift and symbols. Cancel restores a note's original text; native fields keep the game's own validation, accept and cancel actions. Password fields remain masked.
+Selecting the report's **Note** with a controller opens the on-screen keyboard. It also follows native game text fields. Use the D-pad or left stick to choose a key, Cross / A to type, Circle / B to delete (hold to repeat), and R3 alone to clear on release. When creating an alias with the Xbox or PlayStation layout, Cross / A accepts the name and Square / X types the highlighted character. Choose **Yes** at the Autosave prompt to write the new alias. Cancel restores a note's original text, and native fields use the game's validation. Password fields remain masked.
 
 ## Licences and performance
 

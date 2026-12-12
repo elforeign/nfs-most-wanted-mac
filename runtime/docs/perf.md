@@ -26,6 +26,8 @@ is unmeasured.
 
 F10 Display & performance: Frame limit (Off / 120 / 60 / 40, live); app.txt; `NFS_FRAME_LIMIT` overrides.
 
+**120 Hz simulation** is experimental and starts Off. Turn it On in the same tab, then choose **Restart game**. The choice is saved in `app.txt`, and `NFS_SIMHZ_PRESET=120` or `off` overrides it at launch.
+
 Session setup and display-change notes include the screen's current, potential and reference EDR headroom (sampled every 5 s). These are AppKit colour-component limits, not an HDMI HDR signal-mode flag; `HDR transport=unknown` is explicit because the public CoreGraphics display API exposes no such getter. The `output=` field reports the layer actually in use: HDR only when the layer wants EDR content and is FP16, otherwise SDR, with its colour space.
 
 The game simulates in fixed ticks (`Scheduler::Run`, 00642E60; 1/60 s in the original) and renders once per main-loop pass. Its own limiter alternates ~16/~4 ms frames on a fast CPU, and the short ones run no tick, so they repeat the previous picture (pixel-identical in `BOOT_DIAG_SEQ` captures). With `NFS_FRAMEPACE=sim` (default):

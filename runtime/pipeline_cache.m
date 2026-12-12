@@ -384,7 +384,8 @@ id<MTLLibrary> pipeline_library_source(NSString *source, const char *pass, NSErr
     uint64_t start=diag_on ? host_ticks() : 0;
     id<MTLLibrary> library=[mtl newLibraryWithSource:source options:nil error:error];
     if (!library) blackbox_error(BB_ERR_SHADER, BB_OP_LIBRARY, error && *error ? (*error).code : 0, 0, 0, 0);
-    if (diag_on) diag_event("pipeline_library_ms: pass=%s ms=%.3f frame=%d",pass,(host_ticks()-start)/1e6,on_frame_path());
+    if (diag_on) diag_event("pipeline_library_ms: pass=%s ms=%.3f frame=%d queue=%s", pass,
+        (host_ticks()-start)/1e6, on_frame_path(), dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL));
     return library;
 }
 
@@ -466,7 +467,8 @@ id<MTLRenderPipelineState> pipeline_build_device(id<MTLDevice> device, MTLRender
         }
         diag_event("pipeline_build: pass=%s",pass);
     }
-    uint64_t start=measure ? host_ticks() : 0;
+    int startup=diag_on && __atomic_load_n(&loading,__ATOMIC_ACQUIRE);
+    uint64_t start=(measure || startup) ? host_ticks() : 0;
     id<MTLRenderPipelineState> p=[device newRenderPipelineStateWithDescriptor:d error:error];
     if (!p) blackbox_error(BB_ERR_METAL, BB_OP_PIPELINE, error && *error ? (*error).code : 0, 0, 0, 0);
     if(measure) {
@@ -474,6 +476,8 @@ id<MTLRenderPipelineState> pipeline_build_device(id<MTLDevice> device, MTLRender
         __atomic_add_fetch(&frame_ns,spent,__ATOMIC_RELAXED);
         diag_event("pipeline_build_ms: pass=%s ms=%.3f",pass,spent/1e6);
     }
+    if(startup) diag_event("startup_pipeline_ms: pass=%s ms=%.3f queue=%s", pass,
+        (host_ticks()-start)/1e6, dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL));
     return p;
 }
 static NSMutableData *cache_key(MTLRenderPipelineDescriptor *d, const PipelineRecipe *r) {

@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "carbon_padbind.c": {
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "class": "mixed",
+      "guest_accesses": {
+        "carbon_padbind_record": {
+          "read": [
+            11110148
+          ]
+        },
+        "carbon_padbind_defaults": {
+          "read": [
+            11110728
+          ]
+        },
+        "carbon_padbind_resolve": {
+          "read": [
+            11110728
+          ]
+        },
+        "carbon_padbind_cached": {
+          "read": [
+            10264732,
+            10362748,
+            11110096
+          ]
+        },
+        "carbon_padbind_driving": {
+          "read": [
+            11110728
+          ]
+        },
+        "carbon_padbind_controls": {
+          "read": [
+            11106936,
+            11107244
+          ]
+        },
+        "carbon_padbind_evaluate": {
+          "read": [
+            11110132,
+            11110728,
+            11209424
+          ]
+        },
+        "carbon_padbind_rows": {
+          "read": [
+            11110728
+          ]
+        },
+        "carbon_padbind_existing": {
+          "read": [
+            11110096
+          ]
+        }
+      },
+      "guest_layouts": {
+        "live_bindings": "00A98700: 72 {name, bindings_pointer} entries at stride 8; each binding triple 12 bytes; slots 0/1 keyboard, 2+2p/3+2p controller; defaults write only the selected controller slots of actions 0..22,24..28,47,48",
+        "logical_device": "entry ECX: port +24, capture +183C, scalars +20; NFS_PADS=2 isolates 72 native action slots and padbind maxima by logical port; keyboard/menu configuration remains port 0; one-pad native behavior retained",
+        "cached_joystick": "00A986D0[p] pointer: read +234 cache, axes +0/+4/+8/+20C/+210/+214, buttons +C..+48, POV +220; no device poll",
+        "text": "entry stack arguments: output pointer/size/kind/binding pointer; read binding type/+8 object, write bounded output string",
+        "native_evaluator": "0067A340(action, slot): existing keyboard and other controller records; copied CPU and scratch below returned ESP; native cached getters only",
+        "properties": "004A0490/004A04E0(property, value-or-pointer, player=0, -1, -1); read 13A9 index and 13A7 analog; 004A5700(delta,0,0) cycles through the native property store; stack scratch below caller ESP",
+        "controls": "00A97BAC: Controls page +DC kind, +39C controller, +C package name; fully validated controlling FE chain from 00A97A78 -> +E4, +8 next, +20 active, +C name (128 nodes, null/sentinel/cycle guards); 0058CC20 redraws 29 binding cells; 00578880 reads localized label 74B98590 and 005A0910 replaces device-heading text 4E11CF90; scratch buffers below copied CPU ESP",
+        "resolver": "0049DBA0(this, which, force_analog): same thiscall return/stack cleanup; recognized player-zero PS pad pins which 0/1 to identity hud/drive_analog"
+      }
+    },
+    "carbon_padbind_ps3.inc": {
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "class": "mixed"
+    },
+    "carbon_padbind_port.h": {
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "class": "mixed"
+    }
+  },
+  "staged_sources": {
+    "carbon_padbind.c": "carbon_padbind.c",
+    "carbon_padbind_ps3.inc": "carbon_padbind_ps3.inc",
+    "carbon_padbind_port.h": "carbon_padbind_port.h"
+  },
+  "bindings": {
+    "carbon_padbind.c": {
+      "source": "carbon_padbind.c",
+      "sha256": "2f256ad9ce06f96df6659d77743b49890937555c413e2e1b866699ffcdc458b0",
+      "functions": {
+        "carbon_padbind_cached": {
+          "read": [
+            10264732,
+            10362748
+          ]
+        }
+      }
+    },
+    "carbon_padbind_ps3.inc": {
+      "source": "carbon_padbind_ps3.inc",
+      "sha256": "54a3e42be9777fecc028731cd8881d1880e217a3e2eb6c17dd51f61c65ed819a",
+      "functions": {}
+    },
+    "carbon_padbind_port.h": {
+      "source": "carbon_padbind_port.h",
+      "sha256": "9dcf643ad4e4a3b30f64d2345e195725b23e40ff69aa6a05de513e5cfa2f1202",
+      "functions": {}
+    }
+  },
+  "enabled_providers": []
+}

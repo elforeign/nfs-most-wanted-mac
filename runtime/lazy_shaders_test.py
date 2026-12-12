@@ -140,7 +140,7 @@ def shared_async(text):
 
 
 def vehicles_warm_at_load(render_init):
-    before_join, join, _ = render_init.partition('dispatch_sync(shader_workers[i]')
+    before_join, join, _ = render_init.partition('wait_startup_shaders(')
     return bool(join and render_init.count('rt_vehicles_warm(') == 1 and
                 re.search(r'if \(rt_vehicles_enabled\(\)\)\s*dispatch_async\(shader_workers\[\d\],\s*'
                           r'\^\{\s*@autoreleasepool\s*\{\s*rt_vehicles_warm\(\);', before_join))

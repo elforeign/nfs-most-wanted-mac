@@ -5,7 +5,7 @@
 typedef struct {
     uint64_t generation;
     uint32_t target, type, limit, length;
-    int active, note, owner, player, connected;
+    int active, note, owner, player, connected, primary_accept;
     uint8_t allowed[256];
     char text[640];                    // UTF-8; hidden fields contain only masking characters
 } OskCapture;

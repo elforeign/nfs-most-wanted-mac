@@ -13,6 +13,7 @@
 // last choice in NFSMW.app (USERDATA/app.txt, full screen the first time); NFS_FULLSCREEN=0|1 overrides both.
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #import <objc/runtime.h>
 #import <GameController/GameController.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
@@ -33,6 +34,7 @@ int app_background_run(void);
 int app_request_fullscreen_space(NSWindow *window, int full);
 void render_presentation_changed(void);
 void report_note(const char *fmt, ...);
+uint64_t report_start_tick(void);
 
 // ---------------- window records ----------------
 #define HWND_DESKTOP_H 0x00010000u
@@ -55,10 +57,13 @@ typedef struct {
     int reenter;          // Native Space left for a Borderless change: fill the screen again once it is out
     NSWindow *ns;
     NSView *view;
+    NSTextField *graphics_progress;
 } Win;
 static WinClass classes[MAX_CLASSES];
 static int class_count;
 static Win wins[MAX_WINDOWS];
+static Win *graphics_progress_window;
+static uint64_t graphics_progress_snapshot_at;
 static int headless = -1;
 static int screen_w = 1920, screen_h = 1080, screen_top_inset;   // points; the inset is the camera housing's
 static double screen_scale = 1;
@@ -598,6 +603,8 @@ static void ns_set_fullscreen(Win *w, int full) {
 }
 static void ns_close(Win *w) {
     if (!w->ns) return;
+    w->graphics_progress = nil;
+    if (graphics_progress_window == w) graphics_progress_window = NULL;
     w->ns.delegate = nil;
     [w->ns close];
     NSApp.presentationOptions = NSApplicationPresentationDefault;
@@ -1234,6 +1241,12 @@ static void display_poll(void) {
 }
 
 void user32_script(uint64_t frame, uint64_t draws) {
+    if (graphics_progress_window && draws) {
+        [graphics_progress_window->graphics_progress removeFromSuperview];
+        graphics_progress_window->graphics_progress = nil;
+        graphics_progress_window = NULL;
+        report_note("startup graphics: first game draw");
+    }
 #if NFS_GAME == NFS_GAME_MW
     display_poll();
 #else
@@ -1273,6 +1286,65 @@ void user32_script(uint64_t frame, uint64_t draws) {
         if (*p == ',') ++p;
         if (frame == fr || frame == fr + 4) press(name, frame == fr, frame);
     }
+}
+
+int user32_graphics_progress(uint32_t hwnd, int ready, int total) {
+    Win *w = win(hwnd);
+    if (!w || !w->ns || !w->view) return 0;
+    @autoreleasepool {
+        BOOL first = !w->graphics_progress;
+        if (first) {
+            NSTextField *label = [NSTextField labelWithString:@""];
+            label.textColor = NSColor.whiteColor;
+            label.alignment = NSTextAlignmentCenter;
+            NSRect bounds = w->view.bounds;
+            label.frame = NSMakeRect(0, (NSHeight(bounds) - 22) / 2, NSWidth(bounds), 22);
+            label.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin | NSViewMaxYMargin;
+            [w->view addSubview:label];
+            w->graphics_progress = label;
+            graphics_progress_window = w;
+            if (diag_on && getenv("BOOT_DIAG_SHOTS"))
+                graphics_progress_snapshot_at = report_start_tick() + 2 * NSEC_PER_SEC;
+        }
+        NSString *status = total > ready
+            ? [NSString stringWithFormat:@"%d of %d shaders prepared", ready, total]
+            : [NSString stringWithFormat:@"%d shaders prepared", ready];
+        w->graphics_progress.stringValue = [@"Preparing graphics for this update...  " stringByAppendingString:status];
+        // The guest normally calls ShowWindow after its first Present. Put the
+        // status on screen now and let that call handle focus and fullscreen.
+        if (!w->ns.isVisible) {
+            if (app_background_run()) [w->ns orderBack:nil];
+            else [w->ns orderFront:nil];
+        }
+        [w->ns displayIfNeeded];
+        [CATransaction flush];
+        if (first && w->ns.isVisible) report_note("startup graphics: progress shown");
+        if (graphics_progress_snapshot_at && host_ticks() >= graphics_progress_snapshot_at) {
+            graphics_progress_snapshot_at = 0;
+            BOOL written = NO;
+            NSRect bounds = w->view.bounds;
+            // Before the first drawable, capture the live AppKit cell over the Metal view's background.
+            NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
+                initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)NSWidth(bounds)
+                pixelsHigh:(NSInteger)NSHeight(bounds) bitsPerSample:8 samplesPerPixel:4
+                hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace
+                bytesPerRow:0 bitsPerPixel:0];
+            if (bitmap) {
+                [NSGraphicsContext saveGraphicsState];
+                NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+                [[NSColor colorWithCGColor:w->view.layer.backgroundColor] setFill];
+                NSRectFill(bounds);
+                NSTextField *label = w->graphics_progress;
+                [label.cell drawWithFrame:label.frame inView:w->view];
+                [NSGraphicsContext restoreGraphicsState];
+                NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                NSString *path = [@(diag_dir) stringByAppendingPathComponent:@"startup-graphics.png"];
+                written = [png writeToFile:path atomically:NO];
+            }
+            diag_event("startup_graphics_snapshot: %s", written ? "startup-graphics.png" : "unavailable");
+        }
+    }
+    return 1;
 }
 
 // The D3D9 layer renders into this.

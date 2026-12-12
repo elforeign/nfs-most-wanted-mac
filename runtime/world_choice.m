@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,12 @@
 
 static char instance[33];
 static int identity_loaded, identity_present, identity_valid;
+static CarbonC3FogInputs c3_fog;
+static int c3_fog_ready;
+
+const CarbonC3FogInputs *world_choice_c3_fog(void) {
+    return c3_fog_ready ? &c3_fog : NULL;
+}
 
 static void load_identity(void) {
     if (identity_loaded) return;
@@ -114,18 +121,80 @@ static int matches_digest(FILE *file, id expected) {
     return [expected isEqualToString:@(hex)];
 }
 
-static int prepared_world(const char *root) {
+static int fog_values(id array, float *out, NSUInteger count) {
+    if (![array isKindOfClass:NSArray.class] || [array count] != count) return 0;
+    for (NSUInteger i = 0; i < count; ++i) {
+        id value = array[i];
+        if (![value isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return 0;
+        out[i] = [value floatValue];
+        if (!isfinite(out[i])) return 0;
+    }
+    return 1;
+}
+
+static int fog_range(float value, float low, float high) {
+    return value >= low && value <= high;
+}
+
+static int read_c3_fog(id fog) {
+    if (![fog isKindOfClass:NSDictionary.class]) return 0;
+    id profiles = fog[@"profiles"];
+    if (![profiles isKindOfClass:NSArray.class] || [profiles count] != C3_FOG_PROFILE_COUNT) return 0;
+    CarbonC3FogInputs inputs;
+    for (NSUInteger i = 0; i < C3_FOG_PROFILE_COUNT; ++i) {
+        float v[11];
+        if (!fog_values(profiles[i], v, 11)) return 0;
+        CarbonC3FogProfile *p = &inputs.profiles[i];
+        for (unsigned k = 0; k < 3; ++k) {
+            p->haze[k] = v[k];
+            p->sky[k] = v[k + 3];
+            if (!fog_range(p->haze[k], 0, 1) || !fog_range(p->sky[k], 0, 1) ||
+                p->haze[k] + p->sky[k] < 1e-6f) return 0;
+        }
+        if (!fog_range(v[6], 1e-4f, 1e4f) || !fog_range(v[7], 0, 100) ||
+            !fog_range(v[8], 0, 100) || !fog_range(v[9], 0, 100) ||
+            !fog_range(v[10], -1, 1)) return 0;
+        p->distance_scale = v[6];
+        p->haze_scale = v[7];
+        p->sky_scale = v[8];
+        p->scatter = v[9];
+        p->falloff = v[10];
+    }
+    float optics[5];
+    if (!fog_values(fog[@"optics"], optics, 5) ||
+        !fog_range(optics[0], 1e-8f, optics[1]) || optics[1] > 1 ||
+        !fog_range(optics[2], 0, 1) || optics[2] == 0 ||
+        !fog_range(optics[3], 0, 1) || optics[3] == 0 ||
+        !fog_range(optics[4], 1, 1e6f)) return 0;
+    inputs.beta_min = optics[0];
+    inputs.beta_max = optics[1];
+    inputs.mie_phase = optics[2];
+    inputs.rayleigh_phase = optics[3];
+    inputs.distance_cap = optics[4];
+    c3_fog = inputs;
+    return 1;
+}
+
+static int prepared_world(const char *root, int combined) {
     @autoreleasepool {
         FILE *marker = open_world_file(root, ".setup-combined.json");
-        if (!marker) return reject("Combined preparation record missing or unreadable");
+        if (!marker) return combined ? reject("Combined preparation record missing or unreadable") : 0;
         char buffer[64 * 1024];
         size_t size = fread(buffer, 1, sizeof buffer, marker);
         int valid = feof(marker) && !ferror(marker);
         fclose(marker);
-        if (!valid) return reject("invalid Combined preparation record");
+        if (!valid) return combined ? reject("invalid Combined preparation record") : 0;
         id record = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:buffer length:size]
                                                     options:0 error:NULL];
-        id files = [record isKindOfClass:NSDictionary.class] ? record[@"files"] : nil;
+        if (![record isKindOfClass:NSDictionary.class])
+            return combined ? reject("invalid Combined preparation record") : 0;
+        id fog = record[@"c3_fog"];
+        if (!combined) {
+            c3_fog_ready = read_c3_fog(fog);
+            return 0;
+        }
+        id files = record[@"files"];
         if (![files isKindOfClass:NSDictionary.class]) return reject("invalid Combined preparation record");
 
         const char *names[] = {
@@ -141,6 +210,11 @@ static int prepared_world(const char *root) {
                 fprintf(stderr, "world choice: missing or mismatched prepared file %s\n", names[i]);
                 return -1;
             }
+        }
+        // Older prepared worlds can still launch. Setup supplies fog when rebuilt.
+        if (fog || record[@"schema"]) {
+            if (!read_c3_fog(fog)) return reject("invalid Combined fog inputs");
+            c3_fog_ready = 1;
         }
     }
     return 0;
@@ -165,6 +239,11 @@ int world_choice_check_profile(void) {
 
 int world_choice_init(void) {
     int status = world_choice_check_profile();
+    c3_fog_ready = 0;
+    if (status == 0) {
+        const char *overlay = getenv("NFS_CARBON_TRACK_OVERLAY");
+        if (overlay && *overlay) prepared_world(overlay, 0);
+    }
     if (status <= 0) return status;
     char root[PATH_MAX] = "", token[33] = "", profile[32] = "";
     int selected = read_choice(roots_file_(), root, token, profile);
@@ -175,7 +254,7 @@ int world_choice_init(void) {
         strcpy(root, resolved);
     }
     if (root[0] != '/') return reject("Combined world root must be absolute");
-    if (prepared_world(root)) return -1;
+    if (prepared_world(root, 1)) return -1;
     // Feed the existing consumers and lock the atlas row before settings load.
     if (setenv("NFS_CARBON_TRACK_OVERLAY", root, 1) ||
         setenv("NFS_CARBON_ROUTE_SCALE", "1", 1) ||

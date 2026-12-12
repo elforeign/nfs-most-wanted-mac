@@ -1,4 +1,13 @@
 #include "game_select.h"
+#include "settings.h"
+
+static Setting s_simulation_120hz = {.id = "graphics.simulation_120hz", .category = SET_DISPLAY, .order = 25,
+    .label = "120 Hz simulation", .help = "Try smoother, more responsive driving with this experimental mode after restarting the game.",
+    .type = SET_CHOICE, .choices = (const char *const[]){"Off", "On"},
+    .values = (const char *const[]){"off", "120"}, .nchoices = 2, .def = 0, .env = "NFS_SIMHZ_PRESET", .restart = 1};
+
+void settings_register_simulation(void) { settings_add(&s_simulation_120hz); }
+
 #if NFS_GAME == NFS_GAME_MW
 // settings_port.c - the port's own settings in the F10 menu (settings.h): the NFS_* switches that make sense to
 // users, live where the code allows it. Other branches register theirs the same way from their own files.
@@ -11,7 +20,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 
 #include "host.h"
-#include "settings.h"
 #include "live_picture.h"
 #include "cliprec.h"
 #include "stream_key.h"

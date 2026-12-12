@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "carbon_lan.h": {
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "class": "mixed"
+    },
+    "carbon_lan_discovery.c": {
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "class": "mixed"
+    },
+    "carbon_lan_menu.c": {
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "class": "mixed",
+      "guest_layouts": {
+        "room": "005C7A60 constructs FeOnlineGameRoom: package +C, primary vtable 009D526C, notification 005CC140, destructor 005BEBE0. FEng wrapper A97A78 -> engine; queued package push/pop 005F71C0/005F71E0. Flow A99BBC=3 is frontend; A97B7C is the native room singleton. FE object +1C visibility matches 005A9320.",
+        "objects": "005983F0 returns the package root; 005F3760 returns its FE object. Object +1C is the native visibility/dirty flag (005A9320). The access provenance follows the root-returning call, not a dereference of its code address.",
+        "package": "FeOnlineGameRoom.fng in FRONTB2.BUN: 399 ObjD records. TITLE 03C458C1, subtitle EE60FFCA; accept footer 666D40DF/59AF1946; settings 498C629C/FA1B25AA; car/chat/messenger parents 1D4CB506/64035FE5/CFA78975. PAD_ACCEPT/PAD_BACK hashes 406415E3/911AB364. Native copy/queue ownership 005F0B90/005F2AC0."
+      },
+      "guest_accesses": {
+        "clm_visible": {
+          "read": [
+            5866480
+          ],
+          "write": [
+            5866480
+          ]
+        }
+      }
+    }
+  },
+  "staged_sources": {
+    "carbon_lan.h": "carbon_lan.h",
+    "carbon_lan_discovery.c": "carbon_lan_discovery.c",
+    "carbon_lan_menu.c": "carbon_lan_menu.c"
+  },
+  "bindings": {
+    "carbon_lan.h": {
+      "source": "carbon_lan.h",
+      "sha256": "0dc13f9a3b5734cc91b3a5147c54f7c1cd131d4ec76fe0e4aa326c2d39a61bbb",
+      "functions": {}
+    },
+    "carbon_lan_discovery.c": {
+      "source": "carbon_lan_discovery.c",
+      "sha256": "5fa1fc196ade7cb38fb2d98f35eb12ff0f76e11d309e909b30370b67af7f3f67",
+      "functions": {}
+    },
+    "carbon_lan_menu.c": {
+      "source": "carbon_lan_menu.c",
+      "sha256": "6128c22564c5440ea98971b5a5928381fcab97d555325772f0580c49eb66742d",
+      "functions": {
+        "clm_visible": {
+          "read": [
+            5866480
+          ],
+          "write": [
+            5866480
+          ]
+        }
+      }
+    }
+  },
+  "enabled_providers": []
+}

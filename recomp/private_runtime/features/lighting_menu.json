@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "carbon_lighting_menu.c": {
+      "class": "mixed",
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "guest_layouts": {
+        "video": "A97BA8 is the native Video list. Screen option count +164 and focus +34. Screen vtable +1C finalizes the list with its trailing spacer. Option row wrapper type +3C, option +48. Native OptionToggle name +18, value +1C. Basic slot 4 binds OPTION_4 before the finalizer."
+      }
+    }
+  },
+  "staged_sources": {
+    "carbon_lighting_menu.c": "carbon_lighting_menu.h"
+  },
+  "bindings": {
+    "carbon_lighting_menu.c": {
+      "source": "carbon_lighting_menu.h",
+      "sha256": "452c1464cbc2c9a09a6e9d8d53a8885ef4d1f843e9179a0b0dd2573f1103efbc",
+      "functions": {
+        "lighting_add_row": {
+          "write": [
+            6952288
+          ]
+        }
+      }
+    }
+  },
+  "enabled_providers": []
+}

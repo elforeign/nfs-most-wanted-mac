@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "hooks": [
+    {
+      "address": "0070DAB0",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "0070DAB0",
+        "length": 16,
+        "sha256": "001aefc8a022cdcbf9a63553af9ef3ce65f6552822ace25ed8342c0b6a9309cc"
+      },
+      "provider": "carbon_mirror_allocate",
+      "job": "cc-cmirrorhq"
+    },
+    {
+      "address": "0072E070",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "0072E070",
+        "length": 16,
+        "sha256": "dde0c2c27c8c94761067513c00497af8ab373d984f89fe947bce4a13e464c4f6"
+      },
+      "provider": "carbon_mirror_view_setup",
+      "job": "cc-cmirror2"
+    },
+    {
+      "address": "0070F2F0",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "0070F2F0",
+        "length": 16,
+        "sha256": "ebf8cce8664747627ed1dbb53702bf54bf70c677c9cf2d11961d6e48b10cfb01"
+      },
+      "provider": "carbon_mirror_projection",
+      "job": "cc-cmirror2"
+    },
+    {
+      "address": "0079AE80",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "0079AE80",
+        "length": 16,
+        "sha256": "7109219833ea44c4a9a38797eff6d838ee7d1c9b55d2fedf8365e8fa0bdd50ac"
+      },
+      "provider": "carbon_mirror_register_scenery",
+      "job": "carbon-mirror-lod"
+    }
+  ]
+}

@@ -19,10 +19,22 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path[:0] = [str(ROOT / "tests/setup"), str(ROOT / "tools")]
+from test_backend import synthetic_pc
 from setup_kit import backend as b
 from setup_kit import combined_world as c
 from setup_kit import world_choice as w
+
+
+FOG_OFFSETS = ((0x16560, 0x5DF74, 0x5DF5C), (0x16760, 0x5E0B4, 0x5E09C),
+               (0x16460, 0x5DED4, 0x5DEBC), (0x165E0, 0x5DFC4, 0x5DFAC))
+FOG_PROFILES = [[(n+1)/8, .125, .25, .375, .5, .625, n+1., .25, .5, n+2., -.25]
+                for n in range(4)]
+FOG_OPTICS = [.015625, .125, .0625, .125, 1024.]
+FOG_CAP_RVA = 0x5CC9BC
+FOG_OPTICS_PATCHES = ((0x501938, struct.pack("<2f", *FOG_OPTICS[:2])),
+                      (0x4AFB58, struct.pack("<2f", *FOG_OPTICS[2:4])),
+                      (FOG_CAP_RVA, struct.pack("<f", FOG_OPTICS[4])))
 
 
 def write(path, data):
@@ -42,6 +54,15 @@ def make_world_inputs(mw, carbon, source):
         write(root / f"TRACKS/STREAM{base}.BUN", bytes(16))
         write(root / "GLOBAL/GAMEPLAY.BIN", b"synthetic gameplay")
         write(root / "GLOBAL/ATTRIBUTES.BIN", b"synthetic attributes")
+    with (mw / "GLOBAL/ATTRIBUTES.BIN").open("wb") as stream:
+        for (layout, scatter, falloff), values in zip(FOG_OFFSETS, FOG_PROFILES):
+            for offset, fields in ((layout + 0x30, values[:3]), (layout + 0x70, values[3:6]),
+                                   (layout + 0x50, values[6:9]), (scatter, values[9:10]),
+                                   (falloff, values[10:])):
+                stream.seek(offset)
+                stream.write(struct.pack(f"<{len(fields)}f", *fields))
+    _, offsets = synthetic_pc(mw, source, rva_patches=FOG_OPTICS_PATCHES)
+    return offsets
 
 
 class PreparationTests(unittest.TestCase):
@@ -51,7 +72,7 @@ class PreparationTests(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.mw, self.carbon = self.root / "mw", self.root / "carbon"
         self.source, self.out, self.cache = (self.root / n for n in ("source", "stage/combined", "cache"))
-        make_world_inputs(self.mw, self.carbon, self.source)
+        self.exe_offsets = make_world_inputs(self.mw, self.carbon, self.source)
         self.calls = []
 
     def runner(self, argv):
@@ -126,8 +147,46 @@ class PreparationTests(unittest.TestCase):
         write(self.source / 'runtime/huff.h', b'changed native decoder header')
         header_changed = self.prepare()['key']
         self.assertNotEqual(changed, header_changed)
-        with mock.patch.dict(c.MODE, schema=2):
+        with mock.patch.dict(c.MODE, schema=c.MODE["schema"] + 1):
             self.assertNotEqual(header_changed, self.prepare()['key'])
+
+    def test_fog_is_in_the_preparation_record_and_checked_on_reuse(self):
+        first = self.prepare()
+        marker = self.cache / first['key'] / c.MARKER
+        initial = json.loads(marker.read_text())
+        self.assertEqual(initial['schema'], c.MODE['schema'])
+        self.assertEqual(initial['c3_fog'], {'profiles': FOG_PROFILES, 'optics': FOG_OPTICS})
+        saved = json.loads(marker.read_text())
+        del saved['c3_fog']
+        marker.write_text(json.dumps(saved))
+        self.assertFalse(self.prepare()['reused'])
+        self.assertEqual(json.loads(marker.read_text()), initial)
+        saved = json.loads(marker.read_text())
+        saved['c3_fog']['profiles'][1][0] = .75
+        marker.write_text(json.dumps(saved))
+        self.assertFalse(self.prepare()['reused'])
+        self.assertEqual(json.loads(marker.read_text()), initial)
+
+    def test_invalid_fog_sources_fail_before_converting(self):
+        path = self.mw / 'GLOBAL/ATTRIBUTES.BIN'
+        original = path.read_bytes()
+        path.write_bytes(original[:0x5E0B4])
+        with self.assertRaisesRegex(b.SetupError, 'cannot read fog profiles'):
+            self.prepare()
+        for value in (float('nan'), 0., -1.):
+            invalid = bytearray(original)
+            struct.pack_into('<f', invalid, FOG_OFFSETS[0][0] + 0x50, value)
+            path.write_bytes(invalid)
+            with self.assertRaisesRegex(b.SetupError, 'invalid fog profile'):
+                self.prepare()
+        path.write_bytes(original)
+        with (self.mw / 'speed.exe').open('r+b') as stream:
+            stream.seek(self.exe_offsets['.rsrc'] + FOG_CAP_RVA - 0x5C7000)
+            stream.write(struct.pack('<f', float('inf')))
+        with self.assertRaisesRegex(b.SetupError, 'invalid fog optics'):
+            self.prepare()
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.cache.exists())
 
     def test_truncated_stream_fails_before_staging(self):
         for root, base in ((self.mw, 'L2RA'), (self.carbon, 'L5RA')):

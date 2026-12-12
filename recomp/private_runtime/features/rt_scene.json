@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "game_rt_scene.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "guest_layouts": {
+        "view": "Primary color/depth owners AB04F4/AB04F8; racing flow A99BBC=6. B4AF90 points to the primary row-vector camera block; VP at +80. Pinned rigid WORLDREFLECT SM3 clip position is dot(v0,c0..c3).",
+        "scenery": "007A73F0 cdecl loader, chunk at esp+4. Header list sentinel B70640; section ID +0C, model table/count +18/+1C, placement table/count +20/+24. Model keys at +18 within 72-byte rows; placement model index +54, flags +0C within 96-byte rows. Active override table pointer/count B69BE0/B69BE4, six-byte rows.",
+        "dynamic": "007BF7C0 roster B77DB4/B77DBC; dispatch targets 007E1160 and 007E16A0 bind CRI +40, handle +2C and the live pose and wheel blocks. 007CCA20 also traverses AA269C/AA26A4. 007C45C0 walks B76D18 using WorldModel links at +10 and hierarchy root/activation +24/+28.",
+        "deformation": "00714CC0 remaps 16 palette matrices with mesh +1E..+2D. 0071E540 and 0070D650 resolve native PCA coefficient parameters 67..69 for XYZ."
+      }
+    }
+  },
+  "staged_sources": {
+    "game_rt_scene.h": "game_rt_scene.h"
+  },
+  "bindings": {
+    "game_rt_scene.h": {
+      "source": "game_rt_scene.h",
+      "sha256": "58b911c9492e293e9bab150cdaeef8b93323021577d5f515ada4f9fc4cea9840",
+      "functions": {
+        "collect_guest": {
+          "read": [
+            10900308
+          ]
+        }
+      }
+    }
+  },
+  "enabled_providers": []
+}

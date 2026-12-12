@@ -16,3 +16,21 @@ int world_choice_check_profile(void);
 // Bundle identity only; does not create directories or read the manifest.
 // NULL retains the standalone Carbon profile.
 const char *world_choice_profile(void);
+
+typedef struct {
+    float haze[3], sky[3];
+    float distance_scale, haze_scale, sky_scale, scatter, falloff;
+} CarbonC3FogProfile;
+
+enum {
+    C3_FOG_SUNNY_HIGH, C3_FOG_SUNNY_LOW, C3_FOG_CLOUDY_HIGH, C3_FOG_CLOUDY_LOW,
+    C3_FOG_PROFILE_COUNT
+};
+
+typedef struct {
+    CarbonC3FogProfile profiles[C3_FOG_PROFILE_COUNT];
+    float beta_min, beta_max, mie_phase, rayleigh_phase, distance_cap;
+} CarbonC3FogInputs;
+
+// Prepared player data, loaded at startup. NULL when the world has no fog inputs.
+const CarbonC3FogInputs *world_choice_c3_fog(void);

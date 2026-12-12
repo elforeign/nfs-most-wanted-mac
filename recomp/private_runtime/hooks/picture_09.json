@@ -1,0 +1,159 @@
+{
+  "version": 1,
+  "hooks": [
+    {
+      "address": "00761150",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "00761150",
+        "length": 16,
+        "sha256": "75f0a784fad7c02377c5c4bbd0d05ce2d554302167e14d5ed430f555a6459868"
+      },
+      "provider": "carbon_simrate_batch",
+      "job": "A3.9 stage 1a"
+    },
+    {
+      "address": "00764980",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "00764980",
+        "length": 16,
+        "sha256": "cd9e958669f786bb6cc659a395850c47d7ba41a75bdd0560934dbe7f563c19c4"
+      },
+      "provider": "carbon_simrate_construct",
+      "job": "A3.9 stage 1a"
+    },
+    {
+      "address": "0076ACE0",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "0076ACE0",
+        "length": 16,
+        "sha256": "ea56c458ea6ecf20c353e9355e37ed2477e9ee0e142afdf789965241be2765b7"
+      },
+      "provider": "carbon_simrate_advance",
+      "job": "A3.9 stage 1a"
+    },
+    {
+      "address": "00760C70",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "00760C70",
+        "length": 16,
+        "sha256": "aa6ac08d97cef41bc2cfb1727b2f2b6d8cf1fca48672b158673d56ac7f4bd9bb"
+      },
+      "provider": "carbon_simrate_task",
+      "job": "A3.9 stage 1a"
+    },
+    {
+      "address": "00769A20",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "00769A20",
+        "length": 16,
+        "sha256": "e8bfe6f0b76b6c81c932cc46d634f3c439282e54cc887a3c035e185c7fae83bb"
+      },
+      "provider": "carbon_simrate_intro",
+      "job": "A3.9 stage 1b"
+    },
+    {
+      "address": "006BE570",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "006BE570",
+        "length": 16,
+        "sha256": "93ad8eaeb3213a0796dd858afc607ecc69859387686c86d14f5a55ecccffe06b"
+      },
+      "provider": "carbon_simrate_drift",
+      "job": "A3.9 stage 1b"
+    },
+    {
+      "address": "00449820",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "00449820",
+        "length": 16,
+        "sha256": "3dc7e9301f6bc9fe21523e0a9013ae48b207e83fabe7832a3713a59be933e1e2"
+      },
+      "provider": "carbon_simrate_busted",
+      "job": "G2 stage 5"
+    },
+    {
+      "address": "006EF990",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "006EF990",
+        "length": 16,
+        "sha256": "168291d53fdc009acf6f9abf0b1a7f588a11026340f0f76a6fb1d7e10d347d83"
+      },
+      "provider": "carbon_simrate_burnout",
+      "job": "G2 Carbon launch"
+    },
+    {
+      "address": "006EE920",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "006EE920",
+        "length": 16,
+        "sha256": "df7a1f9cbe2b1acab6d265f06b95bf658e6d13edd3969b484c7e2783cf8073e9"
+      },
+      "provider": "carbon_simrate_tire",
+      "job": "G2 Carbon launch"
+    },
+    {
+      "address": "006DF6D0",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "006DF6D0",
+        "length": 16,
+        "sha256": "639dd990d929e3b411dc1ce016e00c46ded45beeb807e992b744626196ac6d45"
+      },
+      "provider": "carbon_simrate_checksign",
+      "job": "G2 Carbon launch"
+    },
+    {
+      "address": "00703A70",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "00703A70",
+        "length": 16,
+        "sha256": "605eccabcb51d8501a66b35ae08ce4d958e94abc565603f48a0d4abc621aea2c"
+      },
+      "provider": "carbon_simrate_chassis",
+      "job": "G2 Carbon cadence"
+    },
+    {
+      "address": "006FFE60",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "006FFE60",
+        "length": 16,
+        "sha256": "b926afcff5474faae7b018de68693db5885eba99aa2d1cc7c1b299397aa94277"
+      },
+      "provider": "carbon_simrate_engine",
+      "job": "G2 Carbon cadence"
+    },
+    {
+      "address": "00704620",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "00704620",
+        "length": 16,
+        "sha256": "5687ccf3b0824da22a58f7393b2672823b4da18cda3b54583e389b8b42e62667"
+      },
+      "provider": "carbon_simrate_simple",
+      "job": "G2 Carbon AI cadence"
+    },
+    {
+      "address": "0045E690",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "0045E690",
+        "length": 16,
+        "sha256": "da784de9d24d512102cd614699d32205620230d677fd98e5932c68c7c2c77e78"
+      },
+      "provider": "carbon_simrate_nis",
+      "job": "G2 rolling-start hand-over"
+    }
+  ]
+}

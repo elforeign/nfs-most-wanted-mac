@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "hooks": [
+    {
+      "address": "00738980",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "00738980",
+        "length": 16,
+        "sha256": "a3aae317cb1a1e120dbd9688aaf13d7fe5ab5a494da98010c5227a265dc6bfb3"
+      },
+      "provider": "carbon_bounce_accumulate",
+      "job": "C3"
+    },
+    {
+      "address": "00738A50",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "00738A50",
+        "length": 16,
+        "sha256": "4ac2cd5e1b528bc7d6c469cfa4db130ee70f315fad082182ba1f0024d62c8b31"
+      },
+      "provider": "carbon_bounce_rotate",
+      "job": "C3"
+    },
+    {
+      "address": "00738D70",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "00738D70",
+        "length": 16,
+        "sha256": "d80b5f2b39664327cd669566a82232e746e72b9f0264f597febf12124254e9fb"
+      },
+      "provider": "carbon_bounce_normalize",
+      "job": "C3"
+    }
+  ]
+}

@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "carbon_padfx.c": {
+      "class": "mixed",
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "carbon_padfx.h": {
+      "class": "shared",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "carbon_padfx_backend.h": {
+      "class": "shared",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "carbon_padfx_output.h": {
+      "class": "shared",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    }
+  },
+  "staged_sources": {
+    "carbon_padfx.c": "carbon_padfx.c",
+    "carbon_padfx.h": "carbon_padfx.h",
+    "carbon_padfx_backend.h": "carbon_padfx_backend.h",
+    "carbon_padfx_output.h": "carbon_padfx_output.h"
+  },
+  "bindings": {
+    "carbon_padfx.c": {
+      "source": "carbon_padfx.c",
+      "sha256": "e15b6ed7a58f4a73fdf4bdb96c51b226d7b021cc4920aa1761d6f8ce6510d972",
+      "functions": {}
+    },
+    "carbon_padfx.h": {
+      "source": "carbon_padfx.h",
+      "sha256": "dd728e01ba65b3b38d9795433d38d15cfa5dd3dce26f74cf14abd12b2152b2d8",
+      "functions": {}
+    },
+    "carbon_padfx_backend.h": {
+      "source": "carbon_padfx_backend.h",
+      "sha256": "483543330fa1148520308f0ba68d3d3da6637e5f0aba48a3cee9e73dec07f872",
+      "functions": {}
+    },
+    "carbon_padfx_output.h": {
+      "source": "carbon_padfx_output.h",
+      "sha256": "15e20044d97c76eab62fc187480224818253e73a0d2a4aa6fedbbe23b514ebaa",
+      "functions": {}
+    }
+  },
+  "enabled_providers": [
+    "padfx_close",
+    "padfx_connect",
+    "padfx_disconnect",
+    "padfx_player_update",
+    "padfx_stop",
+    "padfx_update",
+    "padlink_battery",
+    "padlink_detach",
+    "padlink_select",
+    "rumble_close",
+    "rumble_select",
+    "rumble_update"
+  ]
+}

@@ -5,6 +5,8 @@ and enables 4/4 coast features (omitted hook 0/2 and 0/4). Carbon keeps 2/2
 profile files byte-identical (shared-profile mutation changes 1/2). Missing
 and mismatched halves and a cross-profile manifest return 2 (unchecked
 mutations return 0 and reach the boot fixture).
+The old Carbon export lacks the fog provider. A legacy prepared world still
+launches with 3/4 features. A damaged new fog record returns 2.
 """
 import hashlib
 import json
@@ -36,6 +38,7 @@ HARNESS = r'''
 #include <unistd.h>
 #include "game_select.h"
 #include "roots.h"
+#include "world_choice.h"
 
 const char *game_dir;
 int carbon_gin_path(char *path, size_t size, uint32_t access, uint32_t disp) {
@@ -174,9 +177,10 @@ def launch(exe, game, home, **overrides):
 
 
 def main():
-    if not (CARBON / "carbon_c3fog.h").is_file():
-        print("SKIP: four-feature fixture requires the C3 fog implementation")
+    if not (CARBON / "file_overlay.h").is_file():
+        print("SKIP: Carbon runtime sources absent")
         return 3
+    assert (CARBON / "carbon_c3fog.h").is_file(), "Combined Carbon export is missing the coast fog provider"
     with tempfile.TemporaryDirectory(prefix="combp2_") as scratch:
         tmp = Path(scratch).resolve()
         good = compile_fixture(tmp, "good")
@@ -198,10 +202,15 @@ def main():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(f"{label}-{i}")
-        (world / ".setup-combined.json").write_text(json.dumps({
+        marker = world / ".setup-combined.json"
+        record = {
             "key": "1" * 64,
             "files": {name: hashlib.sha256((world / name).read_bytes()).hexdigest() for name in TRACKS + HUD},
-        }))
+        }
+        profile_values = [.125, .25, .375, .5, .625, .75, 2., .25, .5, 1., -.25]
+        fog = {"profiles": [profile_values] * 4, "optics": [.015625, .125, .0625, .125, 1024.]}
+        prepared = {**record, "schema": 2, "c3_fog": fog}
+        marker.write_text(json.dumps(prepared))
         manifest = profile / "roots.txt"
         content = f"pc_root={game}\ninstance_id={TOKEN}\nprofile=Combined\ncombined_root={world}\n"
         manifest.write_text(content)
@@ -215,7 +224,7 @@ def main():
         assert (old["redirects"], old["file0"], old["file1"]) == ("0", "retail-0", "retail-1"), old
         assert old["pc"] == "/standalone/carbon" and old["userdata"] == str(standalone), old
         forced = start(retail, NFS_CARBON_TRACK_OVERLAY=str(world))
-        assert forced["redirects"] == "2", forced
+        assert forced["redirects"] == "2" and forced["features"] == "1001", forced
 
         (standalone / "registry.txt").write_bytes(b"standalone settings")
         snapshot = {p.name: p.read_bytes() for p in standalone.iterdir()}
@@ -235,6 +244,17 @@ def main():
         def refused(reason, **env):
             result, values = launch(combined, game, home, **env)
             assert result.returncode == 2 and not values and reason in result.stderr, (result.stderr, values)
+
+        marker.write_text(json.dumps(record))
+        assert start(combined)["features"] == "1110"
+        assert start(retail, NFS_CARBON_TRACK_OVERLAY=str(world))["features"] == "1000"
+        marker.write_text(json.dumps({**record, "schema": 2}))
+        refused("invalid Combined fog inputs")
+        for invalid in ([], [False, *profile_values[1:]], [*profile_values[:6], 0, *profile_values[7:]]):
+            invalid_fog = {**fog, "profiles": [invalid, *fog["profiles"][1:]]}
+            marker.write_text(json.dumps({**prepared, "c3_fog": invalid_fog}))
+            refused("invalid Combined fog inputs")
+        marker.write_text(json.dumps(prepared))
 
         for name in TRACKS + HUD:
             path = world / name

@@ -344,8 +344,9 @@ def main():
         'rollback': (core, bodies.replace('f_004611C0(c);', 'c->esp+=4;')),
         'stale': (core.replace('e.generation != s->generation', '0'), bodies),
         'ownership': (core.replace('port == s->owner && connected', 'connected'), bodies),
-        'mapping': (core.replace('edge & 4) osk_queue(s->generation, OSK_ACCEPT', 'edge & 128) osk_queue(s->generation, OSK_ACCEPT'), bodies),
-        'opening': (core.replace('armed[port] = 0; }', 'armed[port] = 1; }'), bodies),
+        'mapping': (core.replace('edge & accept_button) osk_queue(s->generation, OSK_ACCEPT', 'edge & 128) osk_queue(s->generation, OSK_ACCEPT'), bodies),
+        'opening': (core.replace('armed[port] = s->active && s->primary_accept && port == s->owner && connected;',
+                                 'armed[port] = 1;'), bodies),
         'held': (core.replace('else if (held[port]) taking = 1;', 'else if (held[port]) taking = 0;'), bodies),
         'device switch': (core.replace('prompts_last_input() != 1) continue;', '0) continue;'), bodies),
         'hold repeat': (core.replace('text_delete_repeat(&delete_at[port], (buttons & 2) != 0, now)', '(edge & 2) != 0'), bodies),
@@ -354,7 +355,7 @@ def main():
         'old note bytes': (old_note, bodies),
     }
     start = core.index('            // R3 alone clears on release;')
-    end = core.index('            if (edge & 4)', start)
+    end = core.index('            if (edge & accept_button)', start)
     variants['r3 press baseline'] = (core[:start] + R3_PRESS_BASELINE + core[end:], bodies)
     with tempfile.TemporaryDirectory(prefix='osk-test-') as d:
         for name, (bridge, guest) in variants.items():

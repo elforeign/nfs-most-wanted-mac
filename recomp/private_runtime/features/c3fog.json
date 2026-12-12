@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "carbon_c3fog.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "guest_layouts": {
+        "view": "AB08F4+4 active view ID. B4AF10 + ID*80 has camera +40, lighting +6C and weather at lighting+290. AB0A78 is the frame. Use 007A3290 this=B69CD0 with camera+40; row +C ID and +10/+12 count/entries. B77E84=12349 identifies the coast graph.",
+        "world": "0071ECB0 receives the effect in ECX, index +4 is WORLD=0, D3DX effect +44, parameter handles +70+index*28 for colour 47 and value 49. Vector Get/Set at vtable +8C/+88. The draw commits before submission. CommitChanges is vtable +104. Neutral D65 projects the same luminance and opacity and shares the colour with the active dome."
+      }
+    }
+  },
+  "staged_sources": {
+    "carbon_c3fog.h": "carbon_c3fog.h"
+  },
+  "bindings": {
+    "carbon_c3fog.h": {
+      "source": "carbon_c3fog.h",
+      "sha256": "1a6c2375fb3ab94b404831818aec1f2531e6c59dbbd17339d1dd67098eb247e5",
+      "functions": {
+        "carbon_c3fog_region": {
+          "read": [
+            8008336
+          ]
+        }
+      }
+    }
+  },
+  "enabled_providers": []
+}

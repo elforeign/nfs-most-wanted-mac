@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.15.0
+
+- **First launch after an update:** a progress line appears within about 2 seconds while graphics are prepared, and the game is ready sooner.
+- **Combined world (Setup's World choice):** Setup run from Most Wanted no longer stops at "Translating Carbon". The coast fog is now built from your own files, and light rain no longer shows a bright wet-road step where Rockport meets Palmont.
+- **Combined, new profile:** the name screen and the save prompt accept pad A and Enter again, and a resting mouse pointer no longer changes the choice.
+- **120 Hz simulation:** F10 now has a "120 Hz simulation" row for 120 Hz displays. It is Off by default.
+
 ## 4.14.2
 
 - **Smoother start:** the hitch when the world appears after loading is shorter, and the first frames no longer stall on shader builds.

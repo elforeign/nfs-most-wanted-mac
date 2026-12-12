@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "hooks": [
+    {
+      "address": "007A4BA0",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "007A4BA0",
+        "length": 16,
+        "sha256": "5add08a50a1d0969f4ad66de99906963c89891fa903bdc1ae64c03d590876cdb"
+      },
+      "provider": "carbon_coast_cull",
+      "job": "C3"
+    }
+  ]
+}

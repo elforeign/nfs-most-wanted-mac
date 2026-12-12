@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "carbon_road_headlight.c": {
+      "class": "mixed",
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "guest_layouts": {
+        "world": "0071E660 receives the per-draw row-major world matrix as its first stack argument. AB0ABC is the device; slot 94 uploads c244..247 after native SetWorld, resetting the selector. The final effect-1 draw selects c247.w from material+30 tag 00010001; all placements, including baked deck copies, use the uploaded world columns. Native materials reset the selector to zero. No optional daylight dependency."
+      }
+    }
+  },
+  "staged_sources": {
+    "carbon_road_headlight.c": "carbon_road_headlight.h"
+  },
+  "bindings": {
+    "carbon_road_headlight.c": {
+      "source": "carbon_road_headlight.h",
+      "sha256": "23d9e49d77a1abe09fe03aa8e1e9fc9d139ea7173b52a34cf91a5c663bc02107",
+      "functions": {}
+    }
+  },
+  "enabled_providers": []
+}

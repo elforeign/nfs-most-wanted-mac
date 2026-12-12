@@ -87,6 +87,14 @@ What changed in each version: [changelog](CHANGELOG.md).
 **[NFS Carbon Native](https://github.com/elforeign/nfs-carbon-mac)** is the same kind of port for Need for Speed:
 Carbon (2006), in its own repository. It installs alone and needs only your Carbon PC files.
 
+### Combined world: Rockport and Palmont
+
+Setup's welcome page has a **World** choice: **Original** (the game alone) or **Combined**. Combined joins Most Wanted's
+Rockport and Carbon's Palmont into one drivable map. It needs **both** your own Most Wanted and Carbon PC folders, and
+Setup builds it on your Mac from them; nothing extra is downloaded. Setup shows the disk space it needs (app and profile)
+and a time estimate. It installs a separate app with a fresh profile; your standalone apps and Most Wanted career saves are
+not touched, and saves do not transfer between them.
+
 ## Credits and licenses
 
 Unofficial; not affiliated with or endorsed by Electronic Arts, Criterion Games or Black Box. *Need for Speed* and

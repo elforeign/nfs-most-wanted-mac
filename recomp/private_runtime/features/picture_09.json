@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "carbon_simrate.c": {
+      "class": "mixed",
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    }
+  },
+  "staged_sources": {
+    "carbon_simrate.c": "carbon_simrate.c"
+  },
+  "bindings": {
+    "carbon_simrate.c": {
+      "source": "carbon_simrate.c",
+      "sha256": "2d4525dc0e5d1ab5146ae61e6718ae9a8394e4a75d45236eda05002201051d2e",
+      "functions": {
+        "carbon_simrate_step": {
+          "write": [
+            10402668
+          ]
+        },
+        "carbon_simrate_advance": {
+          "read": [
+            6343504,
+            7717456,
+            10232972,
+            10402664
+          ]
+        },
+        "carbon_simrate_burnout": {
+          "read": [
+            10233992
+          ]
+        },
+        "carbon_simrate_checksign": {
+          "read": [
+            10892692
+          ]
+        },
+        "carbon_simrate_real_time": {
+          "read": [
+            10233444,
+            10314580,
+            10367456
+          ]
+        }
+      }
+    }
+  },
+  "enabled_providers": []
+}

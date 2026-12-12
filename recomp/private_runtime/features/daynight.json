@@ -1,0 +1,141 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "carbon_daynight.c": {
+      "class": "mixed",
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "guest_layouts": {
+        "tod": "B77F34 points to the time-of-day object; +20 diffuse, +30 ambient. A99BBC flow 6; A6C204 racing baked power/brightness. B4295C points to native fog RGB. Advance uses A99A5C real dt; +150 sun position and +160 normalized light; callbacks use AB0ABC device vtable slot 94. VS c240..242 carry the clock lighting. Neutral D65 also uploads c249 (linear bake luminance, direct moon Y) and reads the PC specular at TOD +40. World Neutral reconstructs only diffuse/ambient/specular from collection layout pointers +C4/D4/E4/F4 (visual treatment) or +104/114/124/134, native weather +140 and high-sun +144; A65394 selects the quartet. gen/attrib_light_data.inc supplies the same X360 field overlay as the reference (NFS_LIGHT_DATA=pc retains PC). Post-clock direct uses the live solar elevation and shared adapted source white; ambient uses shared Y-preserving 2/3 desaturation. Guest fields remain unchanged.",
+        "sky": "B77F34 block +70 sky and +80 haze; B4295C fog RGB and +10..24 native distances/falloff. AB0ABC device slot 109 uploads pixel c14..16 after the sky callback. 0073E890 takes its fog destination as the second stack argument. The native dome and cloud transport apply in every camera row. NFS_CARBON_MOON_ORBIT=on uploads PS c17 for the disc centre at the opposing orbit, retaining native c11 tint; default off outside Neutral D65. Neutral D65 always uploads PS c17..18 for the centre and original disc luminance. Neutral D65 uses the luminance of the active scenery fog record at the horizon of both dome terms.",
+        "clock": "A98284 race status +6A14 active race, +6A18 mode (3 Career), +6A1C event identity; B4CFE0 simulation +24 state 4 paused. Clock settings are environment-only.",
+        "facade": "0071ECB0 receives draw at stack+10, draw+1C material. Material+30 word 00050019 selects source effect 5; native loader resolves low ushort 25. Device slots 94/109 upload reserved VS c243 and PS c31 before CommitChanges. Live Neutral ambient RGB times the record W and brightness=2; c243.w / c31.x carry the day weight (1 - clock night; 0 with the clock absent, unready or outside flow 6), blending over the native colour. Material+30 word 00060000 marks source trees on native effect 0: unless NFS_DAYNIGHT_TREES=0/off, VS c250/c251 carry the source tree terms around that draw only (c251.w wrap > 0) and are zeroed after it.",
+        "reflect": "Material+30 word 00010001 selects source reflective transport on native effect 1. Draw+0C/+14 retain normal/specular texture handles from material+19/+1B; device slots 65/69 bind reserved s5/s6. VS c248 light, PS c21..25 live world Neutral terms, c31.y day weight (1 - clock night; 0 with the clock absent, unready or outside flow 6) blending over the native output. Native effect 1 resets the weight; fog and native beams remain. Native weather is active view AB08F4+4, B4AF7C+view*80 pointer, +28C rain scalar, as read by 00748B50; A650E0 is pass brightness. VS c247.w selects the road position transform from this exact material tag on every effect-1 draw, independently of clock/day weight; native draws reset it. With the clock enabled in the 12349-segment joined overlay, the first two source-road world bounds select a native pavement collar: GetVertexShaderConstantF slot 95 reads c244..246; 0055CFD0 resolves native diffuse/normal 44709798/447097A2 on each draw, TextureInfo+0 platform+10 device texture. PS s7/s8, c26/c27 UV planes, c28 spatial weight, c24/c29 native bake fit, c30 optional luminance and c31.w eligibility borrow the native result through the first 4 m and blend back over 40 m. Borrowed normal samples use the UV-derived native tangent frame (handedness -1), reprojected into the draw frame before spatial blending; the four native normal-filter offsets use the borrowed UV derivatives. Full texture operands are retained before native destination aliasing, preserving their original LOD bias. At night, c18 defines the mouth cut plane and c19 drives the road-axis taper through 8 m of deck. The projector samples across the cut on the native side and blends back into the deck. At the Rockport cut, c20 defines the lateral limit of the wet collar. c31.x enables the Rockport wet SM3 path on both sides of the cut. c24.xyz carry the deck bake gain, partial-rain weight and projected reflection limit. The correction peaks at half rain intensity and falls to zero at the dry and saturated endpoints. Off and unloaded textures retain the previous road path.",
+        "grade": "0071D4E0(this, technique, effect) is called only by the final treatment 00726AF0, just before its full-screen draw; B42FE8 is the visual-treatment effect. Unless NFS_DAYNIGHT_GRADE=0/off the visualtreatment (3879B8C8D72DF0CB) and visualtreatment_enchanced (5AD9EA49CAC6D49B) programs blend their 3D grade toward saturate(input) by PS c31.z, uploaded after 0071D4E0: the day weight inside converted Rockport (overlay, A73358 sky enabled, camera visibility row contains reserved section 2100 and native primary dome B77918 = ED85BA82), else 0. Neutral D65 uses weight 1 in every view and preserves float highlights above code value 1. Grade proof is independent of presenter transfer: both cities/programs retain reference grey and computed Neutral noon; shared sRGB transport is checked separately, without establishing float composition parity. Optional NFS_DAYNIGHT_MW_GRADE=on with Retail MW uses source record 3, point/clamp s7 SPLINE R/G, c26..28 source constants, and r6..11 scratch. Native bloom RGB dot (.6125,.5154,.0721) adapts filtered luminance; native bloom alpha is not source filtered luminance. Ordinary bloom is added after the replacement grade. Enhanced replaces its desaturation block before bloom/fade/exposure. The existing Rockport daylight scope applies; Off preserves previous token bytes.",
+        "view": "007AFB70 stack +4 view/+8 sky mode; view+40 camera, camera+40 render XYZ. 007A3290 this=B69CD0 returns row +10 u16 count/+12 u16 sections. Section 2100 marks imported scenery for the colour grade only; no sky model is rebound."
+      }
+    },
+    "carbon_daynight_shader.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "carbon_daynight_sky.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "carbon_worldreflect_shader.inc": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "carbon_daynight_grade.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "carbon_mw_grade.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    }
+  },
+  "staged_sources": {
+    "carbon_daynight.c": "carbon_daynight.h",
+    "carbon_daynight_shader.h": "carbon_daynight_shader.h",
+    "carbon_daynight_sky.h": "carbon_daynight_sky.h",
+    "carbon_worldreflect_shader.inc": "carbon_worldreflect_shader.inc",
+    "carbon_daynight_grade.h": "carbon_daynight_grade.h",
+    "carbon_mw_grade.h": "carbon_mw_grade.h"
+  },
+  "bindings": {
+    "carbon_daynight.c": {
+      "source": "carbon_daynight.h",
+      "sha256": "c63ccfd3518020f5d8ac9772052e28f545c896152d1dd607786c2440080ea8c0",
+      "functions": {
+        "carbon_dn_world_record": {
+          "read": [
+            10900372
+          ]
+        },
+        "carbon_dn_link_pavement": {
+          "read": [
+            5623760
+          ]
+        }
+      }
+    },
+    "carbon_daynight_shader.h": {
+      "source": "carbon_daynight_shader.h",
+      "sha256": "6ba65776e2b5c85a731611c40f213dbe9585c49f4dc20fa1541561a0b5a3a755",
+      "functions": {}
+    },
+    "carbon_daynight_sky.h": {
+      "source": "carbon_daynight_sky.h",
+      "sha256": "0f1bc67031544b32ece7883457b785d815d84dcbc9ad6911e0e4b77ac0458172",
+      "functions": {
+        "carbon_daynight_view": {
+          "read": [
+            8008336,
+            10957656
+          ]
+        }
+      }
+    },
+    "carbon_worldreflect_shader.inc": {
+      "source": "carbon_worldreflect_shader.inc",
+      "sha256": "30d121e4ed313e813d02ef062710289759a93ac37f7ffefc1e6ad28a3d75a59e",
+      "functions": {}
+    },
+    "carbon_daynight_grade.h": {
+      "source": "carbon_daynight_grade.h",
+      "sha256": "261509da984a3accd765f6ab48d0c2e882cfbaed65ca6e1be828bac5f6d404d6",
+      "functions": {
+        "carbon_dn_grade_weight": {
+          "read": [
+            10957656
+          ]
+        }
+      }
+    },
+    "carbon_mw_grade.h": {
+      "source": "carbon_mw_grade.h",
+      "sha256": "19884fd0bb2abf70fd6903930658541de1ac45b20ce3e52c3ec594b085b90ab3",
+      "functions": {}
+    }
+  },
+  "enabled_providers": []
+}

@@ -7,15 +7,17 @@ follows the serialized checks; this module does not install or launch an app.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 
-MODE = {"schema": 1, "zones": False, "shift": (5056, -1728),
+MODE = {"schema": 2, "zones": False, "shift": (5056, -1728),
         "street_lamps": True, "layout": "shared"}
 # Full Combined install reference: wall time, then installed profile plus app.
 REFERENCE_INSTALL_SECONDS = 720
@@ -140,6 +142,66 @@ def _canonical_root(root):
     return root
 
 
+def _fog_inputs(mw, source):
+    """Read the treatment-on lighting records and WORLD optics from MW PC v1.3."""
+    from .backend import case_child
+
+    def floats(stream, offset, count):
+        stream.seek(offset)
+        return list(struct.unpack(f"<{count}f", stream.read(4 * count)))
+
+    # Sunny high/low, then overcast high/low: layout, scatter and falloff offsets.
+    records = ((0x16560, 0x5DF74, 0x5DF5C), (0x16760, 0x5E0B4, 0x5E09C),
+               (0x16460, 0x5DED4, 0x5DEBC), (0x165E0, 0x5DFC4, 0x5DFAC))
+    attributes = case_child(case_child(mw, "GLOBAL"), "ATTRIBUTES.BIN")
+    try:
+        profiles = []
+        with attributes.open("rb") as stream:
+            for layout, scatter, falloff in records:
+                haze = floats(stream, layout + 0x30, 3)
+                sky = floats(stream, layout + 0x70, 3)
+                distance, haze_scale, sky_scale = floats(stream, layout + 0x50, 3)
+                [light] = floats(stream, scatter, 1)
+                [phase] = floats(stream, falloff, 1)
+                if (not all(0 <= v <= 1 for v in haze + sky)
+                        or any(h + s < 1e-6 for h, s in zip(haze, sky))
+                        or not 1e-4 <= distance <= 1e4
+                        or not all(0 <= v <= 100 for v in (haze_scale, sky_scale, light))
+                        or not -1 <= phase <= 1):
+                    raise _error("invalid fog profile in Most Wanted GLOBAL/ATTRIBUTES.BIN")
+                profiles.append(haze + sky + [distance, haze_scale, sky_scale, light, phase])
+    except (OSError, struct.error) as error:
+        raise _error("cannot read fog profiles from Most Wanted GLOBAL/ATTRIBUTES.BIN") from error
+
+    # The verified executable's scattering coefficients and vertex shader distance cap.
+    exe = case_child(mw, "speed.exe")
+    if not exe.is_file():
+        raise _error("missing Most Wanted speed.exe for fog optics")
+    spec = importlib.util.spec_from_file_location("_combined_exe_fingerprint", source / "recomp/exe_fingerprint.py")
+    pe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pe)
+    try:
+        data = exe.read_bytes()
+        _, sections = pe._parse(data)
+
+        def values(rva, count):
+            blob = pe._region(data, sections, rva, 4 * count)
+            if blob is None:
+                raise ValueError("fog optics outside the executable image")
+            return struct.unpack(f"<{count}f", blob)
+
+        beta_min, beta_max = values(0x501938, 2)
+        mie_phase, rayleigh_phase = values(0x4AFB58, 2)
+        [distance_cap] = values(0x5CC9BC, 1)  # WORLD vertex shader in the PE resources
+    except (OSError, ValueError, struct.error) as error:
+        raise _error("cannot read fog optics from Most Wanted speed.exe") from error
+    if (not 1e-8 <= beta_min <= beta_max <= 1
+            or not all(0 < v <= 1 for v in (mie_phase, rayleigh_phase))
+            or not 1 <= distance_cap <= 1e6):
+        raise _error("invalid fog optics in Most Wanted speed.exe")
+    return {"profiles": profiles, "optics": [beta_min, beta_max, mie_phase, rayleigh_phase, distance_cap]}
+
+
 def preflight(mw, carbon, source):
     """Validate both indexes against their streams before claiming any folders."""
     from . import backend as b
@@ -174,11 +236,12 @@ def _identity(mw, carbon, source):
             raise _error("converter source is a symbolic link")
         if p.is_file():
             files[str(p.relative_to(source))] = b.sha_file(p)
-    header = source / "runtime/huff.h"
-    if header.is_file():
-        if header.is_symlink():
-            raise _error("converter header is a symbolic link")
-        files["runtime/huff.h"] = b.sha_file(header)
+    for name in ("runtime/huff.h", "recomp/exe_fingerprint.py"):
+        path = source / name
+        if path.is_file():
+            if path.is_symlink():
+                raise _error("converter source is a symbolic link")
+            files[name] = b.sha_file(path)
     # The converter also uses the authored tunnel lights when this archive is present.
     aux = source.parent / "x360/files/TRACKS/STREAML2RA_PERM.BUN"
     return {"mode": dict(MODE), "mw": b.digest_tree(mw), "carbon": b.digest_tree(carbon),
@@ -195,11 +258,13 @@ def _snapshot(root):
             if p.is_file() and p != root / MARKER}
 
 
-def _matches(root, key):
+def _matches(root, key, fog):
     from .backend import SetupError
     try:
         record = json.loads((root / MARKER).read_text())
-        return record["key"] == key and record["files"] == _snapshot(root)
+        return (record["key"] == key and record["schema"] == MODE["schema"]
+                and json.dumps(record["c3_fog"], sort_keys=True) == json.dumps(fog, sort_keys=True)
+                and record["files"] == _snapshot(root))
     except (OSError, ValueError, KeyError, TypeError, SetupError):
         return False
 
@@ -242,14 +307,15 @@ def prepare(mw, carbon, output, cache, source, run=None, retained=None, events=N
     converter = source / "tools_snapshot/worldmerge"
     identity = _identity(mw, carbon, source)
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    fog = _fog_inputs(mw, source)
     run = run or _run
     cache.mkdir(parents=True, exist_ok=True)
     if (cache / "prepare.lock").is_symlink():
         raise _error("cache lock must not be a symbolic link")
     with b.exclusive(cache / "prepare.lock"):
         entry = cache / key
-        reused = _matches(entry, key)
-        if not reused and retained is not None and _matches(retained, key):
+        reused = _matches(entry, key, fog)
+        if not reused and retained is not None and _matches(retained, key, fog):
             entry, reused = retained, True
         if not reused:
             b.remove(entry)
@@ -277,11 +343,12 @@ def prepare(mw, carbon, output, cache, source, run=None, retained=None, events=N
                 files = _snapshot(world)
                 if _identity(mw, carbon, source) != identity:
                     raise _error("PC inputs or converter sources changed during preparation")
-                (world / MARKER).write_text(json.dumps({"key": key, "files": files}, sort_keys=True)+"\n")
+                record = {"key": key, "schema": MODE["schema"], "files": files, "c3_fog": fog}
+                (world / MARKER).write_text(json.dumps(record, sort_keys=True)+"\n")
                 world.rename(entry)
         _step(events, stage_id, "Using the saved world" if reused else "Copying game files", 4)
         if output.exists():
-            if _matches(output, key):
+            if _matches(output, key, fog):
                 if reused and _identity(mw, carbon, source) != identity:
                     raise _error("PC inputs or converter sources changed during reuse")
                 return {"key": key, "reused": reused, "root": output}
@@ -291,7 +358,7 @@ def prepare(mw, carbon, output, cache, source, run=None, retained=None, events=N
         with tempfile.TemporaryDirectory(prefix=".combined-stage-", dir=output.parent) as temporary:
             pending = Path(temporary)
             shutil.copytree(entry, pending, dirs_exist_ok=True)
-            if not _matches(pending, key):
+            if not _matches(pending, key, fog):
                 raise _error("retained output changed while staging")
             if reused and _identity(mw, carbon, source) != identity:
                 raise _error("PC inputs or converter sources changed during reuse")

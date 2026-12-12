@@ -100,6 +100,8 @@ static int rain_cover_on(void) { return rain_cover_enabled; }
 static const char *scratch;
 static const char *userdata_dir(void) { return scratch; }
 static int diag_on;
+static int startup_shader_profile;
+static int startup_shader_collecting;
 static uint64_t frame_serial=1;
 static unsigned long long stat_sync_shader;
 static void diag_event(const char *fmt, ...) { (void)fmt; }

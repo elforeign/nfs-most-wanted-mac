@@ -31,7 +31,10 @@ def provider(game):
         # mode() needs this declaration; the art itself is outside this fixture.
         section = 'static int env_mode=-1;\n' + section
     else:
-        section = text[text.index('static _Atomic int active_pad'):text.index('static int console_layout')]
+        start = text.index('static _Atomic int active_pad')
+        dialog_hooks = text.index('void carbon_padprompts_autosave_prompt(')
+        osk = text.index('int carbon_addons_host_osk_pad(', dialog_hooks)
+        section = text[start:dialog_hooks] + text[osk:text.index('static int console_layout')]
     return section
 
 
@@ -45,6 +48,7 @@ PRE = r'''
 #include <stdlib.h>
 #include <strings.h>
 #include <math.h>
+typedef struct { uint32_t esp; } Cpu;
 static int diag_on;
 static void diag_event(const char *fmt, ...) { (void)fmt; }
 static void user32_hide_pointer(void) { }

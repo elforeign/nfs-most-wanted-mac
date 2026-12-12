@@ -1935,6 +1935,8 @@ int main(int argc, char **argv) {
     void private_settings_init(void);
     private_settings_init();
 #endif
+    void settings_register_simulation(void);
+    settings_register_simulation();
     settings_init();                       // settings.c: the F10 menu's saved values, before anything reads its switch
     lighting_mode_load();
 #if NFS_GAME == NFS_GAME_PRIVATE

@@ -91,6 +91,7 @@ static void session_note(const char *line, int audio);
 static struct { _Atomic uint64_t busy; uint64_t seq; char line[NOTE_LEN]; } notes[NOTES];
 static _Atomic uint64_t notes_head;
 static uint64_t t_start;                 // report_init
+uint64_t report_start_tick(void) { return t_start; }
 static double uptime(void) { return (host_ticks() - t_start) / 1e9; }
 static int note_lock(uint32_t i) {
     uint64_t expected = 0;

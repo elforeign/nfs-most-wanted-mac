@@ -1,4 +1,5 @@
 #include "game_bindings.h"
+#include <sys/sysctl.h>
 // render.m - Direct3D 9 draw calls on Metal.
 //
 // Shaders: the game's SM1-3 bytecode is translated to MSL by port/host/shaders (sm_translate) and compiled once
@@ -197,6 +198,9 @@ static int nshaders, capshaders;
 static dispatch_queue_t shader_workers[4];
 static unsigned shader_worker_next;
 static unsigned long long stat_sync_shader;
+static uint64_t graphics_progress_at;
+static int startup_shader_profile;     // diagnostic, published before any startup compile is submitted
+static int startup_shader_collecting;  // game thread, before the first shader jobs are dispatched
 static id<MTLRenderPipelineState> blit_pso;
 static Map blit_pipelines; // destination format AND sample count
 static id<MTLLibrary> blit_lib;
@@ -518,6 +522,8 @@ id<MTLTexture> render_lamp_source_view(uint32_t view) {
 id<MTLTexture> render_lamp_source(void) { return render_lamp_source_view(0); }
 
 static void shader_cache_warm(void);
+static dispatch_group_t submit_startup_shaders(void);
+static void free_startup_shaders(void);
 static void ff_shader_warm(void);
 static int ssao_depth_warm(void);
 static void dump_consts(FILE *df, const char *stage, const SmResult *r, float (*k)[4], int nk);
@@ -784,6 +790,35 @@ id<MTLTexture> surface_target(uint32_t s, NSUInteger *level, NSUInteger *slice) 
 }
 
 // ---------------- setup ----------------
+int user32_graphics_progress(uint32_t hwnd, int ready, int total);
+uint64_t report_start_tick(void);
+
+// A warm launch completes before the first update. After that, rate-limit AppKit
+// updates while keeping the device initialization and its publication on the guest thread.
+static int graphics_warm_progress(int ready, int total) {
+    uint64_t now = host_ticks();
+    if (now < graphics_progress_at) return 1;
+    graphics_progress_at = now + 250000000ull;
+    return user32_graphics_progress(dev.hwnd, ready, total);
+}
+
+static void wait_startup_shaders(dispatch_group_t shader_jobs) {
+    for (int i = 0; i < 4; ++i)
+        dispatch_group_async(shader_jobs, shader_workers[i], ^{});
+    for (;;) {
+        uint64_t now = host_ticks();
+        int64_t delay = now < graphics_progress_at ? (int64_t)(graphics_progress_at - now) : 0;
+        if (!dispatch_group_wait(shader_jobs, dispatch_time(DISPATCH_TIME_NOW, delay))) break;
+        int ready = 0;
+        for (int i = 0; i < nshaders; ++i)
+            ready += !__atomic_load_n(&shaders[i]->pending, __ATOMIC_ACQUIRE);
+        if (!graphics_warm_progress(ready, nshaders)) {
+            dispatch_group_wait(shader_jobs, DISPATCH_TIME_FOREVER);
+            break;
+        }
+    }
+}
+
 static const char *blit_src =
     "#include <metal_stdlib>\nusing namespace metal;\n"
     "struct V { float4 pos [[position]]; float2 uv; };\n"
@@ -803,6 +838,10 @@ static id<MTLTexture> water_port_tex;
 #endif
 void render_init(void) {
     if (!mtl) return;
+    graphics_progress_at = dev.t0 + 500000000ull;
+    uint64_t progress_limit = report_start_tick() + 1750000000ull;
+    if (progress_limit < graphics_progress_at) graphics_progress_at = progress_limit;
+    graphics_warm_progress(0, 0);
     render_hdr_output_init();
     render_gbuffer_init();
     hdrclip_init();
@@ -892,8 +931,12 @@ void render_init(void) {
         water_port_tex = water_port_pso ? [mtl newTextureWithDescriptor:d] : nil;
     }
 #endif
+    graphics_warm_progress(0, 0);
+    if (diag_on) __atomic_store_n(&startup_shader_profile, 1, __ATOMIC_RELAXED);
+    startup_shader_collecting = 1;
     shader_cache_warm();
     ff_shader_warm();
+    startup_shader_collecting = 0;
     render_contact_warm();
     dispatch_async(shader_workers[0], ^{ @autoreleasepool { render_post_prewarm(); }});
     dispatch_async(shader_workers[1], ^{ @autoreleasepool { render_lazy_warm(); render_present_warm(); }});
@@ -906,10 +949,17 @@ void render_init(void) {
         dispatch_async(shader_workers[3], ^{ @autoreleasepool { rt_sun_warm(); }});
     dispatch_async(shader_workers[3], ^{ @autoreleasepool { render_clear_warm(0); }});
     dispatch_async(shader_workers[1], ^{ @autoreleasepool { render_clear_warm(1); }});
-    // Device construction is the load boundary, before the first scene frame.
-    // Join source/effect preparation before publishing their immutable functions,
-    // then prewarm the game's scene catalogue on the same pool.
-    for (int i = 0; i < 4; ++i) dispatch_sync(shader_workers[i], ^{});
+    // Publish completed functions and auxiliary render state before any draw can use them.
+    uint64_t join_start = diag_on ? host_ticks() : 0;
+    wait_startup_shaders(submit_startup_shaders());
+    free_startup_shaders();
+    graphics_progress_at = 0;
+    if (diag_on) {
+        __atomic_store_n(&startup_shader_profile, 0, __ATOMIC_RELAXED);
+        diag_event("startup_graphics: device_before_load_ms=%.3f submit_ms=%.3f join_ms=%.3f",
+                   (pipeline_load_start-dev.t0)/1e6, (join_start-pipeline_load_start)/1e6,
+                   (host_ticks()-join_start)/1e6);
+    }
     for (int i = 0; i < nshaders; ++i) pipeline_register_shader(shaders[i]->key, shaders[i]->fn);
 #if NFS_GAME == NFS_GAME_PRIVATE
     if (render_gbuffer_on)
@@ -2303,8 +2353,11 @@ typedef struct ShaderLibrary {
 static ShaderLibrary *shader_libraries;
 static pthread_mutex_t shader_library_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t shader_library_done = PTHREAD_COND_INITIALIZER;
+static _Thread_local uint64_t startup_msl_ns, startup_cache_wait_ns;
 // BOOT_DIAG only: count source compiles on the drawing thread, including FE/loading.
 static id<MTLLibrary> shader_library(NSString *source, MTLCompileOptions *options, NSError **error, uint64_t key) {
+    int profile = diag_on && __atomic_load_n(&startup_shader_profile, __ATOMIC_RELAXED);
+    uint64_t cache_start = profile ? host_ticks() : 0;
     pthread_mutex_lock(&shader_library_mu);
     ShaderLibrary *s = shader_libraries;
     while (s && ![s->source isEqualToString:source]) s = s->next;
@@ -2312,15 +2365,19 @@ static id<MTLLibrary> shader_library(NSString *source, MTLCompileOptions *option
         while (s->pending) pthread_cond_wait(&shader_library_done, &shader_library_mu);
         id<MTLLibrary> library = s->library; *error = s->error;
         pthread_mutex_unlock(&shader_library_mu);
+        if (profile) startup_cache_wait_ns += host_ticks() - cache_start;
         return library;
     }
     s = calloc(1, sizeof *s); s->source = source; s->pending = 1;
     s->next = shader_libraries; shader_libraries = s;
     pthread_mutex_unlock(&shader_library_mu);
+    if (profile) startup_cache_wait_ns += host_ticks() - cache_start;
     if (diag_on && pthread_main_np()) {
         diag_event("shader_compile: frame_sync=%llu frame=%llu", ++stat_sync_shader, (unsigned long long)frame_serial);
     }
+    uint64_t driver_start = profile ? host_ticks() : 0;
     id<MTLLibrary> library = [mtl newLibraryWithSource:source options:options error:error];
+    if (profile) startup_msl_ns += host_ticks() - driver_start;
     if (!library) blackbox_error(BB_ERR_SHADER, BB_OP_LIBRARY, error && *error ? (*error).code : 0, key, 0, 0);
     pthread_mutex_lock(&shader_library_mu);
     s->library = library; s->error = *error; s->pending = 0;
@@ -2388,8 +2445,17 @@ static char *shader_replacement(ShaderEntry *e) {
     pthread_mutex_unlock(&shader_source_mu);
     return source;
 }
-static void compile_entry(ShaderEntry *e) {
-    uint64_t t0 = host_ticks();
+typedef struct {
+    ShaderEntry *entry;
+    char *replacement;
+    int translated, bounce_rejected;
+    uint64_t prepare_ns;
+    size_t source_length;
+} ShaderCompile;
+
+static ShaderCompile prepare_entry(ShaderEntry *e) {
+    ShaderCompile job = { .entry = e };
+    uint64_t t0 = diag_on ? host_ticks() : 0;
     uint32_t *fogged = fog_patch(e->tokens, e->ntokens);
     int rc = sm_translate(fogged ? fogged : e->tokens, e->ntokens, &e->opt, &e->refl);
     if (fogged && diag_on) diag_event("render: shader %016llX: fog clamp 2500 -> %g", (unsigned long long)e->key, (double)X360F_KMAXDIST_WORLD);
@@ -2401,9 +2467,7 @@ static void compile_entry(ShaderEntry *e) {
         if(diag_on)diag_event("PRIVATE SHADER REJECT profile=%s_%u_%u error=%s", e->tokens[0]>>16==0xFFFEu?"vs":"ps", (e->tokens[0]>>8)&255, e->tokens[0]&255, e->refl.error);
 #endif
     } else {
-        NSError *err = nil;
-        MTLCompileOptions *co = [MTLCompileOptions new];
-        co.mathMode = MTLMathModeRelaxed;
+        job.translated = 1;
         // material-shader layer: a replacement for this shader, bound through the same reflection (materials.m)
         char *rep = shader_replacement(e);
         char *edge = sm_shadow_edge_patch(rep ? rep : e->refl.msl,e->tokens,e->ntokens,&e->refl);
@@ -2417,8 +2481,7 @@ static void compile_entry(ShaderEntry *e) {
                 free(rep);
                 rep=bounce;
                 if (!rep) {
-                    err=[NSError errorWithDomain:@"Diffuse probe shader" code:1
-                        userInfo:@{NSLocalizedDescriptionKey:@"unsupported diffuse probe shader signature"}];
+                    job.bounce_rejected = 1;
                     if (diag_on) diag_event("ray bounce shader: base=%016llx stage=%u material=%x kind=%u",
                         (unsigned long long)hash,e->refl.shader_type,e->variant&~RT_BOUNCE_VARIANTS,kind);
                 }
@@ -2431,6 +2494,24 @@ static void compile_entry(ShaderEntry *e) {
             rep = paint;
         }
 #endif
+        job.replacement = rep;
+        job.source_length = rep ? strlen(rep) : e->refl.msl_len;
+    }
+    if (diag_on) job.prepare_ns = host_ticks() - t0;
+    return job;
+}
+
+static void compile_metal(ShaderCompile job) {
+    ShaderEntry *e = job.entry;
+    int profile = diag_on && __atomic_load_n(&startup_shader_profile, __ATOMIC_RELAXED);
+    if (profile) startup_msl_ns = startup_cache_wait_ns = 0;
+    uint64_t t0 = diag_on ? host_ticks() : 0;
+    if (job.translated) {
+        char *rep = job.replacement;
+        NSError *err = job.bounce_rejected ? [NSError errorWithDomain:@"Diffuse probe shader" code:1
+            userInfo:@{NSLocalizedDescriptionKey:@"unsupported diffuse probe shader signature"}] : nil;
+        MTLCompileOptions *co = [MTLCompileOptions new];
+        co.mathMode = MTLMathModeRelaxed;
         id<MTLLibrary> lib = nil;
         if (rep) {
             lib = shader_library(hdrclip_world_source([NSString stringWithUTF8String:rep],e->key,e->mat,e->variant), co, &err, e->key);
@@ -2446,8 +2527,13 @@ static void compile_entry(ShaderEntry *e) {
 #else
         if (!lib) { fprintf(stderr, "boot: render: MSL compile failed: %s\n", err.localizedDescription.UTF8String); if(diag_on)diag_event("PRIVATE MSL REJECT error=%s",err.localizedDescription.UTF8String); }
 #endif
-        else { e->fn = [lib newFunctionWithName:@"sm_main"]; e->ok = e->fn != nil;
-            if (!e->ok) blackbox_error(BB_ERR_SHADER, BB_OP_FUNCTION, 0, e->key, 0, 0); }
+        else {
+            uint64_t driver_start = profile ? host_ticks() : 0;
+            e->fn = [lib newFunctionWithName:@"sm_main"];
+            if (profile) startup_msl_ns += host_ticks() - driver_start;
+            e->ok = e->fn != nil;
+            if (!e->ok) blackbox_error(BB_ERR_SHADER, BB_OP_FUNCTION, 0, e->key, 0, 0);
+        }
         if (diag_on && getenv("BOOT_DIAG_MSL")) {        // <diag>/msl/<key>.metal: the translated source of every variant
             char path[1024];
             snprintf(path, sizeof path, "%s/msl", diag_dir); mkdir(path, 0755);
@@ -2460,15 +2546,114 @@ static void compile_entry(ShaderEntry *e) {
     if (e->variant == MAT_VARIANT_GLASS && !e->ok) mat_glass_failure(0);
     if ((e->variant & ~(MAT_TREES_VARIANTS | HL_VARIANTS)) == MAT_VARIANT_TREES && !e->ok) mat_trees_failure(0);
     if (e->variant == MAT_VARIANT_BONE && !e->ok) mat_bone_failure(0);
-    uint64_t dt = host_ticks() - t0;
-    if (diag_on && dt > 20000000ull) diag_event("render: shader %016llX translated and compiled in %.0f ms%s", (unsigned long long)e->key, dt / 1e6,
-                                                pthread_main_np() ? "" : " (background)");
+    if (diag_on) {
+        uint64_t dt = job.prepare_ns + (host_ticks() - t0);
+        if (profile) diag_event("startup_shader: queue=%s host_ms=%.3f metal_ms=%.3f reuse_ms=%.3f",
+            dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL), (dt-startup_msl_ns-startup_cache_wait_ns)/1e6,
+            startup_msl_ns/1e6, startup_cache_wait_ns/1e6);
+        if (dt > 20000000ull) diag_event("render: shader %016llX translated and compiled in %.0f ms%s",
+            (unsigned long long)e->key, dt/1e6, pthread_main_np() ? "" : " (background)");
+    }
 #if NFS_GAME == NFS_GAME_PRIVATE
 #include "game_shader_publish.h"
 #endif
     __atomic_store_n(&e->pending, 0, __ATOMIC_RELEASE);
     dispatch_semaphore_signal(e->ready);
 }
+
+static unsigned startup_shader_count, startup_shader_capacity, startup_shader_next;
+static ShaderCompile *startup_shaders;
+
+// BEGIN offline startup shader ordering test
+static int longest_shader_first(const void *left, const void *right) {
+    const ShaderCompile *a = left, *b = right;
+    return (a->source_length < b->source_length) - (a->source_length > b->source_length);
+}
+
+static void order_startup_shaders(void) {
+    qsort(startup_shaders, startup_shader_count, sizeof *startup_shaders, longest_shader_first);
+}
+
+static ShaderCompile *take_startup_shader(void) {
+    unsigned next = __atomic_fetch_add(&startup_shader_next, 1, __ATOMIC_RELAXED);
+    return next < startup_shader_count ? &startup_shaders[next] : NULL;
+}
+// END offline startup shader ordering test
+
+static unsigned startup_shader_workers(void) {
+    unsigned cores = 0;
+    unsigned levels = 0;
+    size_t size = sizeof levels;
+    if (!sysctlbyname("hw.nperflevels", &levels, &size, NULL, 0)) {
+        for (unsigned level = 0; level < levels; ++level) {
+            char key[48], name[32];
+            size = sizeof name;
+            snprintf(key, sizeof key, "hw.perflevel%u.name", level);
+            if (sysctlbyname(key, name, &size, NULL, 0) || !strcmp(name, "Efficiency")) continue;
+            unsigned count = 0;
+            size = sizeof count;
+            snprintf(key, sizeof key, "hw.perflevel%u.physicalcpu", level);
+            if (!sysctlbyname(key, &count, &size, NULL, 0)) cores += count;
+        }
+    }
+    if (!cores) cores = (unsigned)[NSProcessInfo processInfo].activeProcessorCount;
+    // Bound the number of simultaneous Metal requests on large hosts.
+    return cores < 4 ? 4 : cores > 12 ? 12 : cores;
+}
+
+static dispatch_group_t submit_startup_shaders(void) {
+    dispatch_group_t group = dispatch_group_create();
+    if (!startup_shader_count) return group;
+    order_startup_shaders();
+    unsigned queue_count = startup_shader_workers();
+    if (queue_count > startup_shader_count) queue_count = startup_shader_count;
+    if (diag_on) diag_event("startup_shader_pool: queues=%u jobs=%u", queue_count, startup_shader_count);
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    for (unsigned i = 0; i < queue_count; ++i) {
+        char name[48];
+        snprintf(name, sizeof name, "nfsmw.startup-shader.%u", i);
+        dispatch_queue_t shader_queue = i < 4 ? shader_workers[i] : dispatch_queue_create(name, attr);
+        dispatch_group_async(group, shader_queue, ^{
+            // The next idle queue takes the longest remaining source. Length
+            // estimates compiler cost, so never pin a batch to one queue.
+            ShaderCompile *job;
+            while ((job = take_startup_shader())) {
+                @autoreleasepool { compile_metal(*job); }
+            }
+        });
+    }
+    return group;
+}
+
+static void free_startup_shaders(void) {
+    free(startup_shaders);
+    startup_shaders = NULL;
+    startup_shader_count = startup_shader_capacity = startup_shader_next = 0;
+}
+
+static void compile_entry(ShaderEntry *e) {
+    if (startup_shader_collecting) {
+        // Carbon changes material settings while enumerating finishes. Capture
+        // each finish's translated source before the caller restores them.
+        if (host_ticks() >= graphics_progress_at) graphics_warm_progress(0, 0);
+        if (startup_shader_count == startup_shader_capacity) {
+            unsigned capacity = startup_shader_capacity ? 2 * startup_shader_capacity : 256;
+            ShaderCompile *jobs = realloc(startup_shaders, capacity * sizeof *jobs);
+            if (!jobs) {
+                compile_metal(prepare_entry(e));
+                return;
+            }
+            startup_shaders = jobs;
+            startup_shader_capacity = capacity;
+        }
+        e->pending = 1;
+        startup_shaders[startup_shader_count++] = prepare_entry(e);
+        return;
+    }
+    compile_metal(prepare_entry(e));
+}
+
 static ShaderEntry *new_entry(uint64_t key, const uint32_t *tokens, uint32_t n, const SmOptions *opt, uint32_t variant) {
     if (nshaders == capshaders) { capshaders = capshaders ? capshaders * 2 : 256; shaders = realloc(shaders, (size_t)capshaders * sizeof *shaders); }
     ShaderEntry *e = calloc(1, sizeof *e);
@@ -2486,6 +2671,10 @@ static ShaderEntry *new_entry(uint64_t key, const uint32_t *tokens, uint32_t n, 
 // BEGIN offline shader scheduling test
 #if NFS_GAME == NFS_GAME_MW
 static void shader_submit(ShaderEntry *e) {
+    if (startup_shader_collecting) {
+        compile_entry(e);
+        return;
+    }
     e->pending = 1; // published before dispatch, and cleared with release only after fn/refl/ok are final
     dispatch_queue_t q = shader_workers[shader_worker_next++ % 4];
     dispatch_async(q, ^{ @autoreleasepool { compile_entry(e); } });

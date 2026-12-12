@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "game_pipeline_loading.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "game_pipeline_recipes.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "game_pipeline_prewarm.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    }
+  },
+  "staged_sources": {
+    "game_pipeline_loading.h": "game_pipeline_loading.h",
+    "game_pipeline_recipes.h": "game_pipeline_recipes.h",
+    "game_pipeline_prewarm.h": "game_pipeline_prewarm.h"
+  },
+  "bindings": {
+    "game_pipeline_loading.h": {
+      "source": "game_pipeline_loading.h",
+      "sha256": "b59cd70cbbbf5bcd34b33b7e199cb905965067d59bee2a397ca508216fa4bb59",
+      "functions": {}
+    },
+    "game_pipeline_recipes.h": {
+      "source": "game_pipeline_recipes.h",
+      "sha256": "e9e3e5edad083fd8509673ae8cb8dc5d84d5161355e7ea45f19b5e45ace46549",
+      "functions": {}
+    },
+    "game_pipeline_prewarm.h": {
+      "source": "game_pipeline_prewarm.h",
+      "sha256": "a0275256e8f6aeac0e2c2403f33035c0f682e81ec6dcc964e2d0f53ecb001df5",
+      "functions": {}
+    }
+  },
+  "enabled_providers": []
+}

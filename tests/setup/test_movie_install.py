@@ -354,6 +354,7 @@ class StartupMovieTests(unittest.TestCase):
 const char *game_dir;
 int boot_trace, boot_com_timing, boot_com_dump;
 static const char *app_start(int argc, char **argv) { (void)argc; return argv[1]; }
+void settings_register_simulation(void) {}
 static void settings_init(void) {}
 void lighting_mode_register(void) {}
 void lighting_mode_load(void) {}

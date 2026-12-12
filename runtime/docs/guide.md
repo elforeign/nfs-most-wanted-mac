@@ -99,6 +99,7 @@ These are looks, not exact console reproductions. Keep your preferred screen res
 - **Window mode** switches between Full screen and a resizable Window.
 - **Full screen** chooses Borderless (default, recommended), Native, or Auto (Native on the Mac screen, Borderless on a TV or other display). Changes apply while playing; for Native, also set **Window mode > Full screen**. Native uses its own macOS Space so Game Mode can engage; macOS controls whether it does. **Known issue with Native:** on some Macs, macOS can drop the graphics chip to its slowest speed during long, busy scenes (big pursuits) and not raise it again, so the frame rate falls to about a third until you leave Native. If that happens, switch to Borderless.
 - **Frame rate limit** offers Off, 120, 60 or 40. Display refresh affects the result: 40 on a 60 Hz screen gives 30 fps. **Variable refresh pacing** asks compatible displays for adaptive pacing.
+- **120 Hz simulation** is an experimental option for smoother, more responsive driving. It starts Off. Turn it On and choose **Restart game** to apply it.
 - **Performance overlay** shows Compact numbers or Full details and a timing graph while you drive.
 - **Quit game** and **Restart game** need a second press within four seconds. Settings are saved; race progress since your last save is lost.
 - **Online** holds update actions and **Discord status**. Discord status is off by default and needs Discord running on this Mac.

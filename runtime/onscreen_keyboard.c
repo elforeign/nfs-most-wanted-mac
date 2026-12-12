@@ -294,7 +294,9 @@ int osk_pad(int port, uint32_t buttons, int up, int down, int left, int right,
                 repeat_at[port] = now + (dir != directions[port] ? .4 : .09);
                 osk_navigation(dir == 3 ? -1 : dir == 4 ? 1 : 0, dir == 1 ? -1 : dir == 2 ? 1 : 0);
             }
-            if (edge & 1) osk_choose();
+            uint32_t type_button = s->primary_accept ? 4u : 1u;
+            uint32_t accept_button = s->primary_accept ? 1u : 4u;
+            if (edge & type_button) osk_choose();
             for (int k = text_delete_repeat(&delete_at[port], (buttons & 2) != 0, now); k > 0; --k) osk_queue(s->generation, OSK_DELETE, 0);
             // R3 alone clears on release; L3 joining at any point cancels the pending edit.
             if ((edge & 512) && !(buttons & 256)) clear_pending[port] = 1;
@@ -302,13 +304,17 @@ int osk_pad(int port, uint32_t buttons, int up, int down, int left, int right,
                 clear_pending[port] = 0;
                 osk_queue(s->generation, OSK_CLEAR, 0);
             }
-            if (edge & 4) osk_queue(s->generation, OSK_ACCEPT, 0);
+            if (edge & accept_button) osk_queue(s->generation, OSK_ACCEPT, 0);
             if (edge & 8) osk_queue(s->generation, OSK_CANCEL, 0);
             if (edge & 16) osk_toggle(0);
             if (edge & 32) osk_toggle(1);
         }
     } else {
-        if (!buttons && !dir) { held[port] = 0; armed[port] = 0; }
+        if (!buttons && !dir) {
+            held[port] = 0;
+            // A neutral pad can confirm an alias on its first press after keyboard entry.
+            armed[port] = s->active && s->primary_accept && port == s->owner && connected;
+        }
         else if (held[port]) taking = 1;
     }
     directions[port] = dir;

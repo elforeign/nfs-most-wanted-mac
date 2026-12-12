@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "carbon_coast_cull.c": {
+      "kind": "unit",
+      "class": "mixed",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "guest_layouts": {
+        "scenery": "007A4BA0 builds 0x50 byte cull views. +8 and +C bound the 12 byte scenery records, +20 is the eye, and +44 is the precull cell. 007A73F0 binds native 96 byte instances at scene+20/+24 and 128 byte masks at +34/+38. 0079FA60 reads the native instance AABB at +0/+10 and mask selector at +1C. 0079F370 records the absolute prescanned exception cells used by 007A4BA0."
+      }
+    }
+  },
+  "staged_sources": {
+    "carbon_coast_cull.c": "carbon_coast_cull.c"
+  },
+  "bindings": {
+    "carbon_coast_cull.c": {
+      "source": "carbon_coast_cull.c",
+      "sha256": "7be9a44aa1ed783b78ee083871eedab43847e0fd0fb7baeffd96cd2f0f6f846a",
+      "functions": {}
+    }
+  },
+  "enabled_providers": []
+}

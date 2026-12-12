@@ -879,7 +879,7 @@ typedef struct {
 } KeyboardKey;
 typedef struct {
     size_t W, H;
-    int xbox, count[5];
+    int xbox, primary_accept, count[5];
     char title[128], text[640];
     KeyboardKey keys[5][16];
 } KeyboardPixels;
@@ -918,6 +918,7 @@ static void keyboard_update(void) {
     KeyboardPixels pixels = {0};
     pixels.W = (size_t)ceil(PW * f * backing); pixels.H = (size_t)ceil(PH * f * backing);
     pixels.xbox = osk_xbox();
+    pixels.primary_accept = s->primary_accept;
     snprintf(pixels.title, sizeof pixels.title, "%s  %u / %u", s->note ? "Note" : "Text", s->length, s->limit);
     snprintf(pixels.text, sizeof pixels.text, "%s", s->text);
     for (int r = 0; r < 5; ++r) {
@@ -944,7 +945,8 @@ static void keyboard_update(void) {
     uint64_t raster_start = diag_on ? host_ticks() : 0;
     colors();
     int full = !keyboard_ctx || W != keyboard_previous.W || H != keyboard_previous.H ||
-               pixels.xbox != keyboard_previous.xbox || memcmp(pixels.count, keyboard_previous.count, sizeof pixels.count);
+               pixels.xbox != keyboard_previous.xbox || pixels.primary_accept != keyboard_previous.primary_accept ||
+               memcmp(pixels.count, keyboard_previous.count, sizeof pixels.count);
     CGContextRef ctx = bitmap(W, H, (double)W / PW, (double)H / PH);
     if (!ctx) return;
     // Match the original keyboard's default font smoothing (the panel disables it).
@@ -986,8 +988,12 @@ static void keyboard_update(void) {
         }
     }
     if (full) {
-        text(ctx, pixels.xbox ? "A  Type     B  Delete (hold)     X  Accept     Y  Cancel" : "✕  Type     ○  Delete (hold)     □  Accept     △  Cancel",
-             PW / 2, 578, fnt(1, 15), c_text, 2);
+        const char *buttons = pixels.xbox
+            ? (pixels.primary_accept ? "A  Accept     B  Delete (hold)     X  Type     Y  Cancel"
+                                     : "A  Type     B  Delete (hold)     X  Accept     Y  Cancel")
+            : (pixels.primary_accept ? "✕  Accept     ○  Delete (hold)     □  Type     △  Cancel"
+                                     : "✕  Type     ○  Delete (hold)     □  Accept     △  Cancel");
+        text(ctx, buttons, PW / 2, 578, fnt(1, 15), c_text, 2);
         text(ctx, pixels.xbox ? "D-pad / Left stick  Move       LB  Shift       RB  Symbols       RS click  Clear all" :
                              "D-pad / Left stick  Move       L1  Shift       R1  Symbols       R3  Clear all", PW / 2, 606, fnt(0, 12), c_dim, 2);
     }

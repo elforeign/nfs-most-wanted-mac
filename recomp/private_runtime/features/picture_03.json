@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "game_widescreen.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "guest_layouts": {
+        "native_wide": "004A4770 stdcall [esp+4] out (13BE). 00731580 ECX +4/+8 current, +C/+10 previous, +14/+18 delta in 640x480 units. 005F2960 thiscall ECX *(00A97A78), 5 args; packages from *(00A97A78)+E0, next +4. Present size 00AB06FC/00AB0700."
+      }
+    },
+    "game_frontend_matrix.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "game_frontend_begin.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "game_frontend_end.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "game_frontend_clip.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "game_camera_wide.c": {
+      "class": "mixed",
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "guest_layouts": {
+        "camera": "0071B780 thiscall ECX platform, [esp+4] view; view +8 type, +40 camera, +50 viewport (+14/+18 size), +10 pixels per unit. Platform +40/+C0 projections. 0071B99D multiply precedes culling planes."
+      }
+    },
+    "carbon_movie_fit.c": {
+      "class": "mixed",
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "guest_layouts": {
+        "movie_quad": "0071C770 cdecl: return 0070EFC4 from FE adapter; [esp+4] quad, [esp+8] texture. Four XY pairs at stride 16. FE movie descriptor 00A97BF0, name buffer 00A97A88, present width/height 00AB06FC/00AB0700."
+      }
+    }
+  },
+  "staged_sources": {
+    "game_widescreen.h": "game_widescreen.h",
+    "game_frontend_matrix.h": "game_frontend_matrix.h",
+    "game_frontend_begin.h": "game_frontend_begin.h",
+    "game_frontend_end.h": "game_frontend_end.h",
+    "game_frontend_clip.h": "game_frontend_clip.h",
+    "game_camera_wide.c": "game_camera_wide.h",
+    "carbon_movie_fit.c": "carbon_movie_fit.c"
+  },
+  "bindings": {
+    "game_widescreen.h": {
+      "source": "game_widescreen.h",
+      "sha256": "7292365314b6f4e4bbdce1bb0f5880e8e7f4d2f8ee5a2d2c341564cd4cbb588a",
+      "functions": {}
+    },
+    "game_frontend_matrix.h": {
+      "source": "game_frontend_matrix.h",
+      "sha256": "9b0dcfb918f268880dc88807551f1effa0f8f1e740eec8928fb1df4d933990a5",
+      "functions": {}
+    },
+    "game_frontend_begin.h": {
+      "source": "game_frontend_begin.h",
+      "sha256": "4bc761e663b2c7f7204beba7572b33369b833db509cc2412380211ed0981da20",
+      "functions": {}
+    },
+    "game_frontend_end.h": {
+      "source": "game_frontend_end.h",
+      "sha256": "1ca0210ad37d573c3a0d25b4108544f46c361c9b5437810c95bdd14da28267d6",
+      "functions": {}
+    },
+    "game_frontend_clip.h": {
+      "source": "game_frontend_clip.h",
+      "sha256": "867a64694b213f8b2bc46a544f657b7ecc3f559f0670a648a17234c733f7a2d2",
+      "functions": {}
+    },
+    "game_camera_wide.c": {
+      "source": "game_camera_wide.h",
+      "sha256": "f5a6bccf811f0a159fd2e37c3bb3dfdd77eca5fc95b0ab4ce868625406b4863d",
+      "functions": {}
+    },
+    "carbon_movie_fit.c": {
+      "source": "carbon_movie_fit.c",
+      "sha256": "71c81124ffaaf8e051dd830f5528b88e481e0f7e6322dc4bd2ff8a6331fcea41",
+      "functions": {}
+    }
+  },
+  "enabled_providers": [
+    "widescreen_projection"
+  ]
+}

@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "target": "private",
+  "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+  "sources": {
+    "game_menu_hold.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "game_pacing_settings.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "game_picture_present.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "carbon_picture_clock.c": {
+      "class": "mixed",
+      "kind": "unit",
+      "targets": [
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    }
+  },
+  "staged_sources": {
+    "game_menu_hold.h": "game_menu_hold.h",
+    "game_pacing_settings.h": "game_pacing_settings.h",
+    "game_picture_present.h": "game_picture_present.h",
+    "carbon_picture_clock.c": "carbon_picture_clock.c"
+  },
+  "bindings": {
+    "game_menu_hold.h": {
+      "source": "game_menu_hold.h",
+      "sha256": "a9de42cafcc5988516782e448b953e61444cfca921e05522ed92df08586b8c25",
+      "functions": {}
+    },
+    "game_pacing_settings.h": {
+      "source": "game_pacing_settings.h",
+      "sha256": "c4dabdb55655c43a7a50c9051f8e981cb41729752c66f58e56b7a223dd9b733c",
+      "functions": {}
+    },
+    "game_picture_present.h": {
+      "source": "game_picture_present.h",
+      "sha256": "0f7794f04ba6614da1ead3ac66286f72783e1132ac9a1158eada69702efc0c31",
+      "functions": {}
+    },
+    "carbon_picture_clock.c": {
+      "source": "carbon_picture_clock.c",
+      "functions": {
+        "carbon_advance_real_time": {
+          "read": [
+            10890984
+          ],
+          "write": [
+            10890984,
+            10890988,
+            10890992
+          ]
+        },
+        "carbon_prepare_real_timestep": {
+          "read": [
+            10890984,
+            10890992
+          ]
+        }
+      },
+      "sha256": "e3d6e6891e344e6592f63e647dd3944440a9a991aef7f01af6d1e7aead1ff719"
+    }
+  },
+  "enabled_providers": [
+    "postfx_ab_shot",
+    "postfx_look_variant"
+  ]
+}
