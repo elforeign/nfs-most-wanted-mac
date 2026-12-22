@@ -18,8 +18,40 @@ R = Path(__file__).resolve().parent
 def pinned_source(file, edits, digest):
     """Restore stored historical text; hashes pin both edited spans and full C."""
     text = (R/file).read_text()
-    # Timing wrappers do not alter the stored binding baseline or its line offsets.
     if file == 'padbind.c':
+        # Keep these historical binding-page snapshots independent of the
+        # later Play Next Song dispatch and shared-button capture.
+        text = text.replace('A_SHIFTUP = 8,\n       A_FE_B2 = 14, A_NEXTSONG', 'A_SHIFTUP = 8, A_NEXTSONG')
+        def old_input_set(match):
+            return ('int padbind_input_set(void) {\n' +
+                    match[1].replace('return 0;', 'return PADBIND_DEFAULT;'))
+        text = re.sub(r'static int padbind_gameplay_active\(void\) \{\n(.*?)    return 1;\n}\n'
+                      r'int padbind_input_set\(void\) \{\n    if \(!padbind_gameplay_active\(\)\) return PADBIND_DEFAULT;\n',
+                      old_input_set, text, flags=re.S)
+        text = re.sub(r'// Controls saves "Play Next Song".*?(?=static volatile int song_req;)', '''// HUDACTION_NEXTSONG (the X360's LThumb, the PC's key T) has no reader in the PC code: nothing in gameplay looks at it
+// (the front end's banner and jukebox are separate). The press is noticed here (the action's value, each joystick
+// read, while racing and not paused) and answered in SFXObj_PFEATrax::ProcessUpdate (004F6EA0, the music object's own
+// update), with what the game does itself to move on in the menus (TestToLicensed 004DF490): stop the channel
+// (PATH_stop 00829310) and StartLicensedMusic(0) (vtable +0x40), which draws the next track and shows the banner.
+''', text, flags=re.S)
+        text = re.sub(r'    int down = MF32\(M32\(sc \+ 16u \* A_FE_B2.*?(?=    held = down;)', '''    uint32_t u = M32(M32(sc + 16u * A_NEXTSONG + 12));
+    float v;
+    memcpy(&v, &u, 4);
+    int down = v > 0.5f;
+    uint32_t sim = M32(0x009885E0u);
+    if (down && !held && M32(0x00925E90u) == 6 && !(sim && M32(sim + 0x2C) == 4)) song_req = 1;
+''', text, flags=re.S)
+        text = text.replace('// ---------------- bind capture ----------------',
+                            '// ---------------- bind capture (diagnostics) ----------------')
+        text = re.sub(r'    uint32_t dev = c->ecx, action = M32\(dev \+ 0x1848\);.*?(?=        for \(int a = 0; a < GA_PAGE; \+\+a\)\n            for)', '''    if (!diag_on) { f_00634900_orig(c); return; }
+    static uint8_t before[GA_PAGE * 0x34];
+    memcpy(before, G + GA, sizeof before);
+    f_00634900_orig(c);
+    if (memcmp(before, G + GA, sizeof before)) {
+        uint32_t dev = joy();
+        int ps = dev && name_ps(joy_name(dev));
+''', text, flags=re.S)
+        # Timing wrappers do not alter the stored binding baseline or its line offsets.
         text = text.removeprefix('#include "save_timing.h"\n')
         # Earlier pages did not translate the two additional Xbox Default objects.
         text = text.replace('#include "mw_pad_buttons.h"\n', '')

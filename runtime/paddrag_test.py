@@ -44,6 +44,7 @@ def pinned_source(file, edits, digest):
                                 '    return ct_type > 1 && ct_variant(ct_type) != 0 ? MW_PAD_PRESET_BUTTONS : MW_PAD_LAYOUT_BUTTONS;',
                                 '    return (idx == 0 && padbind_input_set() == PADBIND_DRAG) || (ct_type > 1 && ct_variant(ct_type) != 0);')
         source = re.sub(r'^static void ct_xbox_lb_lookback\(.*?^\}\n', '', source, flags=re.M | re.S)
+        source = source.replace(' CT_NEXTSONG = 14,', '')
         source = re.sub(r'^ +if \([^\n]+\) ct_xbox_lb_lookback\(c, dev, port\);\n', '', source, flags=re.M)
         source = source.replace('    int capture = M8(dev + 0x183C);\n', '')
         source = source.replace('if (!port && !capture)', 'if (!port && !M8(dev + 0x183C))')

@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.15.1
+
+- **Export all-in-one (GitHub #34):** the export no longer stops when the car-catalog folder has no cars and only hidden leftover files.
+- **Play Next Song (GitHub #31):** a pad button bound to Play Next Song now skips the track in races and in free roam.
+
 ## 4.15.0
 
 - **First launch after an update:** a progress line appears within about 2 seconds while graphics are prepared, and the game is ready sooner.

@@ -26,7 +26,7 @@
 
 // GameAction IDs must match the guest evaluator and the Controls/Drag binding pages.
 enum { CT_GAS = 0, CT_BRAKE = 1, CT_STEERLEFT = 2, CT_STEERRIGHT = 3, CT_HANDBRAKE = 4, CT_GAMEBREAKER = 5, CT_NOS = 6,
-       CT_SHIFTDOWN = 7, CT_SHIFTUP = 8, CT_RESET = 9, CT_CAMERA = 15, CT_LOOKBACK = 16 };
+       CT_SHIFTDOWN = 7, CT_SHIFTUP = 8, CT_RESET = 9, CT_NEXTSONG = 14, CT_CAMERA = 15, CT_LOOKBACK = 16 };
 enum { B_BUTTON = 2, B_POV, B_AXIS_LO, B_AXIS_HI, B_ROT_LO, B_ROT_HI };   // padbind.c's binding types
 
 typedef struct { const char *name; uint32_t type, obj; } CtSource;
@@ -145,11 +145,14 @@ static void ct_xbox_lb_lookback(Cpu *c, uint32_t dev, int port) {
     dispatch(&q, M32(M32(joystick) + 4));
     if (!q.eax || !M32(q.eax + 0xC + 4u * MW_XBOX_LB)) return;
 
-    for (int a = 0; a < 19; ++a)
+    for (int a = 0; a < 19; ++a) {
+        // Play Next Song can share LB with the retail Look Back fallback.
+        if (a == CT_NEXTSONG) continue;
         for (int slot = 0; slot < 2; ++slot) {
             uint32_t r = GA + 0x34u * (uint32_t)a + 0x1C + 12u * (uint32_t)slot;
             if (M32(r) == B_BUTTON && M32(r + 8) == MW_XBOX_LB) return;
         }
+    }
     MF32(out) = 1;
 }
 static void ct_update(Cpu *c) {

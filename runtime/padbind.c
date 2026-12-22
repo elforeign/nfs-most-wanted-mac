@@ -49,7 +49,8 @@ enum { T_KEY = 1, T_BUTTON, T_POV, T_AXIS_LO, T_AXIS_HI, T_ROT_LO, T_ROT_HI, T_S
 // user32.m's P_* (the PlayStation pad's DirectInput buttons)
 enum { P_CROSS, P_CIRCLE, P_SQUARE, P_TRIANGLE, P_L1, P_R1, P_CREATE, P_OPTIONS, P_L3, P_R3, P_L2, P_R2, P_PS, P_TOUCHPAD,
        P_LPADDLE, P_RPADDLE };
-enum { A_GAS, A_BRAKE, A_GAMEBREAKER = 5, A_N2O = 6, A_SHIFTDOWN = 7, A_SHIFTUP = 8, A_NEXTSONG = 24, A_FE_B0 = 37, A_FE_B3 = 39, A_FE_B4 = 40 };
+enum { A_GAS, A_BRAKE, A_GAMEBREAKER = 5, A_N2O = 6, A_SHIFTDOWN = 7, A_SHIFTUP = 8,
+       A_FE_B2 = 14, A_NEXTSONG = 24, A_FE_B0 = 37, A_FE_B3 = 39, A_FE_B4 = 40 };
 
 static uint32_t rec(int a, int slot) { return GA + 0x34u * (uint32_t)a + 4 + 12u * (uint32_t)slot; }
 static void set_rec(uint32_t r, uint32_t t, uint32_t d, uint32_t o) { M32(r) = t; M32(r + 4) = d; M32(r + 8) = o; }
@@ -541,18 +542,22 @@ void padbind_race_update(Cpu *c) {
         }
     }
 }
-int padbind_input_set(void) {
+static int padbind_gameplay_active(void) {
     // Match the driving/menu decision in user32.m. Read live state rather than
     // latching the last race: pause, restart, quit and roaming can all replace it.
-    if (!G || M32(0x00925E90u) != 6 || portmenu_is_open()) return PADBIND_DEFAULT;
+    if (!G || M32(0x00925E90u) != 6 || portmenu_is_open()) return 0;
     uint32_t sim = M32(0x009885E0u), io = M32(IOMOD_DEVS);
-    if ((sim && M32(sim + 0x2C) == 4) || (io && M8(io + 0x183C))) return PADBIND_DEFAULT;
+    if ((sim && M32(sim + 0x2C) == 4) || (io && M8(io + 0x183C))) return 0;
     uint32_t fe = M32(0x0091CADCu) ? M32(M32(0x0091CADCu)) : 0;
     if (fe && fe != 0xFFFFFF28u)
         for (uint32_t p = M32(fe + 0xE4); p; p = M32(p + 8)) {
             const char *name = gptr(M32(p + 0xC));
-            if (M32(p + 0x20) && name && strncasecmp(name, "HUD_", 4)) return PADBIND_DEFAULT;
+            if (M32(p + 0x20) && name && strncasecmp(name, "HUD_", 4)) return 0;
         }
+    return 1;
+}
+int padbind_input_set(void) {
+    if (!padbind_gameplay_active()) return PADBIND_DEFAULT;
     uint32_t race = M32(0x0091E000u), params = race ? M32(race + 0x1968) : 0;
     // Indexed races can be resolved immediately, including diagram/role reads
     // before the next input update. SkipFE uses the refreshed retail getter.
@@ -791,10 +796,9 @@ static int controls_screen_open(void) {       // the Controls screen keeps its o
     return 0;
 }
 // ---------------- next song ----------------
-// HUDACTION_NEXTSONG (the X360's LThumb, the PC's key T) has no reader in the PC code: nothing in gameplay looks at it
-// (the front end's banner and jukebox are separate). The press is noticed here (the action's value, each joystick
-// read, while racing and not paused) and answered in SFXObj_PFEATrax::ProcessUpdate (004F6EA0, the music object's own
-// update), with what the game does itself to move on in the menus (TestToLicensed 004DF490): stop the channel
+// Controls saves "Play Next Song" as FE_ACTION_B2. HUDACTION_NEXTSONG carries the L3/T shortcuts.
+// Read both actions on each joystick poll and dispatch one request per press in gameplay. In the music object's own
+// update (SFXObj_PFEATrax::ProcessUpdate 004F6EA0), follow the menu's TestToLicensed (004DF490): stop the channel
 // (PATH_stop 00829310) and StartLicensedMusic(0) (vtable +0x40), which draws the next track and shows the banner.
 static volatile int song_req;
 void padbind_request_next_song(void) { song_req = 1; }   // extratrax.c's NFS_EXTRA_TRAX_TEST_NEXT (as an L3 press)
@@ -806,12 +810,9 @@ static void next_song_poll(void) {
             if ((d = M32(IOMOD_DEVS + 4 * i)) && M32(d + 0x1838) == GA_N) dev = d;
     uint32_t sc = dev && M32(dev + 0x1838) == GA_N ? M32(dev + 0x18) : 0;
     if (!sc) { dev = 0; return; }
-    uint32_t u = M32(M32(sc + 16u * A_NEXTSONG + 12));
-    float v;
-    memcpy(&v, &u, 4);
-    int down = v > 0.5f;
-    uint32_t sim = M32(0x009885E0u);
-    if (down && !held && M32(0x00925E90u) == 6 && !(sim && M32(sim + 0x2C) == 4)) song_req = 1;
+    int down = MF32(M32(sc + 16u * A_FE_B2 + 12)) > 0.5f ||
+               MF32(M32(sc + 16u * A_NEXTSONG + 12)) > 0.5f;
+    if (down && !held && padbind_gameplay_active()) song_req = 1;
     held = down;
 }
 void f_004F6EA0_orig(Cpu *c);
@@ -886,16 +887,25 @@ void padbind_sync(Cpu *c) {                    // dinput.c, each joystick read
     player_triggers_apply();
 }
 
-// ---------------- bind capture (diagnostics) ----------------
+// ---------------- bind capture ----------------
 void f_00634900_orig(Cpu *c);
 void f_00634900(Cpu *c) {                      // fastcall (IOModule device): a capture in progress
-    if (!diag_on) { f_00634900_orig(c); return; }
-    static uint8_t before[GA_PAGE * 0x34];
+    uint32_t dev = c->ecx, action = M32(dev + 0x1848);
+    int joystick = M32(dev + 0x1840) == 3 && action < GA_PAGE;
+    if (!diag_on && !joystick) { f_00634900_orig(c); return; }
+    uint8_t before[GA_PAGE * 0x34];
     memcpy(before, G + GA, sizeof before);
     f_00634900_orig(c);
-    if (memcmp(before, G + GA, sizeof before)) {
-        uint32_t dev = joy();
-        int ps = dev && name_ps(joy_name(dev));
+    // Retail capture removes duplicates across the editable rows. Restore any
+    // driving binding that shares Play Next Song, whichever row was edited.
+    if (joystick && !M8(dev + 0x183C)) {
+        for (int a = 0; a < GA_PAGE; ++a)
+            if (a != action && (action == A_FE_B2 || a == A_FE_B2))
+                memcpy(G + rec(a, 2), before + (rec(a, 2) - GA), 24);
+    }
+    if (diag_on && memcmp(before, G + GA, sizeof before)) {
+        uint32_t pad = joy();
+        int ps = pad && name_ps(joy_name(pad));
         for (int a = 0; a < GA_PAGE; ++a)
             for (int s = 0; s < 4; ++s)
                 if (memcmp(before + 0x34 * a + 4 + 12 * s, G + rec(a, s), 12)) {

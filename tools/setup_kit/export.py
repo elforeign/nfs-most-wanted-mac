@@ -173,12 +173,13 @@ def snapshot_cars(app, profile, embedded, metrics, clone):
     if not ins.real_dir(source):
         raise ins.InstallError("The installed car catalog uses symbolic links.")
     if not ins.exists(source / "current.json"):
-        if set(p.name for p in source.iterdir()) <= {".writer.lock"}:
-            return
-        raise ins.InstallError("The installed car catalog has no current snapshot.")
+        for entry in source.iterdir():
+            if not entry.name.startswith("."):
+                raise ins.InstallError(f"The installed car catalog contains {entry.name} but is missing current.json.")
+        return
     verified = car_catalog.verify_current(source)
     if verified.error:
-        raise ins.InstallError("The installed car snapshot failed verification: " + verified.error)
+        raise ins.InstallError("The installed car snapshot failed verification (current.json): " + verified.error)
     if not runtime_supports_export(app, capability=CARS_CAPABILITY):
         raise ins.InstallError("The installed runtime does not support exported cars.",
                                "Update the ordinary installation with Setup, then export again.")

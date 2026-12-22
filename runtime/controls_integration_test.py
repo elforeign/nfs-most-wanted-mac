@@ -15,6 +15,8 @@ Original function fragments are embedded and SHA-256 verified without Git.
 Baseline isolation: 3 checks / 0 failures; pre-fix: 3 / 3 failures.
 Xbox LB/R3 focus, front-end and pause combined: main 22 failures / 274 checks;
 fixed 0 / 364. The old layout supplies no Default capture event for either button.
+Xbox Play Next Song: original dispatch and duplicate removal fail 8 / 39 checks.
+Fixed: 0 / 42, including shared Y and LB, held presses, pause, and default L3.
 """
 from pathlib import Path
 import ast
@@ -71,6 +73,13 @@ def pinned(source, digest):
     """Verify embedded original C, never a surrounding production file."""
     assert hashlib.sha256(source.encode()).hexdigest() == digest
     return source
+
+
+OLD_SONG_INPUT = pinned('''    uint32_t u = M32(M32(sc + 16u * A_NEXTSONG + 12));
+    float v;
+    memcpy(&v, &u, 4);
+    int down = v > 0.5f;
+''', 'b725e20b997ba8bceb9c2596c47c1783d2773acb223055bab357f361ef0398e5')
 
 
 # Original function fragments from 64bf1349; hashes cover their exact stored text.
@@ -248,6 +257,7 @@ EXTRA = r'''
 #include <unistd.h>
 #include <sys/stat.h>
 static int script_layout, native_pad, second_ps;
+static uint32_t capture_event;
 static int pad_layout_xbox(void) { return script_layout; }
 static void di_event(uint8_t key,int down) { (void)key;(void)down; }
 static const char *scratch;
@@ -265,7 +275,15 @@ int pad_identity_n(int p,char *name,size_t n) {
 int pad_identity(char *name,size_t n) { return pad_identity_n(0,name,n); }
 void pedals_trace_sample(unsigned s,float l,float r) { (void)s;(void)l;(void)r; }
 void f_006280C0_orig(Cpu *c) { (void)c; }
-void f_00634900_orig(Cpu *c) { ++capture_calls; c->esp+=4; }
+void f_00634900_orig(Cpu *c) {
+ ++capture_calls;
+ if(capture_event) {
+  Cpu q=*c; q.esp-=8; M32(q.esp+4)=capture_event;
+  f_00634490(&q);
+  if(q.eax&255) M8(c->ecx+0x183c)=0;
+ }
+ c->esp+=4;
+}
 void f_004F6EA0_orig(Cpu *c) { (void)c; }
 void f_0063CD80_orig(Cpu *c) { c->esp+=4; }
 void f_005FA780(Cpu *c) { c->esp+=8; }
@@ -321,7 +339,13 @@ static void capture(int a,int slot,int kind,int object,uint32_t phys,float lt,fl
   if(found<0) { M8(d[0]+0x183c)=0; return; }
   M32(event+16)=found;
  }
- Cpu c=cpu(d[0]); M32(c.esp+4)=event; f_00634490(&c); abi(&c,1); CHECK((c.eax&255)==1);
+ Cpu c=cpu(d[0]);
+ if(a==14) {
+  capture_event=event; f_00634900(&c); capture_event=0;
+  abi(&c,0); CHECK(!M8(d[0]+0x183c));
+ } else {
+  M32(c.esp+4)=event; f_00634490(&c); abi(&c,1); CHECK((c.eax&255)==1);
+ }
  if(kind==1) CHECK(eval(a,slot,0)==1);
  M8(d[0]+0x183c)=0; samples(0,0,0,0,0); samples(0,0,0,0,0);
  if(kind==1) {
@@ -354,6 +378,55 @@ static void xbox_frame(int drag,uint32_t physical) {
  state(drag,0,"HUD_Race.fng",6);
  samples(0,0,0,0,0); samples(0,physical,0,0,0);
  Cpu c=cpu(d[0]); f_006349B0(&c); abi(&c,0);
+}
+static void song_frame(int paused,uint32_t physical) {
+ state(0,paused,paused?"Pause_Main.fng":"HUD_Race.fng",6);
+ samples(0,physical,0,0,0);
+ Cpu c=cpu(d[0]); f_006349B0(&c); padbind_sync(&c);
+ c=cpu(0x260000); f_004F6EA0(&c);
+}
+static void xbox_song(void) {
+ const uint32_t y=1u<<P_TRIANGLE;
+ M32(d[0]+0x1838)=76;
+ uint32_t scalars=M32(d[0]+0x18), current=M32(d[0]+0x20);
+ for(int a=0;a<76;a++) M32(scalars+16*a+12)=current+4*a;
+ // The editable "Play Next Song" row is FE_ACTION_B2. Xbox Y also
+ // drives Look Back. The hidden HUD action has a separate default, L3.
+ for(int a=0;a<76;a++) for(int slot=0;slot<4;slot++) set_rec(rec(a,slot),0,0,0);
+ set_rec(rec(16,2),T_BUTTON,0,4);
+ set_rec(rec(24,2),T_BUTTON,0,11);
+ state(0,0,"Options_PC_Controller.fng",3);
+ capture(14,2,1,4,y,0,0,0);
+ CHECK(M32(rec(14,2)+8)==4);
+ CHECK(M32(rec(16,2)+8)==4);
+ M32(0x260000)=0x261000;
+ M32(0x260114)=0x800;
+ M32(0x261040)=0x262000;
+ M32(0x8f2090)=10;
+ song_frame(0,0);
+ CHECK(M32(0x8f2090)==10);
+ song_frame(0,y);
+ CHECK(value(0,14)==1);
+ CHECK(value(0,16)==1);
+ CHECK(M32(0x8f2090)==11);
+ song_frame(0,y);
+ CHECK(M32(0x8f2090)==11);
+ song_frame(0,0);
+ song_frame(0,y);
+ CHECK(M32(0x8f2090)==12);
+ song_frame(0,0);
+ song_frame(1,y);
+ CHECK(M32(0x8f2090)==12);
+ song_frame(1,0);
+ song_frame(0,0);
+ song_frame(0,1u<<P_L3);
+ CHECK(M32(0x8f2090)==13);
+ // LB still performs the Xbox Default Look Back fallback.
+ set_rec(rec(14,2),T_BUTTON,0,MW_XBOX_LB);
+ song_frame(0,0);
+ song_frame(0,1u<<P_L1);
+ CHECK(value(0,16)==1);
+ CHECK(M32(0x8f2090)==14);
 }
 static void xbox_buttons(int pause) {
  const uint32_t lb=1u<<P_L1, r3=1u<<P_R3;
@@ -482,6 +555,11 @@ int main(int argc,char **argv) {
  memcpy(G+GA_EXE,G+GA,76*52);
  Cpu init=cpu(d[0]); f_0063CD80(&init);
  if(argc>4) {
+  if(!strcmp(argv[4],"xbox-song")) {
+   xbox_song();
+   printf("Xbox Next Song: %d checks / %d failures\n",checks,failures);
+   free(sets); free(G); return failures!=0;
+  }
   xbox_buttons(pause);
   printf("Xbox LB/R3: %d checks / %d failures\n",checks,failures);
   free(sets); free(G); return failures!=0;
@@ -619,6 +697,10 @@ def main(xbox_only=False):
     hooks = ['0052AF20','0052AB90','0052AC70','0051D4B0','0051D590','0051D6E0','0052A780']
     decls = '\n'.join('void f_'+a+'(Cpu *c); void f_'+a+'_orig(Cpu *c);' for a in hooks)
     widgets = ui.EXTRA[ui.EXTRA.index('void f_00634370'):ui.EXTRA.index('void dispatch')]
+    widgets = widgets.replace('if(fn==0x0063cd80)', '''if(fn==0x262000) {
+  CHECK(c->ecx==0x260000 && n==1 && args[0]==0); ++M32(0x8f2090);
+ }
+ else if(fn==0x0063cd80)''')
     bodies = '\n'.join(h.translated(file, name) for file, names in (
         ('speed_31.c', ('00634B50','006349B0','00634490')),
         ('speed_30.c', ('00628940','006284A0','006285F0')),
@@ -628,7 +710,14 @@ def main(xbox_only=False):
     bodies += '\n'+'\n'.join(ui.translated(a) for a in ('0052AF20','0051D4B0','0051D590','0051D6E0'))
     pad=(R/'padbind.c').read_text(); ct=(R/'controltype.c').read_text(); controls=(R/'controlpages.c').read_text()
     user=(R/'user32.m').read_text(); mapping=user[user.index('static uint32_t bit('):user.index("// The pad's identity:")]
-    variants={'normal':(pad,ct,mapping,controls)}
+    song_input=r'    int down = MF32\(M32\(sc \+ 16u \* A_FE_B2[^;]*;\n'
+    old_song_pad, count=re.subn(song_input,lambda _: OLD_SONG_INPUT,pad)
+    assert count==1
+    # Re-enable retail duplicate removal for the pre-fix capture control.
+    restore_conflicts='if (joystick && !M8(dev + 0x183C))'
+    assert old_song_pad.count(restore_conflicts)==1
+    old_song_pad=old_song_pad.replace(restore_conflicts,'if (0)')
+    variants={'old-song-input':(old_song_pad,ct,mapping,controls),'normal':(pad,ct,mapping,controls)}
     oldpad,oldct,oldmap=old_sources(pad,ct,user)
     baseline_isolation((pad,ct,user),(oldpad,oldct,oldmap))
     variants['64bf1349-capture']=(oldpad,oldct,oldmap,controls)
@@ -647,12 +736,18 @@ def main(xbox_only=False):
     with tempfile.TemporaryDirectory(prefix='controls-integration-',dir=cache) as tmp:
         tmp=Path(tmp)
         for name,(pb,policy,layout,screen) in variants.items():
-            if xbox_only and name!='normal': continue
+            if xbox_only and name not in ('old-song-input','normal'): continue
             source=pre+'\n#define SCREEN 0x400000u\nstatic int header_calls,snapshot_calls;\n'+pb+'\n'+decls+'\n'+EXTRA+'\n'+widgets+'\n'+bodies+'\n'+policy+'\n#define GAMEFLOW_STATE 0x00925E90u\n#define SIM_INSTANCE 0x009885E0u\n'+layout+'\n'+screen+'\n'+MAIN
             path=tmp/(name+'.c'); exe=tmp/name; path.write_text(source)
             result=subprocess.run(['clang','-std=c11','-g','-w','-DRECOMP_ABICHECK','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I',str(R.parent/'recomp'),'-I',str(R.parent/'recomp/out'),'-I',str(R),str(path),'-o',str(exe)],capture_output=True,text=True)
             assert result.returncode==0,result.stderr[-5000:]
-            if name=='normal':
+            if name in ('old-song-input','normal'):
+                data=tmp/f'xbox-song-{name}'; data.mkdir()
+                result=subprocess.run([exe,data,'2','0','xbox-song'],capture_output=True,text=True)
+                print(result.stdout.strip(),flush=True)
+                assert 'Xbox Next Song:' in result.stdout,result.stderr[-2000:]
+                assert result.returncode==int(name=='old-song-input'),result.stderr[-2000:]
+                if name=='old-song-input': continue
                 xbox_results=[]
                 for pause in (0,1):
                     data=tmp/f'xbox-buttons-{pause}'; data.mkdir()

@@ -2,6 +2,7 @@
 """Fixture exports only; no real installation, user data, or game launch.
 
 Imported cars: original omission 0/2, current signed relocated snapshot 2/2.
+Empty catalog folders accepted: original 2/5, current 5/5.
 Broken snapshots: source corruption and copy corruption rejected 2/2.
 Replacement: signing/copy/swap failures retain the old signed copy 3/3;
 broken remove-first control retains it 0/1. Successful update refreshes 2/2.
@@ -44,6 +45,19 @@ def run(command, **kwargs):
     if result.returncode:
         raise AssertionError(result.stderr[-2000:] + result.stdout[-2000:])
     return result.stdout
+
+
+class EmptyCatalogTests(unittest.TestCase):
+    def test_empty_catalog_leftovers(self):
+        for names in ((), ('.writer.lock',), ('.import.lock',),
+                      ('.writer.lock', '.import.lock'), ('.DS_Store',)):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
+                profile = Path(tmp).resolve()
+                catalog = profile / 'car-catalog'
+                catalog.mkdir()
+                for name in names:
+                    (catalog / name).touch()
+                ex.snapshot_cars(None, profile, profile / 'embedded', {}, None)
 
 
 class ExportCarsTests(unittest.TestCase):
