@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.15.2
+
+- **Ray-traced shadows (macOS 26 or later):** on some Macs, ray-traced lamp and headlight shadows could switch off in the first night race after an install or update and stay off until the game was restarted. Fixed.
+
 ## 4.15.1
 
 - **Export all-in-one (GitHub #34):** the export no longer stops when the car-catalog folder has no cars and only hidden leftover files.

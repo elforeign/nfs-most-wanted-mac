@@ -172,6 +172,9 @@ int rt_shadow_bind(id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipelineStat
         }
         [cache setObject:tables forKey:pipeline];
     }
+    // A command buffer retains neither a bound function table nor the atlas inside it, and a grown atlas replaces
+    // the cached tables while the previous frame can still be running.
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) { (void)completed; (void)tables; }];
     [encoder setFragmentIntersectionFunctionTable:tables->table[0] atBufferIndex:12];
     [encoder setFragmentIntersectionFunctionTable:tables->table[1] atBufferIndex:13];
     [encoder setFragmentAccelerationStructure:rt_world_tlas() atBufferIndex:10];
