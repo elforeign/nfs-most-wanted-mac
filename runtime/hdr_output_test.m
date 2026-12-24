@@ -88,6 +88,7 @@ int headlights_enabled(void) { return 0; }
 int headlights_night_enabled(void) { return 0; }
 int render_gbuffer_compact = 1;
 void render_mw_lamp_pools_prewarm(void) {}
+void rt_hdr_seed(id<MTLCommandBuffer> cb,id<MTLTexture> source) {(void)cb;(void)source;}
 int render_mw_world_resolve_enabled(void) { return 1; }
 static id<MTLLibrary> blit_lib;
 static id<MTLRenderPipelineState> blit_pso;
@@ -556,7 +557,12 @@ static int composition(unsigned samples) {
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
         bb_rt.stale=bb_rt.ms!=nil;msaa_resolve(&bb_rt);
         CHECK(present_copy(),"composition present");
-        quad_into(cmd,hdr_present_tex,full,drawable.texture,0,0,full,0);
+        if (held) {
+            hdr_direct_pso=hdr_output_pipeline(MTLPixelFormatRGBA16Float);
+            for (unsigned c=0;c<3;++c) hdr_direct_tone[c]=present_graded?hdr_brightness_exponent(c):1;
+            hdr_direct_tone[3]=render_hdr_composition_headroom();
+            CHECK(!hdr_linear_frame(cmd,backbuffer_tex,drawable.texture,0),"direct HDR frame");
+        } else quad_into(cmd,hdr_present_tex,full,drawable.texture,0,0,full,1);
         id<MTLBlitCommandEncoder> b=[cmd blitCommandEncoder];
         [b copyFromTexture:drawable.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(W,1,1)
             toBuffer:read destinationOffset:0 destinationBytesPerRow:PITCH destinationBytesPerImage:PITCH];[b endEncoding];

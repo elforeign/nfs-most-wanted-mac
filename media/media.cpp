@@ -14,6 +14,9 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
 #include <unistd.h>
 
 extern "C" {
@@ -911,6 +914,17 @@ static OSStatus devices_changed(AudioObjectID, UInt32, const AudioObjectProperty
     return noErr;
 }
 static std::atomic<int> g_fail_opens{0};
+bool realtime_audio_thread() {
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    const double ms = 1e6 * tb.denom / tb.numer;
+    thread_time_constraint_policy_data_t p{};
+    p.period = p.constraint = (uint32_t)(5 * ms);
+    p.computation = (uint32_t)ms;
+    p.preemptible = 1;
+    return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                             (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
+}
 void fail_next_opens(int n) { g_fail_opens = n; }
 // Tests: passthrough is refused as with a TV that is asleep, and no PCM AudioUnit is ever created (counted instead), so a
 // run never opens a real device.
@@ -1350,6 +1364,7 @@ bool AudioOutput::Impl::open_fake() {
 #endif
     fake_run = true;
     fake_thread = std::thread([this] {
+        realtime_audio_thread();   // as CoreAudio runs a real device's callback; an ordinary thread wakes 40+ ms late under load
         std::vector<uint8_t> sink;
         const double dev_rate = mode == OutputMode::DolbyDigitalPlus ? 192000 : mode == OutputMode::TrueHd ? 768000 : rate;
         const size_t frame_bytes = bitstream() ? 4 : sizeof(float) * (size_t)channels;

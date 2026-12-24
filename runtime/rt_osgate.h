@@ -12,7 +12,8 @@ static inline int rt_os_major(void) {
     if (fake && *fake) return atoi(fake);
     char version[32];
     size_t size = sizeof version;
-    if (sysctlbyname("kern.osproductversion", version, &size, NULL, 0)) return 99;
+    // Unknown OS must not opt an older driver into the static-world build.
+    if (sysctlbyname("kern.osproductversion", version, &size, NULL, 0)) return 0;
     return atoi(version);
 }
 

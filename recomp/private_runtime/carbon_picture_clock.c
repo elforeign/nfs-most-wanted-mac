@@ -12,6 +12,7 @@ void carbon_simrate_real_time(void);
  * protocol. Keep parser state entirely on the host; no guest clock when Off. */
 static char carbon_look_vars[16][16],carbon_look_base[512];
 static int carbon_look_count=-1,carbon_look_state,carbon_look_index;
+static int carbon_look_holding;
 static int carbon_look_init(void) {
     if(carbon_look_count<0) {
         carbon_look_count=0;
@@ -52,6 +53,8 @@ int postfx_ab_hold(void) {
     else if(carbon_look_state==3) {carbon_look_state=++carbon_look_index<carbon_look_count?2:0;return 1;}
     return carbon_look_state==2;
 }
+
+int carbon_look_holds_sim(void) { return carbon_look_holding; }
 
 int portmenu_hold(void);
 void portmenu_pass(Cpu *);
@@ -130,7 +133,8 @@ void carbon_prepare_real_timestep(Cpu *c, void (*original)(Cpu *)) {
     portmenu_pass(c);
     int held = portmenu_hold();
     if (diag_on) {
-        held |= postfx_ab_hold();
+        carbon_look_holding = postfx_ab_hold();
+        held |= carbon_look_holding;
         held |= rt_path_hold();
     }
     /* The caller already updated its ticker. Consume time through the native

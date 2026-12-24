@@ -13,7 +13,7 @@
       "generated_data": null,
       "required_providers": [],
       "guest_layouts": {
-        "world": "007507D0(view) submits native scene flares; view+8 ID 1 is main view. Record+2c type 13 is a street-light flare; other scene kinds remain native. Return 007CC646 is the car caller 007CBC40; record+8 is the lamp name hash (LEFT/RIGHT_HEADLIGHT 9DB90133/D09091C6, LEFT/RIGHT_BRAKELIGHT 31A66786/BF700A79, unbraked at exactly 0.5). 0074A4E0 fills cone slots B4B390/B4B410; slot+40 light object, thiscall 004822F0(matrix, 0) and +40..48 at -10000 park a slot. 0074D330 argument 4 is entry esp+10 and may be overwritten. 00749D00 increments B4CF28+10 for queued quads; diagnostic sum uses the scaled entry intensity. 007BE170 emits the 2PLAYERHEADLIGHT1 ground quad and returns with ret 0xC."
+        "world": "007507D0(view) submits native scene flares; view+8 ID 1 is main view. Record+2c type 13 is a street-light flare. Types 14 (road studs) and 29 (bend beacons) lose their additive glow with Palmont daylight. Other scene kinds remain native. Return 007CC646 is the car caller 007CBC40; record+8 is the lamp name hash (LEFT/RIGHT_HEADLIGHT 9DB90133/D09091C6, LEFT/RIGHT_BRAKELIGHT 31A66786/BF700A79, unbraked at exactly 0.5). 0074A4E0 fills cone slots B4B390/B4B410; slot+40 light object, thiscall 004822F0(matrix, 0) and +40..48 at -10000 park a slot. 0074D330 argument 4 is entry esp+10 and may be overwritten. 00749D00 increments B4CF28+10 for queued quads; diagnostic sum uses the scaled entry intensity. 007BE170 emits the 2PLAYERHEADLIGHT1 ground quad and returns with ret 0xC."
       }
     }
   },
@@ -23,7 +23,7 @@
   "bindings": {
     "carbon_daynight_lamps.c": {
       "source": "carbon_daynight_lamps.h",
-      "sha256": "75a49061ae0b96e1ab5bb8efd987f78ca1a765c7551f950f6f74cd9fd4c53cc5",
+      "sha256": "bd8a1271b2ea82b0ad836115de8a9d7034e22d2c60185d9756f8403c79f8de61",
       "functions": {}
     }
   },

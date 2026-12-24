@@ -25,6 +25,7 @@ extern int rain_cover_enabled; // -1 until the first switch read; 0 is the hot O
 int rain_cover_on(void);
 void rain_cover_set(int on);
 void rain_cover_render(Cpu *c, void (*render)(Cpu *));
+int rain_cover_wheel(float x, float y, float z);
 int rain_cover_curtain(void);
 int rain_cover_lens(uint32_t rain);
 void rain_cover_constants(float out[4]);

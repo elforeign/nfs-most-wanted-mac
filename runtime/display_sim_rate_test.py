@@ -3,6 +3,7 @@
 Broken startup-only sampling: 60 -> 60 Hz. Refreshed: 60 -> 120 Hz.
 Fixed display: 60 -> 60 Hz with identical step and fractional remainder.
 LAN session at NFS_SIMHZ=120: without lan_session_active 120 -> 120 Hz (fails); with it 120 -> 60 Hz, 120 Hz after.
+At 60 Hz a 40 ms loading pass survives race-only lockstep. Capture mode must give it one tick and clear the carry.
 """
 import os
 import re
@@ -64,6 +65,24 @@ int main(int argc, char **argv) {
     assert(pacing_sim_hz() == start && MF32(S + 0x20) == step);
     assert(simrate_tire_hz == (start == 60 ? 0 : start));
     M32(SCHEDULER) = S;
+    if (!strncmp(argv[1], "lock", 4)) {
+        int mode = atoi(argv[1] + 4);
+        for (int flow = 4; flow <= 6; ++flow) {
+            M32(0x00925E90u) = flow;
+            MF32(RealTimeElapsed) = .040f;
+            MF32(0x00925964u) = .0001f;
+            ++presents;
+            f_0065C6D0(&c);
+            int active = (flow == 6 && mode) || (flow == 5 && mode == 2);
+            printf("lock %d flow %d: %.6f carry %.6f\n", mode, flow, MF32(RealTimeElapsed), MF32(0x00925964u));
+            if (MF32(RealTimeElapsed) != (active ? step : .040f) ||
+                MF32(0x00925964u) != (active && mode == 2 ? 0.f : .0001f)) return 1;
+            f_0065C6D0(&c);
+            if (active && MF32(RealTimeElapsed) != 0.f) return 1;
+        }
+        free(G);
+        return 0;
+    }
     MF32(S + 0x1C) = .375f;                  // 3/8 of an old tick still owed
     MF32(S + 0x18) = 15.f; M32(S + 0x28) = 900;
     M32(0x009885E0u) = SIM;
@@ -113,8 +132,8 @@ def main():
     state = pace[pace.index('static int sim_hz;'):pace.index('static uint32_t catching_up;')]
     state += re.search(r'^static uint32_t hud_obj[^\n]+', pace, re.M)[0] + '\n'
     setup = 'int user32_display_hz(void);\n' + pace[pace.index('int pacing_sim_hz(void)'):pace.index('// SimTask::SimTask')]
-    hooks = '\n'.join(function(pace, name) for name in ('pace_on', 'pacing_lockstep', 'hold_real_time'))
-    hooks += '\n' + re.search(r'^int pacing_lockstep_now.*\n#define lockstep_now[^\n]+', pace, re.M)[0] + '\n'
+    hooks = function(pace, 'pace_on') + '\n' + function(pace, 'hold_real_time') + '\n'
+    hooks += pace[pace.index('static int lockstep_mode'):pace.index('static int sim_hz;')]
     boundary = '    refresh_sim_rate(s, lock);'
     advance = function(pace, 'f_0065C6D0')
     dynamic = boundary in advance
@@ -127,18 +146,26 @@ def main():
         c = Path(tmp) / 'test.c'
         binary = Path(tmp) / 'test'
         lan_rule = re.search(r'^static int lan_session_active\(void\) \{\n    return ', source, re.M)
-        variants = [False] + ([True] if dynamic else []) + (['nolan'] if lan_rule else [])
+        variants = [False, 'raceonly'] + ([True] if dynamic else []) + (['nolan'] if lan_rule else [])
         for broken in variants:
             text = source
             if broken is True:
                 text = source.replace(boundary, '')
             elif broken == 'nolan':
                 text = source.replace(lan_rule[0], lan_rule[0] + '0 && ')
+            elif broken == 'raceonly':
+                text = source.replace('lockstep_mode == 2 && flow == 5', '0')
             c.write_text(text)
             subprocess.run(['clang', '-Werror', '-I', RT, '-I', RT.parent / 'recomp', c, RT / 'simrate_tire.c', RT / 'simrate_brake.c', '-o', binary], check=True)
             scenarios = ['moved'] if broken is True else ['lan'] if broken else ['moved', 'fixed', 'preset', 'override', 'original', 'lan']
+            if not broken:
+                scenarios.extend(['lock0', 'lock1', 'lock2'])
+            elif broken == 'raceonly':
+                scenarios = ['lock2']
             for mode in scenarios:
                 settings = dict(env)
+                if mode.startswith('lock'):
+                    settings['NFS_LOCKSTEP'] = mode[-1]
                 if mode in ('preset', 'override', 'original'):
                     settings['NFS_SIMHZ_PRESET'] = '120'
                 if mode == 'override':
@@ -148,7 +175,7 @@ def main():
                 if mode == 'original':
                     settings['NFS_FRAMEPACE'] = 'game'
                 run = subprocess.run([binary, mode], capture_output=True, text=True, env=settings)
-                print({True: 'startup-only ', 'nolan': 'no LAN rule '}.get(broken, '') + run.stdout.strip())
+                print({True: 'startup-only ', 'nolan': 'no LAN rule ', 'raceonly': 'race only '}.get(broken, '') + run.stdout.strip())
                 assert run.returncode == int(bool(broken)), (run.stdout, run.stderr)
 
 

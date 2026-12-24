@@ -136,14 +136,14 @@ def generate(output):
     include = output / 'daynight_sky_private.inc'
     # Public builds never consume a private include, even when one exists.
     if os.environ.get('NFS_PUBLIC') == '1':
-        print('daynight sky: public lighting-only fallback')
+        print('daynight sky: public build, own picture')
         return
     sys.path[:0] = [str(ROOT / 'tools_snapshot'), str(ROOT / 'tools_snapshot/worldmerge')]
     from merge import DEFAULT_CARBON
     source = DEFAULT_CARBON.parent / 'GLOBAL/GLOBALB.BUN'
     if not source.is_file():
         include.unlink(missing_ok=True)
-        print('daynight sky: texture unavailable; lighting-only fallback')
+        print('daynight sky: texture unavailable; own picture')
         return
     raw = source.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
@@ -162,7 +162,7 @@ def generate(output):
     records = carbon_global_extras(source, {0xbc6f56d9})
     if 0xbc6f56d9 not in records:
         include.unlink(missing_ok=True)
-        print('daynight sky: texture record missing; lighting-only fallback')
+        print('daynight sky: texture record missing; own picture')
         return
     r, pl, pixels = records[0xbc6f56d9]
     kind, w, h, top = decode_record(r, pl, pixels, False)
@@ -208,6 +208,8 @@ static unsigned sun_producers, screen_sun_producers;
 void f_00503830_orig(Cpu *c) { ++sun_producers; c->esp += 4; }
 void f_006D04E0_orig(Cpu *c) { ++screen_sun_producers; c->esp += 8; }
 int postfx_look_variant(const char *v) { (void)v; return 0; }
+static int target_cube; int render_target_is_cube(void) { return target_cube; }
+static float overhead[3];
 static void close_value(float a, float b) {
     float e=fabsf(a-b); ++checks; if(e>max_error) max_error=e;
     if(!(e < 2e-6f)) { fprintf(stderr,"FAIL got=%.9g expected=%.9g error=%.9g\n",a,b,e); exit(1); }
@@ -259,9 +261,9 @@ int main(void) {
         double h=i*.01;
         DaynightSample s; daynight_sample(h,3.28f,.5f,&s);
         float got=daynight_sky_factor(s.phase,s.light[2],.5f);
-        double x=h<12 ? (h-5)/2 : (h-17)/2;
+        double x=(fabs(h-12)-5)/2.25;
         if(x<0)x=0; if(x>1)x=1;
-        double n=h<12 ? 1-x*x*(3-2*x) : x*x*(3-2*x);
+        double n=x*x*(3-2*x);
         close_value(got,n);
     }
     assert(daynight_sky_texture(0xbc6f56d9));
@@ -400,6 +402,9 @@ void f_00502130_orig(Cpu *c) { c->esp += 4; }
 void f_00503830_orig(Cpu *c) { c->esp += 4; }
 void f_006D04E0_orig(Cpu *c) { c->esp += 8; }
 int postfx_look_variant(const char *v) { (void)v; return 0; }
+static int target_cube; int render_target_is_cube(void) { return target_cube; }
+static id<MTLTexture> bound_texture;
+static float overhead[3];
 static const char *source =
 "#include <metal_stdlib>\nusing namespace metal;\n"
 "struct SmPSStageIn { float4 pos [[position]]; float2 texcoord0 [[user(texcoord0)]]; };\n"
@@ -414,8 +419,10 @@ static const char *vertex_ray =
 "vertex SmPSStageIn dn_vertex(uint i [[vertex_id]]) { SmPSStageIn o; o.pos=float4(i==1?3.0f:-1.0f,i==2?3.0f:-1.0f,0,1); o.texcoord0=float2(.5f); o.texcoord4=float4(30.0f,50.0f,40.0f,.25f); return o; }\n";
 // Independent reference: the decoded pixel program's arithmetic, constant by
 // constant, on the reconstructed dome. px is one RGBA texel for both reads.
-static void night_reference(const float *px, const float *k, float weather, double out[3]) {
+static void night_reference(const float *px, const float *k, float weather, double out[3], double dusk[3]) {
     double v[3]={30,50,40}, l=sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]); for(int i=0;i<3;i++) v[i]/=l;
+    v[2]+=1e-4;
+    l=sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]); for(int i=0;i<3;i++) v[i]/=l;
     double R=12926.33, s=1/sqrt((v[0]*v[0]+v[1]*v[1])/(R*R)+v[2]*v[2]/(7000.0*7000.0)), P[3], D[3], dist=0;
     for(int i=0;i<3;i++) { P[i]=v[i]*s; D[i]=k[4+i]-P[i]; dist+=D[i]*D[i]; }
     dist=sqrt(dist); double cosine=0; for(int i=0;i<3;i++) { D[i]/=dist; cosine+=v[i]*D[i]; }
@@ -438,6 +445,10 @@ static void night_reference(const float *px, const float *k, float weather, doub
     for(int i=0;i<3;i++) out[i]=((1-P[2]*0.000142857)*k[1+i]+lunar*tint[i])*(1-a)+(rim+body)*k[2]*12.5;
     double peak=fmax(out[0],fmax(out[1],out[2]));
     if(peak>.7) { double mapped=.95-.25*exp((.7-peak)/.25); for(int i=0;i<3;i++) out[i]*=mapped/peak; }
+    double t=(v[2]-.18)/.60; t=t*t*(3-2*t);
+    double low[3]={1.25,.48,.15}, high[3]={.10,.24,.56};
+    // Only the middle fixture (n=.5) has twilight, at half strength.
+    for(int i=0;i<3;i++) dusk[i]=((1-t)*low[i]+t*high[i])*(1-.6*a)*.5;
 }
 // The renderer records only supported encoder messages on the game thread.
 // In particular this object deliberately has no device getter.
@@ -447,15 +458,15 @@ static void night_reference(const float *px, const float *k, float weather, doub
 @property id<MTLRenderCommandEncoder> backing;
 @end
 @implementation SkyEncoder
-- (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { ++_writes; assert(n==32 && i==6); _emission=((const float *)p)[7]; [_backing setFragmentBytes:p length:n atIndex:i]; }
-- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { ++_writes; [_backing setFragmentTexture:t atIndex:i]; }
+- (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { ++_writes; assert(n==48 && i==6); _emission=((const float *)p)[7]; memcpy(overhead,(const float *)p+8,sizeof overhead); [_backing setFragmentBytes:p length:n atIndex:i]; }
+- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { ++_writes; bound_texture=t; [_backing setFragmentTexture:t atIndex:i]; }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { ++_writes; [_backing setFragmentSamplerState:s atIndex:i]; }
 @end
 int main(void) { @autoreleasepool {
     id<MTLDevice> d=MTLCreateSystemDefaultDevice(); assert(d);
     id<MTLCommandQueue> q=[d newCommandQueue]; assert(q);
     // No generated include is on this compilation's include path: a genuine
-    // missing-texture public build must return the exact original translation.
+    // missing-texture public build must draw and bind the port's own picture.
     SmResult refl={.shader_type=SM_PIXEL,.msl=(char *)source};
     setenv("NFS_DAYNIGHT","off",1); sky_configure(); assert(enabled==0);
     unsetenv("NFS_DAYNIGHT");
@@ -506,9 +517,9 @@ int main(void) { @autoreleasepool {
         id<MTLRenderPipelineState> pipe=[d newRenderPipelineStateWithDescriptor:pd error:&error]; assert(pipe);
         for(int weather=0;weather<3;weather++) for(int fixture=0;fixture<3;fixture++) for(int j=0;j<3;j++) {
             float intensity[4]={1,.8f,weather==0?.01f:weather==1?.25f:.8f,0};
-            float n=j*.5f, k[8]={n,.02f,.04f,.08f,20000,60000,45000,1.125f};
+            float n=j*.5f, k[12]={n,.02f,.04f,.08f,20000,60000,45000,1.125f,.10f,.24f,.56f};
             if(fixture) { float norm=sqrtf(30*30+50*50+40*40); k[4]=83666*30/norm; k[5]=83666*50/norm; k[6]=83666*40/norm; k[7]=fixture==1?3.2f:30.0f; }
-            double ref[3]; night_reference(px,k,intensity[2],ref);
+            double ref[3], dusk[3]; night_reference(px,k,intensity[2],ref,dusk);
             MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture=out;
             rp.colorAttachments[0].loadAction=MTLLoadActionClear;
@@ -517,7 +528,7 @@ int main(void) { @autoreleasepool {
             id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:rp];
             [enc setRenderPipelineState:pipe];
             [enc setFragmentBytes:intensity length:16 atIndex:0];
-            [enc setFragmentBytes:k length:32 atIndex:6];
+            [enc setFragmentBytes:k length:48 atIndex:6];
             [enc setFragmentTexture:night atIndex:14];
             [enc setFragmentSamplerState:sampler atIndex:14];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -527,6 +538,7 @@ int main(void) { @autoreleasepool {
             if(j==0) assert(memcmp(got,day,sizeof day)==0);
             for(int c=0;c<4;c++) {
                 float expected=pass==1 ? (c==3?1:day[c]+n*((float)ref[c]-day[c])) : (c==3?1-n:day[c]);
+                if(pass==1 && j==1 && c<3) expected+=dusk[c];
                 float err=fabsf(expected-got[c]); checks++; if(err>max_error)max_error=err;
                 if(!(err<1e-4f)) { fprintf(stderr,"FAIL GPU pass=%d n=%.1f channel=%d got=%.8f expected=%.8f error=%.8f\n",pass,n,c,got[c],expected,err); return 1; }
             }
@@ -545,8 +557,30 @@ int main(void) { @autoreleasepool {
     SkyEncoder *record=[SkyEncoder new]; record.backing=enc;
     char *bound_source=daynight_sky_patch(source,1); assert(bound_source);
     int bound=daynight_sky_bind((id<MTLRenderCommandEncoder>)record,d,0xd39c842f6c968e98ull,bound_source,1,night,fallback_sampler);
-#if defined(TEST_SKY_BIND) && !defined(TEST_SKY_WRONG_TEXTURE)
+#if !defined(TEST_SKY_WRONG_TEXTURE)
     assert(bound==1 && record.writes==3);
+#ifndef TEST_SKY_BIND
+    // A player's build has no other game's picture: the port's own must be bound, with clouds, gaps and a moon with a face.
+    { assert(bound_texture.width==256 && bound_texture.height==256);
+      unsigned char *own=malloc(256*256*4); [bound_texture getBytes:own bytesPerRow:1024 fromRegion:MTLRegionMake2D(0,0,256,256) mipmapLevel:0];
+      double clear=0, cover=0, dark=0, bright=0, disc=0; int seam=0;
+      for(int y=0;y<256;y++) for(int x=0;x<256;x++) { unsigned char *q=own+(y*256+x)*4; double u=(x-127.5)/128, v=(y-127.5)/128;
+        clear+=q[3]<40; cover+=q[3]>180; if(u*u+v*v<.9) { ++disc; dark+=q[1]<241; bright+=q[1]>248; }
+        if(x==255) { int e=abs(q[3]-own[y*1024+3]); if(e>seam) seam=e; } }
+      printf("own sky picture: clear %.2f, cloud %.2f, moon seas %.2f, highlands %.2f, edge step %d\n",clear/65536,cover/65536,dark/disc,bright/disc,seam); fflush(stdout);
+      if(!(clear/65536>.05 && cover/65536>.25 && dark/disc>.12 && dark/disc<.5 && bright/disc>.4 && seam<60)) { fprintf(stderr,"FAIL own sky picture\n"); return 1; }
+      free(own); }
+#endif
+    // Overhead at dusk: the seen sky keeps its colour, the car reflection cube gets real sky light. Decoded with 2.2,
+    // blue over green is 6.4 in the first and 1.8 in the second, at one luminance.
+    #define DECODED_Y (.2126*pow(overhead[0],2.2)+.7152*pow(overhead[1],2.2)+.0722*pow(overhead[2],2.2))
+    double seen=pow(overhead[2]/overhead[1],2.2), seen_y=DECODED_Y;
+    record.writes=0; target_cube=1;
+    assert(daynight_sky_bind((id<MTLRenderCommandEncoder>)record,d,0xd39c842f6c968e98ull,bound_source,1,night,fallback_sampler)==1);
+    double mirrored=pow(overhead[2]/overhead[1],2.2), mirrored_y=DECODED_Y;
+    printf("dusk overhead blue/green: seen %.2f, mirrored by cars %.2f, luminance %.4f / %.4f\n",seen,mirrored,seen_y,mirrored_y); fflush(stdout);
+    if(!(seen>6 && mirrored>1.6 && mirrored<2 && fabs(mirrored_y/seen_y-1)<.03)) { fprintf(stderr,"FAIL dusk overhead colour\n"); return 1; }
+    target_cube=0;
     // Moon emission follows the night sky green (3.2 at the unscaled .04); MW night sky is x1.5 (night balance pick 2026-11-29).
     DaynightRecord night_record; daynight_night_record(&night_record);
     float moon_expected=3.2f*night_record.sky[1]/0.04f;
@@ -561,7 +595,7 @@ int main(void) { @autoreleasepool {
     puts("PASS production texture upload/bind through recorder without device getter; Off binds=0");
 #else
     assert(bound==0 && record.writes==0 && fallback_calls==0);
-    puts("PASS missing/wrong texture: original shader and zero texture binds");
+    puts("PASS wrong texture: original shader and zero texture binds");
 #endif
     free(bound_source);
     [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; assert(!cb.error);
@@ -607,11 +641,11 @@ int main(void) { @autoreleasepool {
     double means[2];
     for(int w=0;w<=1;w++) {
         float c[4]={w?1.0f:.333333f,w?.8f:.02f,w?.8f:.01f,0};
-        float k[8]={1,.02f,.04f,.08f,20000,60000,45000,3.2f};
+        float k[12]={1,.02f,.04f,.08f,20000,60000,45000,3.2f};
         MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture=out; rp.colorAttachments[0].loadAction=MTLLoadActionClear; rp.colorAttachments[0].storeAction=MTLStoreActionStore;
         id<MTLCommandBuffer> cb=[q commandBuffer]; id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:rp];
-        [enc setRenderPipelineState:pipe]; [enc setFragmentBytes:c length:16 atIndex:0]; [enc setFragmentBytes:k length:32 atIndex:6];
+        [enc setRenderPipelineState:pipe]; [enc setFragmentBytes:c length:16 atIndex:0]; [enc setFragmentBytes:k length:48 atIndex:6];
         [enc setFragmentTexture:cloud atIndex:14]; [enc setFragmentSamplerState:smp atIndex:14];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; assert(!cb.error);
         float pixels[180*80*4];
@@ -747,6 +781,47 @@ def run_moon():
     return proof
 
 
+# SHA-256 of passes 1-3 of the harness translation as patched without the dusk grade.
+NO_DUSK_SHA256 = '03fd59e5067658129208305fa489424dd04e4d9e389adc5a9629ae914a14086f'
+
+DUSK_MAIN = r'''
+int main(void) {
+    for(int pass=1;pass<=3;pass++) {
+        char *patched=daynight_sky_patch(source,pass); assert(patched);
+        fputs(patched,stdout); free(patched);
+    }
+    return 0;
+}
+'''
+
+
+def run_dusk_switch():
+    source = (RUNTIME / 'daynight_sky.c').read_text()
+    proof = []
+    with tempfile.TemporaryDirectory(prefix='daynight-dusk-') as temp:
+        temp = Path(temp)
+        harness = temp / 'dusk.m'
+        harness.write_text(GPU_HARNESS[:GPU_HARNESS.index('int main(void)')] + DUSK_MAIN)
+        for label, code, value in [('dusk-on', source, None), ('dusk-off', source, 'off'),
+                ('switch-ignored', source.replace('getenv("NFS_DUSK_LOOK")', 'getenv("NFS_DUSK_IGNORED")'), 'off')]:
+            test_source = temp / 'sky.c'
+            test_source.write_text(code)
+            exe = temp / label
+            subprocess.run(['clang', '-fobjc-arc', '-DNFS_PUBLIC=1', f'-DSKY_SOURCE="{test_source}"',
+                '-I', str(RUNTIME), '-I', str(ROOT / 'recomp'), str(harness), str(RUNTIME / 'daynight.c'),
+                '-framework', 'Metal', '-framework', 'Foundation', '-o', str(exe)],
+                check=True, capture_output=True, text=True)
+            env = {k: v for k, v in os.environ.items() if k not in ('NFS_DUSK_LOOK', 'NFS_WORLD_LIGHTING')}
+            if value:
+                env['NFS_DUSK_LOOK'] = value
+            text = subprocess.run([exe], capture_output=True, env=env, check=True).stdout
+            same = hashlib.sha256(text).hexdigest() == NO_DUSK_SHA256
+            assert same == (label == 'dusk-off'), f'{label}: patched text {hashlib.sha256(text).hexdigest()}'
+            proof.append(f'PASS {label}: sky text {"equals" if same else "differs from"} the text without dusk')
+            print(proof[-1])
+    return proof
+
+
 def run_math():
     proof = []
     source = (RUNTIME / 'daynight_sky.c').read_text()
@@ -820,14 +895,17 @@ def run_gpu():
         assert no_shoulder != source
         fixed_cover = source.replace('saturate(c[0].z * 1.25f)', '1.0f')
         assert fixed_cover != source
-        for label, code in [('no-shoulder', no_shoulder), ('production', source), ('missing-texture', source), ('wrong-texture', source), ('missing-blend', broken), ('green-channel-clouds', green), ('constant-cloud-alpha', cloud), ('recorder-device', recorder), ('previous-emission', full_gain), ('fixed-cloud-cover', fixed_cover)]:
+        no_own = source.replace('            own_sky_pixels(pixels);\n', '            memset(pixels, 0, OWN_SKY * OWN_SKY * 4);\n')
+        blank = source.replace('float seas = mx * mx + my * my < 1 ?', 'float seas = 0 ?')
+        assert no_own != source and blank != source
+        for label, code in [('no-shoulder', no_shoulder), ('production', source), ('missing-texture', source), ('no-own-picture', no_own), ('blank-moon', blank), ('wrong-texture', source), ('missing-blend', broken), ('green-channel-clouds', green), ('constant-cloud-alpha', cloud), ('recorder-device', recorder), ('previous-emission', full_gain), ('fixed-cloud-cover', fixed_cover)]:
             test_source = temp / 'sky.c'
             test_source.write_text(code)
             exe = temp / label
             cmd = ['clang', '-fobjc-arc', '-DNFS_PUBLIC=1', f'-DSKY_SOURCE="{test_source}"',
                    '-I', str(RUNTIME), '-I', str(ROOT / 'recomp'), str(harness),
                    str(RUNTIME / 'daynight.c'), '-framework', 'Metal', '-framework', 'Foundation', '-o', str(exe)]
-            if label != 'missing-texture':
+            if label not in ('missing-texture', 'no-own-picture', 'blank-moon'):
                 cmd.append('-DTEST_SKY_BIND=1')
             if label == 'wrong-texture':
                 cmd.append('-DTEST_SKY_WRONG_TEXTURE=1')
@@ -992,7 +1070,7 @@ if __name__ == '__main__':
     elif len(sys.argv) == 4 and sys.argv[1] == '--check-game-log':
         check_game_log(sys.argv[2], float(sys.argv[3]))
     else:
-        proof = run_math() + run_gpu() + run_density() + run_moon() + run_fog()
+        proof = run_dusk_switch() + run_math() + run_gpu() + run_density() + run_moon() + run_fog()
         output = ROOT / '.metal-cache/daynight-sky-proof.txt'
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text('\n'.join(proof) + '\n')

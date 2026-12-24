@@ -358,6 +358,9 @@ void settings_register_simulation(void) {}
 static void settings_init(void) {}
 void lighting_mode_register(void) {}
 void lighting_mode_load(void) {}
+void daynight_configure(void) {}
+void daynight_sky_configure(void) {}
+void car_locallight_configure(void) {}
 void car_grip_init(void) {}
 static void private_cars_boot(void) {}
 static void settings_language_setup(const char *p) { (void)p; }

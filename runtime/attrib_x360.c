@@ -71,7 +71,7 @@ const MatGrassParams *attrib_x360_grass(uint32_t material_key) {
 // (1C943636) is layout +0: {capacity, count, element size, flags} (u16) + capacity x {class, collection key, 0}; on
 // the PC capacity 6, element 12, flags 0, so the array grows in place. Elements are emitterdata (B30B18AF) references.
 // Its own row, On by default: "Extra tyre smoke" (the same switch, NFS_X360_DATA; restart).
-static Setting s_x360_data = {.id = "gameplay.port_tyre_smoke", .category = SET_GAMEPLAY, .order = 80,
+static Setting s_x360_data = {.id = "gameplay.port_tyre_smoke", .category = SET_WORLD, .order = 76,
     .label = "Extra tyre smoke",
     .help = "More tyre smoke on asphalt: the PC game's own unused smoke emitters added to skids, slides and drifts.",
     .type = SET_TOGGLE, .def = 1, .env = "NFS_X360_DATA", .restart = 1};
@@ -119,13 +119,13 @@ static void tyre_smoke_port_patch(uint32_t key, uint32_t cls, uint32_t lay) {
     }
 }
 #else
-static Setting s_x360_data = {.id = "gameplay.x360_data", .category = SET_GAMEPLAY, .order = 80, .label = "X360 Game Data",
+static Setting s_x360_data = {.id = "gameplay.x360_data", .category = SET_WORLD, .order = 76, .label = "Extra tyre smoke",
     .help = "The X360 version's extra tyre smoke emitters on asphalt.",
     .type = SET_TOGGLE, .def = 1, .env = "NFS_X360_DATA", .restart = 1};
 #endif
 
 static const char *const kLightData[] = {"PC", "X360"}, *const kLightDataV[] = {"pc", "x360"};
-static Setting s_light_data = {.id = "graphics.lighting_data", .category = SET_WORLD, .order = 20, .label = "Lighting data",
+static Setting s_light_data = {.id = "graphics.lighting_data", .category = SET_LIGHTING, .order = 20, .label = "Time-of-day colours",
     .help = "PC keeps the original lighting and flares; X360 uses the console's time-of-day colours and flares without the PC's doubled flare alpha.",
     .type = SET_CHOICE, .choices = kLightData, .values = kLightDataV, .nchoices = 2,
     .def = 1, .env = "NFS_LIGHT_DATA", .restart = 1};

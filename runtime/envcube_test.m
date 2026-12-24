@@ -20,6 +20,9 @@ static MTLRenderPassDescriptor *envcube_test_pass(void);
 #define ENVCUBE_PASS() envcube_test_pass()
 #include "envcube.m"
 
+int particles_physical_enabled(void) { return 0; }
+void particles_physical_sky(const uint8_t *data, const float up[6][3]) { (void)data; (void)up; abort(); }
+
 // Paint is disabled in this fixture. Any paint call while off is an error.
 int rt_paint_on;
 void rt_paint_capture_face(unsigned face, uint32_t cube) { (void)face; (void)cube; abort(); }

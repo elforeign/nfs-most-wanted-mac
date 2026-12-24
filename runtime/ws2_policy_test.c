@@ -1,10 +1,10 @@
+// LAN and peer policy: 4/4 suites, 4275 checks, 0 failures. Shifted discovery control: 4 failures.
 // A2 measured 2026-10-27: 5/5 suites, 5029 checks, 0 failures. Same checks against
 // ws2_lan_test.py source controls: broadcast 5 failures; reuse 5; LAN bind 5;
 // source identity 5; shifted discovery 10; route identity 5; lobby target 5.
                                                                                     
 // Challenger-fix plan (2026-10-27): check accepted/connected peers; translate refusal and datagram
-// truncation; bound diagnostics; capture event generations at receive submission; normalize/validate
-// online race IDs; retain connect failures for select/SO_ERROR. Extend this offline harness and prove
+// truncation; bound diagnostics; capture event generations at receive submission; retain connect failures for select/SO_ERROR. Extend this offline harness and prove
 // each required fix with a source variant, then build and run offline_tests.sh ws2_policy.
 // Measured 2026-10-27: production 5/5 suites, 4879 checks, 0 failures (exit 0), also ASan/UBSan clean.
 // Broken source controls: each runs the SAME 4879 checks and exits 1; failures per individual mutation:
@@ -13,7 +13,6 @@
 //   3 recv_packet sets *truncated = 0: 120 (recv/recvfrom, immediate and pending WSARecv/WSARecvFrom).
 //   4 log_once fresh = i == n without the capacity/diag condition: 5.
 //   5 wsa_recv captures generation 0: 50; delivery-time reuse is tested separately in async_events_test.c.
-//   6 race ID taken from raw BOOT_RACE instead of G+0x926068: 5; missing-event refusal disabled: 5.
 //   7 failed-connect select hit uses k == 1 instead of k == 2: 45 (write/read/except, except-only, SO_ERROR order).
 //   8 select polling an fd once per set (pre-2026-10-27 ws2_32.c; the fake poll models macOS, where an fd listed for
 //     POLLIN and again for POLLPRI reports nothing): 70 (14 per suite, including "listener in read and except sets is
@@ -188,26 +187,9 @@ void threads_set_event_generation_async(uint32_t h, uint64_t gen) { (void)h; (vo
 int threads_close(uint32_t h) { (void)h; return 0; }
 uint64_t host_ticks(void) { return ticks; }
 void diag_event(const char *fmt, ...) { (void)fmt; }
-const char *diag_symbol(uint32_t a, uint32_t *off) { (void)a; (void)off; return NULL; }
-uint32_t host_fn(HostFn fn, const char *name) { (void)fn; (void)name; return 0; }
-static int race_found = 1, setup_called;
-static char hashed_race[32];
-uint32_t call_guest(Cpu *c, uint32_t fn, int n, const uint32_t *a) {
-    (void)n;
-    if (fn == 0x004519D0) {
-        snprintf(hashed_race, sizeof hashed_race, "%s", (char *)G + *a);
-        return c->eax = !strcmp(hashed_race, "15.1.1") ? 0x12345678 : 0;
-    }
-    if (fn == 0x005FB710) return c->eax = race_found && *a == 0x12345678 && c->ecx == 0xA0000 ? 0xA1000 : 0;
-    return 0;
-}
-uint32_t gstr(const char *s) { uint32_t a = galloc((uint32_t)strlen(s) + 1); strcpy((char *)G + a, s); return a; }
 #define ORIG(fn) void fn(Cpu *c) { (void)c; }
 ORIG(f_007A0060_orig) ORIG(f_00792230_orig) ORIG(f_00797450_orig) ORIG(f_0079FF50_orig)
-ORIG(f_005FE3E0_orig) ORIG(f_00761140_orig) ORIG(f_006F2850_orig) ORIG(f_007356A0_orig)
-ORIG(f_007617D0_orig) ORIG(f_00760B20_orig) ORIG(f_005FACD0_orig) ORIG(f_006F9BB0_orig) ORIG(f_0083CCC0_orig)
-ORIG(f_00755140_orig) ORIG(f_00793510_orig)
-void f_005A3590_orig(Cpu *c) { (void)c; if (!race_found) _exit(3); ++setup_called; }
+ORIG(f_00793510_orig)
 
 static void lan_translation(void);
 static unsigned checks, failures;
@@ -416,28 +398,8 @@ static void datagrams(void) {
     check(invoke("#16", 4, SOCK_BASE, 0x3000u, 576u, 0u) == 576, "TCP partial receive remains successful");
     recv_datagram = 1; recv_len = -1;
 }
-static void online_race(void) {
-    for (int valid = 0; valid < 2; ++valid) {
-        fflush(stdout);
-        pid_t child = fork();
-        if (child < 0) { check(0, "race test fork"); continue; }
-        if (!child) {
-            ws2_online = 1; setenv("BOOT_ONLINE_EVENT", "1", 1); setenv("BOOT_RACE", "1", 1);
-            M32(0x0091CF90) = 0x90000; M32(0x0091E004) = 0xA0000;
-            strcpy((char *)G + 0x00926068, "15.1.1"); // race_setup's normalized BOOT_RACE=1
-            race_found = valid;
-            Cpu c = {0}; c.esp = 0x1000; c.eax = 0x123; c.ecx = 0x456;
-            f_005A3590(&c);
-            _exit(valid && setup_called == 1 && !strcmp(hashed_race, "15.1.1") &&
-                  M32(0x90000 + 0x18C) == 0x12345678 && c.eax == 0x123 && c.ecx == 0x456 ? 0 : 1);
-        }
-        int status = 0;
-        check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == (valid ? 0 : 2),
-              valid ? "online race uses normalized BOOT_RACE=1" : "missing online race refuses before custom setters");
-    }
-}
 static int suite(const char *label, const char *peer, int saved_lan) {
-    unsetenv("NFS_TEST_WS2"); unsetenv("BOOT_ONLINE"); unsetenv("BOOT_ONLINE_PEER");
+    unsetenv("NFS_TEST_WS2"); unsetenv("BOOT_ONLINE_PEER");
     lan_setting.boot_value = saved_lan;
     if (saved_lan) unsetenv("NFS_LAN");
     else setenv("NFS_LAN", "1", 1);
@@ -492,26 +454,24 @@ static int suite(const char *label, const char *peer, int saved_lan) {
     connected_peer("127.0.0.1", 1); connected_peer("192.168.1.2", 1);
     connected_peer("18.210.140.94", has_peer); connected_peer("18.210.140.95", 0);
     lobby_accept_log(logs);
-    connect_results(); datagrams(); online_race(); lan_translation();
+    connect_results(); datagrams(); lan_translation();
     printf("%s: checks=%u failures=%u host_connect=%u host_sendto=%u resolver=%u\n", label, checks, failures, connects, sends, resolves);
     return failures ? 1 : 0;
 }
 static void lan_translation(void) {
-    unsetenv("NFS_LAN_COPY"); ws2_online = 0;
+    unsetenv("NFS_LAN_COPY");
     uint32_t s = invoke("#23", 3, 2u, 2u, 0u);
     M32(0x6000) = 1;
     unsigned b = broadcasts, reuse = reuseports;
     check(invoke("#21", 5, s, 0xFFFFu, (uint32_t)SO_BROADCAST, 0x6000u, 4u) == 0 && broadcasts == b + 1,
         "SO_BROADCAST reaches native socket");
-    ws2_port_shift = 7;
     address("0.0.0.0", 9999);
     check(invoke("#2", 3, s, 0x2000u, 16u) == 0 && ntohs(last_bind.sin_port) == 9999 && reuseports == reuse + 1,
-        "discovery shares 9999 despite A1 shift");
+        "discovery shares 9999");
     M32(0x6100) = 16;
     check(invoke("#6", 3, s, 0x6000u, 0x6100u) == 0 && ntohs(M16(0x6002)) == 9999,
         "discovery getsockname does not subtract shift");
     invoke("#3", 1, s);
-    ws2_port_shift = 0;
     s = invoke("#23", 3, 2u, 1u, 0u);
     address("127.0.0.1", 9900);
     check(invoke("#2", 3, s, 0x2000u, 16u) == 0 && last_bind.sin_addr.s_addr == INADDR_ANY,
@@ -522,6 +482,9 @@ static void lan_translation(void) {
     address("0.0.0.0", 9999);
     check(invoke("#2", 3, s, 0x2000u, 16u) == 0 && socks[(s-SOCK_BASE)/4].discovery_tx &&
         ntohs(last_bind.sin_port) == 10000, "second copy has distinct sender");
+    M32(0x6100) = 16;
+    check(invoke("#6", 3, s, 0x6000u, 0x6100u) == 0 && ntohs(M16(0x6002)) == 9999,
+        "second copy keeps discovery on 9999 despite its game port shift");
     struct sockaddr_in src = {.sin_family=AF_INET, .sin_port=htons(10000), .sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
     lan_source(sock_fd(s), &src);
     check(src.sin_addr.s_addr == htonl(0x7F000002) && ntohs(src.sin_port) == 9999,
@@ -535,7 +498,7 @@ static void lan_translation(void) {
     check(invoke("#4", 3, s, 0x2000u, 16u) == 0 && ntohs(last_connect.sin_port) == 9901 &&
         last_connect.sin_addr.s_addr == htonl(INADDR_LOOPBACK), "second lobby endpoint maps to 9901");
     invoke("#3", 1, s);
-    unsetenv("NFS_LAN_COPY"); ws2_local_ip = INADDR_LOOPBACK; ws2_port_shift = 0;
+    unsetenv("NFS_LAN_COPY"); ws2_local_ip = INADDR_LOOPBACK;
 }
 int main(void) {
     const char *labels[] = {"saved-lan", "public-peer", "invalid-peer", "hostname-peer"};

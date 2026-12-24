@@ -57,7 +57,7 @@ void f_0081EAE9(Cpu *c) {
 static int mutex_depth;
 void f_0081BCCB(Cpu *c) { ++mutex_depth; c->esp += 4; }
 void f_0081BCD9(Cpu *c) { CHECK(mutex_depth > 0); --mutex_depth; c->esp += 4; }
-void f_00820DA3(Cpu *c) { reverbfade_mix(c); }
+#include "fx_renderer.inc"
 void bad_jump(Cpu *c, uint32_t at) { (void)c; fprintf(stderr, "bad jump %08X\n", at); exit(1); }
 void f_00821537(Cpu *c);
 void f_008215FC(Cpu *c);
@@ -76,7 +76,7 @@ static void setting_test(int expected, int fade_expected) {
     Setting *fade = settings_find("audio.reverb_crossfade"); CHECK(fade);
     CHECK(fade->category == SET_AUDIO && fade->order == 66 && fade->restart && fade->def == 1);
     CHECK(fade->boot_value == fade_expected && fade->value == fade_expected);
-    CHECK(!strcmp(fade->env, "NFS_REVERB_XFADE") && !strcmp(fade->label, "Reverb crossfade"));
+    CHECK(!strcmp(fade->env, "NFS_REVERB_XFADE") && !strcmp(fade->label, "Smooth echo changes"));
     CHECK(fade->locked == fade_locked);
     Setting *s = settings_find("audio.x360_reverb"); CHECK(s);
     CHECK(s->category == SET_AUDIO && s->order == 65 && s->restart && s->def == 1);

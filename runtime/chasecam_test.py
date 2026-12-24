@@ -85,7 +85,7 @@ int main(int argc,char **argv) {
     G=calloc(1,SIZE); FILE *f=fopen(argv[1],"rb"); if(!G || !f) return 2;
     size_t got=fread(G,1,SIZE,f); fclose(f); if(!got) return 2;
     Setting *registered=settings_find("controls.chase_camera");
-    CHECK(registered==&s_chase && registered->category==SET_CONTROLS && registered->order==140);
+    CHECK(registered==&s_chase && registered->category==SET_GAMEPLAY && registered->order==92);
     CHECK(registered->def==0 && registered->restart==0 && !strcmp(registered->env,"NFS_CHASE_CAM"));
     settings_init();
     if(argc==3) {

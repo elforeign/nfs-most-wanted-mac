@@ -918,6 +918,7 @@ def viewport(files, tmp):
 uint8_t *G; int diag_on; uint64_t frame_serial;
 int postfx_look_variant(const char *v){return 0;}
 void diag_event(const char *s,...){(void)s;}
+float daynight_sky_factor(float p,float z,float t){return 0;}
 void lighting_particle_scene(float *a,float *s,float *d){}
 int main(void){
   G=calloc(0xa00000,1);particles_physical_set(1);

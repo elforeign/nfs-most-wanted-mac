@@ -153,7 +153,10 @@ def scan(root, paths, inventory=False, allow=True):
     exemptions = waivers(root) if allow else {}
     findings = waived = 0
     for path in paths:
-        found = reads(root / path)
+        try:
+            found = reads(root / path)
+        except FileNotFoundError:   # a neighbouring test's scratch script (bundle_game_test) came and went
+            continue
         if not found:
             continue
         digest = signature(found)

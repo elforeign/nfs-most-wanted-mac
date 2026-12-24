@@ -117,6 +117,10 @@ int rain_cover_sample(const RainCoverMap *m, float x, float y, float z) {
 
 int rain_cover_enabled = -1;
 static RainCoverMap map, back;
+
+int rain_cover_wheel(float x, float y, float z) {
+    return rain_cover_enabled == 1 && rain_cover_sample(&map, x, y, z);
+}
 static void cover_invalidate(void);
 static void cover_reset(void);
 static uint32_t rain_scope;
@@ -251,6 +255,28 @@ static void cover_reset(void) {
     previous_time = build_work_ns = 0; last_work_ns = 5500000;
     last_build_frames = 37; frame_seconds = 1.0/90; build_travel = 30; build_dx = build_dy = 0;
 }
+/* These specific distant terrain and stadium copies have no player
+ * draw section within 144 m of their over-road samples. Keep other
+ * Highway 1 pieces eligible. */
+static int cover_distant_copy(const char *name) {
+    if (*name == 'S' || *name == 's') return !strcasecmp(name,"STADIUMLOD_DEINST1_R97");
+    static const char prefix[] = "TRN_CT_PROPS_HIGHWAY1_02_CHOP_";
+    if (strncasecmp(name,prefix,sizeof prefix-1)) return 0;
+    const char *suffix = name+sizeof prefix-1;
+    static const char *const pieces[] = {"P6_R0","Q7_R0","Q7_R1","Q8_R0","Q10_R0","Q11_R0"};
+    for (unsigned i = 0; i < sizeof pieces/sizeof *pieces; ++i)
+        if (!strcasecmp(suffix,pieces[i])) return 1;
+    return 0;
+}
+static int cover_backdrop(uint32_t solid) {
+    // PAN_CT_TERRAINA_01 hangs 142 m above the Highlands race grid. Trees (XT_) are no roof either:
+    // trunks and branches 15-40 m up switched rain and spray off in stripes.
+    const char *name = (const char *)G+solid+0xa0;
+    static const char *const names[] = {"PAN_","Panorama_","RFL_","XT_"};
+    for (unsigned i = 0; i < sizeof names/sizeof *names; ++i)
+        if (!strncasecmp(name,names[i],strlen(names[i]))) return 1;
+    return cover_distant_copy(name);
+}
 static void cover_step(void) {
     switch (build.phase) {
     case COVER_CLEAR: {
@@ -287,6 +313,10 @@ static void cover_step(void) {
             unsigned index = M16(inst+0x3e);
             if (index >= build.nm) continue;
             uint32_t flags = M32(inst+0x18);
+            /* FUN_004FAE40 sets 0x12 on both player views. DrawAScenery
+             * (00729120) rejects either bit, even on an otherwise visible
+             * solid. Use the live instance flags for switchable scenery. */
+            if (flags & 0x12) continue;
             /* FUN_00723F70: retain exactly the world-detail caster filter. */
             if (((flags & 0x80000) && back.world_detail != 0) ||
                 ((flags & 0x40000) && back.world_detail == 0 && !(flags & 0x100))) continue;
@@ -300,7 +330,7 @@ static void cover_step(void) {
             uint32_t model = M32(build.models+index*0x48+0x28);
             build.solid = model ? M32(model+0xc) : 0;
             uint32_t plat = build.solid ? M32(build.solid) : 0;
-            if (!plat) continue;
+            if (!plat || cover_backdrop(build.solid)) continue;
             build.mesh_count = M32(plat+0x10); build.meshes = M32(plat+0x14); build.ib = M32(plat+0x28);
             Obj *ib = obj(build.ib);
             if (!build.meshes || build.mesh_count > 4096 || !ib || ib->kind != K_IB || ib->fmt != 101 || !ib->mem[0]) continue;
@@ -549,7 +579,8 @@ void rain_cover_constants(float out[4]) {
     if (rain) prepare(rain);
     if (!map.valid) return;
     out[0] = map.x-64; out[1] = map.y-64; out[2] = 1.0f/128;
-    out[3] = rain && M32(rain+0x234) ? 2 : 1;
+    // Rain+0x234 describes the camera. Only receiver height can shelter pavement.
+    out[3] = 1;
 }
 id<MTLTexture> rain_cover_texture(void) {
     if (!rain_cover_on() || !map.valid || !mtl) return nil;
@@ -596,8 +627,11 @@ char *rain_cover_shader(const uint32_t *tokens, uint32_t n, const SmResult *r, i
         ok = ok && cover_edit(&base,"    si.tex[2] = mat_ripple(pi.texcoord2, mk, texR);",
             "    MatConsts sheltered=mk;\n"
             "    float2 rc_uv=(pi.rain_world.xy-rc.xy)*rc.z;\n"
-            "    if(rc.w>1 || (rc.w>0 && all(rc_uv>=0) && all(rc_uv<1) && rc_map.read(uint2(rc_uv*512)).r > pi.rain_world.z+0.35f)) sheltered.k[0].x=0;\n"
-            "    si.tex[2] = mat_ripple(pi.texcoord2, sheltered, texR);");
+            "    if(rc.w>0 && all(rc_uv>=0) && all(rc_uv<1) && rc_map.read(uint2(rc_uv*512)).r > pi.rain_world.z+0.35f) sheltered.k[0].x=0;\n"
+            "    si.tex[2] = mat_ripple(pi.texcoord2, sheltered, texR);\n"
+            // Keep the ripple glint's original gain. The persistent film already
+            // scales the reflected scene via c1.w, independent of falling drops.
+            "    si.tex[2].y *= si.tex[2].z; si.tex[2].z = 1.0f;");
         /* mat_ripple accepts a constant address-space reference; the local
          * copy must use thread space, which also accepts the baseline copy. */
         ok = ok && cover_edit(&base,"constant MatConsts &m, texture2d_array<float> tr", "thread const MatConsts &m, texture2d_array<float> tr");
@@ -617,26 +651,32 @@ void rain_cover_bind(id<MTLRenderCommandEncoder> encoder, const SmResult *vs) {
     }
     uint32_t platform = map.view ? M32(map.view) : 0;
     if (platform && reg >= 0) {
-        double a[4][8];
-        for (int row = 0; row < 4; ++row) for (int col = 0; col < 8; ++col)
-            a[row][col] = col < 4 ? MF32(platform+0x80+row*16+col*4) : (col-4 == row);
+        // Solve VP^T * world^T = WVP^T for the three affine coordinates.
+        // As in hl_set_view, float depth loses precision against w at kilometre
+        // distances. Use depth only for parallel views, where w is constant.
+        uint32_t vp = platform+0x80;
+        int parallel = MF32(vp+12)==0 && MF32(vp+28)==0 && MF32(vp+44)==0;
+        double a[3][7];
+        for (int row = 0; row < 3; ++row) {
+            int k = row == 2 && !parallel ? 3 : row;
+            for (int col = 0; col < 3; ++col) a[row][col] = MF32(vp+col*16+k*4);
+            for (int col = 0; col < 4; ++col) a[row][3+col] = dev.vsc[reg+k][col];
+            a[row][6] -= MF32(vp+48+k*4);
+        }
         int valid = 1;
-        for (int col = 0; col < 4; ++col) {
+        for (int col = 0; col < 3; ++col) {
             int pivot = col;
-            for (int row = col+1; row < 4; ++row) if (fabs(a[row][col]) > fabs(a[pivot][col])) pivot = row;
+            for (int row = col+1; row < 3; ++row) if (fabs(a[row][col]) > fabs(a[pivot][col])) pivot = row;
             if (!isfinite(a[pivot][col]) || fabs(a[pivot][col]) < 1e-12) { valid = 0; break; }
-            for (int k = 0; k < 8; ++k) { double t = a[pivot][k]; a[pivot][k] = a[col][k]; a[col][k] = t; }
-            double scale = a[col][col]; for (int k = 0; k < 8; ++k) a[col][k] /= scale;
-            for (int row = 0; row < 4; ++row) if (row != col) {
-                double f = a[row][col]; for (int k = 0; k < 8; ++k) a[row][k] -= f*a[col][k];
+            for (int k = 0; k < 7; ++k) { double t = a[pivot][k]; a[pivot][k] = a[col][k]; a[col][k] = t; }
+            double scale = a[col][col]; for (int k = 0; k < 7; ++k) a[col][k] /= scale;
+            for (int row = 0; row < 3; ++row) if (row != col) {
+                double f = a[row][col]; for (int k = 0; k < 7; ++k) a[row][k] -= f*a[col][k];
             }
         }
         if (valid) {
-            for (int row = 0; row < 4; ++row) for (int col = 0; col < 4; ++col) {
-                double value = 0;
-                for (int k = 0; k < 4; ++k) value += dev.vsc[reg+k][row]*a[k][col+4];
-                world[col][row] = (float)value;
-            }
+            for (int row = 0; row < 3; ++row) for (int col = 0; col < 4; ++col)
+                world[row][col] = (float)a[row][3+col];
         } else rc[3] = 0;
     } else rc[3] = 0;
     [encoder setVertexBytes:world length:sizeof world atIndex:22];

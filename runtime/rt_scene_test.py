@@ -13,6 +13,9 @@ A race-barrier panel over the receiver is withheld from lamp shadows
 (beside=0.625); admitting it, as the old scene did, darkens it to 0.125.
 Private shader bytes come from the local executable, never the repository.
 Autodiscovered by offline_tests.sh; exit 3 without the private fixtures or Metal.
+MW stadium concrete in section 942 above road 902: 3/3 opaque draws,
+0/3 with the original paired-section exclusion. Admitting all companion
+props adds a redwood shadow to 8,487/9,146 road samples on 15.1.1.
 Fixture sources rt_world.m, rt_world.h and tools_snapshot/rt_world.py.
 Beam ray-map rows: on a 1000 m sag the tap one row above a road receiver leaves
 the receiver plane's 2.5 cm lift (a false shadow) from 54.0 m with 384 rows;
@@ -135,54 +138,65 @@ def integration():
     print('PASS integration: four base paths, shared registration, private camera binding, default Off', flush=True)
 
 
-def frontend_world(compiler, out, env):
-    """Build the secondary region with the production loader and Metal."""
-    image = json.loads((ROOT / 'recomp/out/carbon/image.json').read_text())
-    game = Path(image['exe']).parent
+def check_world(compiler, out, env, base):
+    """Compare the production Metal scene with the authored scenery."""
+    if base == 'L2RA':
+        game = Path(os.environ.get('NFS_GAME', ROOT.parent / 'Need For Speed Most Wanted Black Edition'))
+    else:
+        image = json.loads((ROOT / 'recomp/out/carbon/image.json').read_text())
+        game = Path(image['exe']).parent
     tracks = game / 'TRACKS'
-    index, stream = tracks / 'L5RB.BUN', tracks / 'STREAML5RB.BUN'
+    index, stream = tracks / f'{base}.BUN', tracks / f'STREAM{base}.BUN'
     if not (index.is_file() and stream.is_file()):
-        return 'L5RB catalog fixture absent'
+        return f'{base} catalog fixture absent'
     sys.path.insert(0, str(ROOT / 'tools_snapshot'))
     import rt_world
 
-    driver = out / 'frontend.m'
+    out = out / base
+    out.mkdir()
+    driver = out / 'world.m'
     driver.write_text(r'''
 #define main rt_scene_fixture_main
 #include "rt_scene_test.m"
 #undef main
 int main(int argc, char **argv) { @autoreleasepool {
-    if (argc < 4) return 2;
+    if (argc < 5) return 2;
     mtl = MTLCreateSystemDefaultDevice();
     if (!rt_scene_supported(mtl)) return 3;
     NSMutableArray *paths = [NSMutableArray new];
-    for (int i = 2; i < argc; ++i) [paths addObject:@(argv[i])];
-    RTWCatalog *c = rtw_read(@"L5RB",paths,nil);
+    for (int i = 3; i < argc; ++i) [paths addObject:@(argv[i])];
+    RTWCatalog *c = rtw_read(@(argv[2]),paths,nil);
     rtw_build_catalog(c,mtl,(RTWOmission){0});
     if (c->error || c->missing || c->unresolved.length) {
-        fprintf(stderr,"L5RB scene: %s missing=%lu\n",c->error.UTF8String ?: "-",
+        fprintf(stderr,"%s scene: %s missing=%lu\n",argv[2],c->error.UTF8String ?: "-",
                 (unsigned long)c->missing);
         return 1;
     }
     RTWGeneration *g = rtw_generation(c,c->overrides ?: [NSData data],1);
     if (!g->tlas || g->error) return 1;
-    rtw_worker = dispatch_queue_create("secondary-region census",DISPATCH_QUEUE_SERIAL);
+    rtw_worker = dispatch_queue_create("world census",DISPATCH_QUEUE_SERIAL);
     rtw_dump(g,@(argv[1]));
     dispatch_sync(rtw_worker, ^{});
-    printf("L5RB Metal instances=%lu blas=%lu tlas=%lu\n",(unsigned long)g->instances,
+    printf("%s Metal instances=%lu blas=%lu tlas=%lu\n",argv[2],(unsigned long)g->instances,
            (unsigned long)c->blas_bytes,(unsigned long)g->tlas.size);
     return 0;
 }}
 ''')
-    binary = out / 'frontend'
-    run([*compiler, '-DNFS_GAME=2', driver, '-o', binary])
+    binary = out / 'world'
+    run([*compiler, '-DNFS_GAME=1' if base == 'L2RA' else '-DNFS_GAME=2', driver, '-o', binary])
     global_root = game / 'GLOBAL'
     packs = [p for p in rt_world.globals_in(global_root, None) if p]
-    row = run([binary, out, index, stream, *packs], env=env, allow_skip=True).strip()
+    row = run([binary, out, base, index, stream, *packs], env=env, allow_skip=True).strip()
     census = out / 'rt-world-1.cas'
     expected, unresolved, _, _, _ = rt_world.inventory(
-        tracks, 'L5RB', global_root, None, census.with_suffix('.flags').read_bytes())
+        tracks, base, global_root, None, census.with_suffix('.flags').read_bytes())
     total, covered, missing, excess = rt_world.compare(expected, census.read_bytes())
+    if base == 'L2RA':
+        # Stadium freeway bend. The road and the concrete above it are split
+        # across paired sections. Check both even if the inventory regresses.
+        for key in ((902, 211, 3), (942, 20, 3), (942, 24, 4), (942, 24, 5)):
+            assert expected[key][0] == 1 and key not in missing, key
+        assert (646, 5, 0) not in expected and (646, 5, 0) not in excess
     assert expected and not unresolved and total == covered and not missing and not excess, (
         total, covered, unresolved, missing[:8], excess[:8])
     return f'{row} coverage={sum(covered.values())}/{sum(total.values())}'
@@ -415,9 +429,10 @@ def main():
                     assert f'refit=1 rebuild=1 wrong={wrong} blas=2' in skin and f'skin=1,{updates}' in skin
                     proof.append(('MORPH ' if mode >= 5 else 'SKIN ') + skin)
                     print(proof[-1], flush=True)
-        row = frontend_world(compiler, out, env)
-        proof.append(row)
-        print(row, flush=True)
+        for base in ('L2RA', 'L5RB'):
+            row = check_world(compiler, out, env, base)
+            proof.append(row)
+            print(row, flush=True)
         print('PASS RT1: both adapters, 0/256 wrong; frozen controls 16/256; direct/recorded readbacks identical', flush=True)
         artifact = ROOT / '.metal-cache/rt-scene-proof.txt'
         artifact.parent.mkdir(exist_ok=True)

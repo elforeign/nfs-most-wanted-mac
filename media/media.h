@@ -204,6 +204,9 @@ uint32_t default_output_device();   // the default output's AudioDeviceID, 0 if 
 bool device_alive(uint32_t dev);    // still connected and running (kAudioDevicePropertyDeviceIsAlive)
 void test_refuse_passthrough(bool on);   // tests: passthrough refused, PCM AudioUnit creation counted and refused
 int test_unit_attempts();                // tests: PCM AudioUnit creations attempted since test_refuse_passthrough
+// Puts the calling thread in the real-time band (time constraint: 1 ms of work inside every 5 ms), like CoreAudio's own
+// device thread. For a thread that feeds or drains an output queue; false if refused.
+bool realtime_audio_thread();
 void fail_next_opens(int n);        // tests: the next n AudioOutput::open calls fail, as with no device
 std::string device_name(uint32_t dev);   // a CoreAudio device's name, for the log ("?" if unknown)
 // NFS_AUDIO_FAKE_DEVICE=1 (tests): AudioOutput opens on a fake HDMI TV (takes MAT, AC-3, E-AC-3) or fake speakers and

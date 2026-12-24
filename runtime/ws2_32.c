@@ -10,9 +10,7 @@
 // threads_set_event_generation_async. DirtySock's service thread (0084AC10) then collects it with
 // WSAGetOverlappedResult. WSA events are ordinary manual-reset kernel events (threads.c), because that thread waits on
 // a CreateEventA event and the socket events in one WSAWaitForMultipleEvents call.
-//
-// Two copies of the game on one Mac (BOOT_ONLINE, boot.c): ws2_port_shift moves this copy's binds of a fixed port by N
-// so both can use the game's port 3658; ws2_local_ip is the address the game reports for itself.
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -37,10 +35,7 @@ uint32_t threads_wait(Cpu *c, uint32_t n, const uint32_t *h, int all, uint32_t m
 uint64_t threads_event_generation(uint32_t h);
 void threads_set_event_generation_async(uint32_t h, uint64_t generation);
 
-extern int ws2_online;
 uint32_t ws2_local_ip = 0x7F000001;   // host order, as DirtySock keeps addresses
-int ws2_port_shift;                   // added to every bind of a nonzero port (second copy on one Mac)
-uint8_t ws2_mac_last = 1;             // last byte of the fake adapter address (differs per copy)
 // BOOT_DIAG_LANSERVER (server_loader.c): every listen / accept / listener close is logged and counted, so the LAN
 // host's lobby socket is seen bound, accepting and closed on each start/stop cycle (log_once would hide repeats).
 int ws2_trace, ws2_trace_listening, ws2_trace_accepts;
@@ -90,7 +85,7 @@ static void log_once(const char *what) {   // any thread (the overlapped thread 
     if (fresh) fprintf(stderr, "ws2: %s\n", what);
 }
 
-// Default to direct player traffic, even without BOOT_ONLINE. Never resolve the peer with DNS.
+// Limit outbound traffic to local networks and an optional numeric peer. Never resolve the peer with DNS.
 static pthread_once_t policy_once = PTHREAD_ONCE_INIT;
 static int policy_has_peer;
 static struct in_addr policy_peer;
@@ -151,7 +146,7 @@ static int outbound_allowed(const struct sockaddr_in *a) {
     return 0;
 }
 
-// Optional second menu-driven copy. Kept separate from BOOT_ONLINE's existing A1 rules.
+// Optional second menu-driven copy.
 // Both receive on UDP 9999. Copy 1 transmits from 10000; local recipients translate
 // that source to 127.0.0.2:9999, so DirtySock's route-derived self comparison works.
 // Only locally owned source addresses are translated; physical-LAN peers stay real.
@@ -183,8 +178,8 @@ static int own_address(uint32_t ip) {
 }
 static void lan_source(int fd, struct sockaddr_in *a) {
     // Normal menu LAN advertises copy 1 as 127.0.0.2:3658, but binds
-    // 127.0.0.1:3659. Keep A1's manually configured peer/port pair untouched.
-    if (lan_loopback() && !ws2_online && ntohs(a->sin_port)==3659 && own_address(a->sin_addr.s_addr)) {
+    // 127.0.0.1:3659.
+    if (lan_loopback() && ntohs(a->sin_port)==3659 && own_address(a->sin_addr.s_addr)) {
         a->sin_addr.s_addr=htonl(0x7F000002u);a->sin_port=htons(3658);return;
     }
     if (ntohs(a->sin_port) == 10000 && own_address(a->sin_addr.s_addr)) {
@@ -200,7 +195,7 @@ static void lan_target(struct sockaddr_in *a) {
         a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         a->sin_port = htons(9901);
     }
-    if(lan_loopback() && !ws2_online && a->sin_addr.s_addr==htonl(0x7F000002u)) {
+    if(lan_loopback() && a->sin_addr.s_addr==htonl(0x7F000002u)) {
         unsigned port=ntohs(a->sin_port);
         if(port==3658) a->sin_port=htons(3659);
         else if(port==9999) a->sin_port=htons(10001);
@@ -379,7 +374,7 @@ static uint32_t servent_for(const struct servent *service) {
 static const char *const our_hostname = "nfsmw-port";
 
 int win32_ws2(Cpu *c, const char *fn) {
-    static int off = -1;                              // NFS_TEST_WS2=off (test only, online_check.sh's broken run):
+    static int off = -1;                              // NFS_TEST_WS2=off (test only, disable the shim):
     if (off < 0) off = getenv("NFS_TEST_WS2") && !strcmp(getenv("NFS_TEST_WS2"), "off");   // no shim, as before it
     if (off) return 0;
     if (!strcmp(fn, "Netbios")) {                     // NetConnMAC: NCBRESET (0x32), then NCBASTAT (0x33) for the MAC
@@ -388,7 +383,7 @@ int win32_ws2(Cpu *c, const char *fn) {
         if (cmd == 0x33) {
             uint32_t buf = M32(ncb + 4), len = M32(ncb + 8) & 0xFFFF;
             static const uint8_t mac[5] = {0x02, 0x4E, 0x46, 0x53, 0x4D};   // locally administered "NFSM"
-            if (len >= 6) { memset(G + buf, 0, len); memcpy(G + buf, mac, 5); G[buf + 5] = ws2_mac_last; }
+            if (len >= 6) { memset(G + buf, 0, len); memcpy(G + buf, mac, 5); G[buf + 5] = 1; }
         } else if (cmd != 0x32) rc = 3;               // NRC_ILLCMD
         G[ncb + 1] = rc;
         RET(rc, 1);
@@ -464,7 +459,7 @@ int win32_ws2(Cpu *c, const char *fn) {
                 Sock *s = sock_of(arg(c, 0));
                 unsigned port = ntohs(a.sin_port);
                 int discovery = s->type == 2 && port == 9999;
-                int shift = lan_copy() ? 1 : ws2_port_shift;
+                int shift = lan_copy() ? 1 : 0;
                 s->bind_shift = discovery ? 0 : (port ? shift : 0);
                 if (discovery && lan_loopback() && lan_copy()) s->bind_shift = 2;
                 if (s->bind_shift) a.sin_port = htons((uint16_t)(port + s->bind_shift));
@@ -479,7 +474,7 @@ int win32_ws2(Cpu *c, const char *fn) {
                 r = bind(fd, (struct sockaddr *)&a, sizeof a);
                 if (!r && (discovery || port == 9900)) {
                     s->lobby = s->type == 1 && port == 9900;
-                    if (!ws2_online) ws2_local_ip = lan_copy() ? 0x7F000002 : lan_address();
+                    ws2_local_ip = lan_copy() ? 0x7F000002 : lan_address();
                     if (discovery && lan_copy()) {
                         int tx = socket(AF_INET, SOCK_DGRAM, 0), enabled = 0;
                         socklen_t el = sizeof enabled;
@@ -828,7 +823,7 @@ int win32_ws2(Cpu *c, const char *fn) {
             int own = !gethostname(hostname, sizeof hostname - 1) && name && !strcasecmp(name, hostname);
             struct in_addr numeric;
             if (!name || !*name || !strcasecmp(name, our_hostname) || own) {
-                if (!ws2_online) ws2_local_ip = lan_copy() ? 0x7F000002 : lan_address();
+                ws2_local_ip = lan_copy() ? 0x7F000002 : lan_address();
                 ip = htonl(ws2_local_ip);
             }
             else if (!strcasecmp(name, "localhost")) ip = htonl(INADDR_LOOPBACK);
@@ -880,7 +875,7 @@ int win32_ws2(Cpu *c, const char *fn) {
                 // DirtySock 0084B86B substitutes the destination for a successful
                 // 127.0.0.1 answer. Refuse that query so its hostname fallback
                 // returns loopback, rather than the probe's 192.168.1.1.
-                uint32_t identity=ws2_online ? ws2_local_ip : lan_copy() ? 0x7F000002 : INADDR_LOOPBACK;
+                uint32_t identity=lan_copy() ? 0x7F000002 : INADDR_LOOPBACK;
                 if(identity==INADDR_LOOPBACK) { wsa_err=10051; RET(0xFFFFFFFF,9); }
                 me = (struct sockaddr_in){.sin_len = sizeof me, .sin_family = AF_INET,
                     .sin_addr.s_addr = htonl(identity)};
@@ -910,9 +905,8 @@ int win32_ws2(Cpu *c, const char *fn) {
     return 0;
 }
 
-// ---------------- BOOT_ONLINE hooks (recomp/hooks.txt): logs and one guard; untouched without BOOT_ONLINE ----------
+// ---------------- LAN diagnostics (recomp/hooks.txt) ----------
 #include "funcs.h"
-int ws2_online;                       // boot.c: BOOT_ONLINE is set
 static const char *const server_states[] = {"INITIAL", "WELCOME", "WAITJOINS", "LOADING", "WAITLOADS", "READY", "RACING"};
 static const char *const client_states[] = {"INITIAL", "WAITING", "CONNECTED", "DESCRIBED", "LOADING", "READY", "RACING"};
 static void log_state(const char *who, const char *const *names, uint32_t old, uint32_t now) {
@@ -923,25 +917,25 @@ static void log_state(const char *who, const char *const *names, uint32_t old, u
 }
 #if NFS_GAME == NFS_GAME_MW
 void f_007A0060(Cpu *c) {             // Server::SetState(state), cdecl
-    if (ws2_online || lan_diag_on()) log_state("server", server_states, M32(0x009B4220), arg(c, 0));
+    if (lan_diag_on()) log_state("server", server_states, M32(0x009B4220), arg(c, 0));
     f_007A0060_orig(c);
 }
 #endif
 #if NFS_GAME == NFS_GAME_MW
 void f_00792230(Cpu *c) {             // client SetState(state), cdecl
-    if (ws2_online || lan_diag_on()) log_state("client", client_states, M32(0x009B41FC), arg(c, 0));
+    if (lan_diag_on()) log_state("client", client_states, M32(0x009B41FC), arg(c, 0));
     f_00792230_orig(c);
 }
 #endif
 #if NFS_GAME == NFS_GAME_MW
 void f_00797450(Cpu *c) {             // client: R_BI_DRIVERFINISH received
-    if (ws2_online || lan_diag_on()) { printf("online: client received DRIVERFINISH\n"); fflush(stdout); }
+    if (lan_diag_on()) { printf("online: client received DRIVERFINISH\n"); fflush(stdout); }
     f_00797450_orig(c);
 }
 #endif
 #if NFS_GAME == NFS_GAME_MW
 void f_0079FF50(Cpu *c) {             // Server::SendMessageToAllClients(type, bits, reliable)
-    if ((ws2_online || lan_diag_on()) && arg(c, 0) == 7) { printf("online: server sends DRIVERFINISH\n"); fflush(stdout); }
+    if (lan_diag_on() && arg(c, 0) == 7) { printf("online: server sends DRIVERFINISH\n"); fflush(stdout); }
     f_0079FF50_orig(c);
 }
 #endif
@@ -956,208 +950,5 @@ void f_00793510(Cpu *c) {
     }
     f_00793510_orig(c);
     if (down) { fprintf(stderr,"lan-connection: down callback-complete\n"); }
-}
-#endif
-// GRaceStatus::SetRoaming (from the GRaceStatus constructor) tells ICopMgr about each AI vehicle without a pursuit,
-// but an online race creates no AICopManager (ICopMgr::mInstance 0x92C67C stays 0: indirect call to 0 at 005FE510).
-// For that call only, a stand-in whose methods do nothing (slot 0x2C takes one argument).
-static int copmgr_stub(Cpu *c) { RET(0, 1); }
-#if NFS_GAME == NFS_GAME_MW
-void f_005FE3E0(Cpu *c) {
-    if (!ws2_online || M32(0x0092C67C)) { f_005FE3E0_orig(c); return; }
-    static uint32_t obj;
-    if (!obj) {
-        obj = galloc(8 + 4 * 64);
-        uint32_t fn = host_fn(copmgr_stub, "online ICopMgr stand-in");
-        M32(obj) = obj + 8;
-        for (int i = 0; i < 64; ++i) M32(obj + 8 + 4 * i) = fn;
-    }
-    M32(0x0092C67C) = obj;
-    f_005FE3E0_orig(c);
-    if (M32(0x0092C67C) == obj) M32(0x0092C67C) = 0;
-}
-#endif
-// Milestones of the online race (BOOT_ONLINE): each logged with its guest caller.
-static void online_mark(Cpu *c, const char *what, int once) {
-    static const char *seen[16];
-    if (!ws2_online) return;
-    if (once) {
-        int i = 0;
-        while (i < 16 && seen[i] && seen[i] != what) ++i;
-        if (i < 16 && seen[i]) return;
-        if (i < 16) seen[i] = what;
-    }
-    uint32_t off = 0, ra = M32(c->esp);
-    const char *sym = diag_symbol(ra, &off);
-    printf("online: %s (from %08X %s+0x%X)\n", what, ra, sym ? sym : "?", off);
-    fflush(stdout);
-}
-#if NFS_GAME == NFS_GAME_MW
-void f_00761140(Cpu *c) { online_mark(c, "OnlineManager::Disconnect", 0); f_00761140_orig(c); }
-#endif
-#if NFS_GAME == NFS_GAME_MW
-void f_006F2850(Cpu *c) { online_mark(c, "OnlineGame::CreatePlayersAndCars", 0); f_006F2850_orig(c); }
-#endif
-#if NFS_GAME == NFS_GAME_MW
-void f_007356A0(Cpu *c) {
-    online_mark(c, "OnlineManager::UpdateOutgoing (first)", 1);
-    static uint64_t next;
-    if (ws2_online && host_ticks() >= next) {          // the car-state send conditions (FUN_00793BE0), every 2 s
-        next = host_ticks() + 2000000000ull;
-        uint32_t hc = M32(0x009B4218), dn = M32(0x00905DDC);
-        printf("online: outgoing hostConn %08X state %d driver %d client %d server-seen %d racer %08X\n", hc,
-               hc ? (int)M32(hc + 0x88) : -1, (int)dn, (int)M32(0x009B41FC), (int)M32(0x009B420C), dn < 8 ? M32(0x009B0FA8 + 4 * dn) : 0);
-        fflush(stdout);
-    }
-    f_007356A0_orig(c);
-}
-#endif
-static int online_event(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("BOOT_ONLINE_EVENT") && atoi(getenv("BOOT_ONLINE_EVENT"));
-    return on;
-}
-// StartOnlineRace (007617D0) builds the host's race with SetupRaceParams only when SkipFE == 0 (00761877); the
-// SkipFE-online route sets SkipFE, so the host never gets a startup race and free-roams. With BOOT_ONLINE_EVENT the
-// host runs SetupOnlineRace itself (the client gets it through ImportRaceParams 00761A31). SetupRaceParams' lobby
-// clock (LobbyCore 'stim') is skipped: FEDatabase+0x194 (time of day) keeps its value and the client imports it.
-static int building_local_racer;           // f_00760B20: the racer being built is this copy's own
-#if NFS_GAME == NFS_GAME_MW
-void f_007617D0(Cpu *c) {
-    online_mark(c, "OnlineManager::StartOnlineRace", 0);
-    building_local_racer = 1;                 // its CreateOnlineRacer(slot 0, persona) builds the local racer
-    f_007617D0_orig(c);
-    building_local_racer = 0;
-    if (ws2_online && online_event() && M32(0x009B416C) && M32(0x00926064)) {
-        uint32_t eax = c->eax;
-        call_guest(c, 0x005A3590, 0, NULL);
-        c->eax = eax;
-    }
-}
-#endif
-// Game_InitRacers (0061DBE0) adds 1 - racers + GetNumOpponents() AI racers (0061DCA9..0061DCBC, unsigned loop). An
-// online race sets 0 opponents (SetupOnlineRace's custom race) and has 2 human racers, so the count wraps to
-// 0xFFFFFFFF and the loop never ends (run 12: client hang in GetOpponentChar/AddRacer). Split screen avoids it by
-// counting the second human as an opponent (SetNumOpponents(1), 007A2940/007B4020). Online, for that call only, the
-// same: at least racers - 1.
-#if NFS_GAME == NFS_GAME_MW
-void f_005FACD0(Cpu *c) {
-    uint32_t ra = M32(c->esp);
-    f_005FACD0_orig(c);
-    if (ws2_online && ra == 0x0061DCBC) {
-        uint32_t rs = M32(0x0091E000), racers = rs ? M32(rs + 0x1958) : 0;
-        if (racers && (int32_t)c->eax < (int32_t)racers - 1) {
-            printf("online: Game_InitRacers: %u racers, %d opponents -> %u (no AI)\n", racers, (int)c->eax, racers - 1);
-            fflush(stdout);
-            c->eax = racers - 1;
-        }
-    }
-}
-#endif
-#if NFS_GAME == NFS_GAME_MW
-void f_006F9BB0(Cpu *c) { online_mark(c, "OnlineGame::OnlineGame", 0); f_006F9BB0_orig(c); }
-#endif
-// NetConnStartup ('open') clears the 'conn'/'onln' status (009C3624/009C3628); only the LAN screen (UI_PC_LAN_ServerSelect
-// ctor 00560470) and 00533650 call NetConnConnect (0083CD10) to set them. The SkipFE-online route calls neither, so once
-// racing, NetworkCore::__unk (0078B260) reads 'onln' 0, FUN_007361E0 closes the session and the race shows "Connection to
-// other players has been lost". Online: connect right after startup, as the LAN screen does.
-#if NFS_GAME == NFS_GAME_MW
-void f_0083CCC0(Cpu *c) {
-    f_0083CCC0_orig(c);
-    if (ws2_online && c->eax == 0) {
-        uint32_t eax = c->eax;
-        call_guest(c, 0x0083CD10, 0, NULL);
-        c->eax = eax;
-        printf("online: NetConnConnect after NetConnStartup\n");
-        fflush(stdout);
-    }
-}
-#endif
-// RaceStarter::SetupOnlineRace (005A3590) builds the online race from the event the lobby/LAN screen chose
-// (FEDatabase+0x18C, a race-ID hash; +0x168 type, 1 = laps from byte +0x190). The SkipFE-online route sets none, so
-// both cars free-roam with no finish (run 11: no lap HUD). BOOT_ONLINE_EVENT=1 (experimental): the BOOT_RACE event and
-// laps. Run 12: the client (which imports the host's params) then hangs at frame 119 in Game_InitRacers ->
-// GRaceParameters::GetOpponentChar -> Attrib::Collection::GetNode; the host never calls SetupOnlineRace on this route.
-#if NFS_GAME == NFS_GAME_MW
-void f_005A3590(Cpu *c) {
-    uint32_t fe = M32(0x0091CF90);                    // FEDatabase
-    if (ws2_online && online_event() && fe) {
-        static uint32_t id;
-        // race_setup (boot.c) has already validated and normalized SkipFERaceID, including BOOT_RACE=1.
-        const char *race = (const char *)G + 0x00926068;
-        if (!*race) {
-            fprintf(stderr, "online: BOOT_ONLINE_EVENT needs a normalized BOOT_RACE ID; refusing SetupOnlineRace\n");
-            exit(2);
-        }
-        if (!id) id = gstr(race);
-        Cpu saved = *c;
-        uint32_t hash = call_guest(c, 0x004519D0, 1, &id);   // Attrib::StringHash32 (cdecl)
-        c->ecx = M32(0x0091E004);                         // GRaceDatabase::mObj
-        uint32_t event = c->ecx ? call_guest(c, 0x005FB710, 1, &hash) : 0;
-        *c = saved;
-        if (!event) {
-            // AllocCustomRace(NULL) returns NULL; the original immediately calls setters on that result.
-            fprintf(stderr, "online: BOOT_RACE \"%s\" (hash %08X) is not a race; refusing SetupOnlineRace\n", race, hash);
-            exit(2);
-        }
-        int laps = getenv("BOOT_RACE_LAPS") ? atoi(getenv("BOOT_RACE_LAPS")) : 1;
-        uint32_t was = M32(fe + 0x18C);
-        M32(fe + 0x18C) = hash;
-        M32(fe + 0x168) = 1;
-        G[fe + 0x190] = (uint8_t)(laps > 0 ? laps : 1);
-        printf("online: race %s (hash %08X, was %08X), %d laps\n", gptr(id), hash, was, laps);
-        fflush(stdout);
-    }
-    f_005A3590_orig(c);
-}
-#endif
-// OnlineRacer constructor (00760B20, thiscall: slot index, ..., name): with SkipFE set it names every racer "SkipFE"
-// (0x70696B53 0x4546 at +0x1156) instead of the lobby name, so both racers on both copies are "SkipFE" [V oc_d1; the
-// lobby persona, FEDatabase+0x134+0x84, is never used for it]. OnlineManager::FinishDriver (00755140) finds a driver's
-// racer by that name (GetOnlineRacer 00735AE0, first match): when the client finished first, the host's own finish
-// matched the client's racer (state 3, finished) and returned without Finish__11OnlineRacer, so R_BI_DRIVERFINISH was
-// never sent (3 of 4 online_check runs on 15.2.1). The local racer is the one StartOnlineRace (007617D0) builds
-// (CreateOnlineRacer(0, .., persona)); remote racers are built later, also in slot 0 on the host (oc_g1), so the slot
-// can't tell them apart. The host's racer name reaches the client in the join data (oc_f1, oc_g1). So the local racer
-// is named BOOT_ONLINE_NAME (default "Host" / "Client") and every other one "SkipFE<slot>": different names on each copy.
-#if NFS_GAME == NFS_GAME_MW
-void f_00760B20(Cpu *c) {
-    uint32_t self = c->ecx, slot = arg(c, 0) & 0xFF;
-    f_00760B20_orig(c);
-    if (ws2_online && self && !strcmp((char *)G + self + 0x1156, "SkipFE")) {
-        const char *nm = getenv("BOOT_ONLINE_NAME") ? getenv("BOOT_ONLINE_NAME") : M32(0x009B416C) ? "Host" : "Client";
-        char *dst = (char *)G + self + 0x1156;
-        memset(dst, 0, 16);
-        // A user-chosen name ends in the role (-H/-C), so two copies can't pick the same one and it can't match a
-                                                                                                                
-        if (!building_local_racer) snprintf(dst, 16, "SkipFE%u", slot);
-        else if (getenv("BOOT_ONLINE_NAME")) snprintf(dst, 16, "%.13s-%c", nm, M32(0x009B416C) ? 'H' : 'C');
-        else strncpy(dst, nm, 15);
-        printf("online: racer %08X slot %u named \"%s\"\n", self, slot, dst);
-        fflush(stdout);
-    }
-}
-#endif
-// OnlineManager::FinishDriver(driver, ..., reason) (00755140, from Game_NotifyRaceFinished 00611B0C when the race
-// context GRaceStatus+0x1964 is 1): logs the driver, the racer its name finds and that racer's state (+0x1144).
-#if NFS_GAME == NFS_GAME_MW
-void f_00755140(Cpu *c) {
-    if (ws2_online) {
-        uint32_t rs = M32(0x0091E000), om = c->ecx, idx = arg(c, 0);
-        printf("online: FinishDriver driver %u reason %u context %d local racer %08X\n", idx, arg(c, 3),
-               rs ? (int)M32(rs + 0x1964) : -1, om ? M32(om + 4) : 0);
-        // the driver's GRacerInfo name (GetRacerInfo 005DBED0: fObj + 0x18 + 0x194 * driver, name pointer at +8) and
-        // the OnlineManager state (0x9B0FA0, compared with 6 at 00755195) and each slot: racer, name (+0x1156), state (+0x1144), slot index (+0x1148)
-        uint32_t ri = rs ? rs + 0x18 + 0x194 * idx : 0, np = ri ? M32(ri + 8) : 0;
-        printf("online:   driver name \"%.15s\"; OnlineManager state %u", np ? (char *)G + np : "", M32(0x009B0FA0));
-        for (int i = 0; om && i < 4; ++i) {
-            uint32_t r = M32(om + 8 + 4 * i);
-            if (r) printf("; slot %d %08X \"%.15s\" state %u index %u", i, r, (char *)G + r + 0x1156, M32(r + 0x1144), G[r + 0x1148]);
-        }
-        printf("\n");
-        fflush(stdout);
-    }
-    f_00755140_orig(c);
-    if (ws2_online) { printf("online: FinishDriver -> %u\n", c->eax & 0xFF); fflush(stdout); }
 }
 #endif

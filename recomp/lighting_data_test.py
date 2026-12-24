@@ -87,7 +87,7 @@ static void alpha_insn(Cpu *c) { PATCHED }
 static void alpha_original(Cpu *c) { ORIGINAL }
 int main(void) {
     assert(s_light_data.def == 1 && s_light_data.boot_value == 1 && s_light_data.restart == 1);   // X360 default since 2026-10-26
-    assert(s_light_data.category == SET_WORLD && s_light_data.nchoices == 2);
+    assert(s_light_data.category == SET_LIGHTING && s_light_data.nchoices == 2);
     assert(!strcmp(s_light_data.env, "NFS_LIGHT_DATA"));
     assert(!strcmp(s_light_data.values[0], "pc") && !strcmp(s_light_data.values[1], "x360"));
     for (int option = 0; option < 2; ++option) {

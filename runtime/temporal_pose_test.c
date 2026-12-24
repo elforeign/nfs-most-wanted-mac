@@ -22,6 +22,9 @@ typedef struct { uint32_t header, instances, count, id, generation; } AuxSection
 static AuxSection aux_sections[1024];
 static struct { unsigned matched, attached; } aux_diag;
 static int rt_paint_on, rt_paint_player_draw, player_paint_source;
+// No guest wheels in the pose fixture. Exercise the default spray path.
+static int spray_enabled(void) { return 0; }
+static void spray_car(Cpu *c) { (void)c; abort(); }
 static int rt_paint_car(const Cpu *c) { (void)c; abort(); }
 static void rt_paint_queue_append(unsigned index, int player) { (void)index; (void)player; abort(); }
 static int rt_paint_queue_owner(uint32_t record) { (void)record; abort(); }

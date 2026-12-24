@@ -3,6 +3,7 @@
 Plan: author hotspot/normal lighting scalars, generate glass by PC identities,
 lift their runtime/menu gates, keep flake and console texture families gated.
 Paint lobe at R.V=.95, power=16: fixed .515175, pinned base PC .880253.
+Zeroing the uploaded hotspot drops the paint lobe to .440127.
 Normals, wrapped-light response across two tilted normals: fixed 0.60,
 pinned base flat 0.00. Glass windscreen opacity at N.V=1: fixed 0.25,
 pinned base PC 0.475 (loader .3 + setter .25*(1-.3)); matching records 6 versus 0.
@@ -90,14 +91,17 @@ def check_materials(d, control=None):
     # body after macro/string concatenation, using the same pow and clamp.
     spec = shader_line(source, '    float spec = car_spec_pow(rv, sp) + ')
     wrap = shader_line(source, '    float w0 = saturate(dot(n, L0) + ')
-    spec = spec.replace('m.k[0].y', 'hotspot')
+    upload = source[source.index('o->k[0][0] = mat_car.spec_power'):]
+    upload = upload[:upload.index('o->k[0][3]')]
+    spec = spec.replace('m.k[0].y', 'o->k[0][1]')
     wrap = wrap.replace('dot(n, L0)', 'ndl').replace('dot(n, L1)', 'ndl')
     emitter = '#include <stdio.h>\n#include "lits.inc"\nint main(void) { puts(' + spec.rstrip() + '); puts(' + wrap.rstrip() + '); }\n'
     (d / "emit.c").write_text(emitter)
     run(["clang", d / "emit.c", "-o", d / "emit"])
     lines = run([d / "emit"]).splitlines()
     # No duplicated production equation: replace only shader intrinsics/types.
-    math_lines = "\n".join(lines).replace('car_spec_pow', 'powf').replace('saturate', 'sat')
+    spec_math, wrap_math = (line.replace('car_spec_pow', 'powf').replace('saturate', 'sat')
+                            for line in lines if line.strip())
     harness = r'''
 #include <stdio.h>
 #include <stdint.h>
@@ -115,12 +119,14 @@ typedef struct { uint32_t hash; float min_a,max_a,env_min,env_max; } GlassX360;
 %s
 static float sat(float x) { return fminf(1,fmaxf(0,x)); }
 static float sample(float ndl) {
- float rv=1,sp=16,hotspot=1,lit=1;
 %s
  return carnm_on() ? w0 : 0.0f;
 }
 int main(void) {
- float rv=.95f,sp=16,hotspot=1,lit=1,ndl=0.4f;
+ struct { float spec_power, hotspot, metallic; } mat_car = {16,1,0};
+ struct { float k[1][4]; } constants = {0}, *o = &constants;
+ %s
+ float rv=.95f,sp=o->k[0][0],lit=1;
 %s
  float alpha=0.475f; // PC loader .3/1, setter scales the range by .25.
  for (unsigned i=0;i<GLASS_X360_COUNT;i++)
@@ -128,7 +134,7 @@ int main(void) {
  printf("paint %%.6f\nnormals %%.6f\nglass %%.6f\nrecords %%u\n",
         car_paint_on()?spec:2*powf(rv,16),sample(.7f)-sample(.1f),alpha,GLASS_X360_COUNT);
 }
-''' % (paint, normals, glass, math_lines, math_lines)
+''' % (paint, normals, glass, wrap_math, upload, spec_math)
     (d / "check.c").write_text(harness)
     run(["clang", "-w", d / "check.c", "-o", d / "check"])
     env = dict(PATH=os.environ["PATH"])

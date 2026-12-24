@@ -340,7 +340,7 @@ static unsigned bounce_select(BounceParams *params,simd_float3 player) {
             RTBounceEmitter e={
                 .position={lamp->position[0],lamp->position[1],lamp->position[2],lamp->radius},
                 .rgb={white[0]*scale,white[1]*scale,white[2]*scale,0},
-                .shape={lamp->gain>0?lamp->gain:70,lamp->gain>0?lamp->soft:18,0,0}
+                .shape={night_lamp_gain(lamp),night_lamp_soft(lamp),0,0}
             };
             offer_lamp(&selection,&e);
         }

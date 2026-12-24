@@ -1,6 +1,9 @@
 /* Synthetic resident scenery and the production raster/submission code.
- * Fixed runtime: 0/193; inverted: 54/193 FAIL; stale movement: 4/193 FAIL.
- * Ignored detail filter: 21/193 FAIL; stale detail: 9/193; stale signature: 4/193.
+ * At 60 m the full inverse missed by 912.109 mm (FAIL), clip xyw by 0.000 mm (PASS).
+ * World-space road error was 0.000 mm in both runs.
+ * Fixed runtime: 0/215. Inversion fails 73 checks and stale movement fails 4.
+ * Ignoring detail fails 21 checks, stale detail 9 and stale signature 4.
+ * Removing reflection, disabled, stadium and terrain filters fails 1, 1, 1 and 6 checks.
  * Core byte equality: 0/120; skipped resume: 4/120 FAIL; unbounded: 60/120 FAIL.
  * 60 s paths at 90 Hz, 8,700 triangles / 5.5 ms deterministic build work:
  * straight 30/60/100 m/s: uncovered 0/0/0, starts 42/83/200;
@@ -252,6 +255,37 @@ static void world_detail_tests(Cpu *c) {
         CHECK(rain_cover_sample(&map,3,3,5)==changes[i].covered);
     }
     CHECK(map.allocations+back.allocations==2 && map.height!=back.height);
+    /* Backdrop meshes hang unseen over roads and are no roof. */
+    static const struct { const char *name; int covered; } solids[] = {
+        {"PAN_CT_TERRAINA_01",0}, {"Panorama_City",0}, {"RFL_TC_Wall_09",0}, {"XT_REDWOODLBENT_1A_JG_00",0},
+        {"TRN_CT_BRIDGE_01",1}, {"XO_PANEL",1},
+        {"StadiumLOD_DEINST1_R97",0}, {"STADIUMLOD_DEINST1_R970",1},
+        {"TRN_CT_PROPS_HIGHWAY1_02_CHOP_P6_R0",0},
+        {"TRN_CT_PROPS_HIGHWAY1_02_CHOP_Q7_R0",0},
+        {"TRN_CT_PROPS_HIGHWAY1_02_CHOP_Q7_R1",0},
+        {"TRN_CT_PROPS_HIGHWAY1_02_CHOP_Q8_R0",0},
+        {"TRN_CT_PROPS_HIGHWAY1_02_CHOP_Q10_R0",0},
+        {"TRN_CT_PROPS_HIGHWAY1_02_CHOP_Q11_R0",0},
+        {"TRN_CT_PROPS_HIGHWAY1_02_CHOP_Q7_R2",1},
+        {"TRN_CT_PROPS_HIGHWAY1_02_CHOP_Q10_R00",1},
+    };
+    M32(INSTANCE+0x18)=0x200; M32(0x982b9c)=0;
+    for (unsigned i=0;i<sizeof solids/sizeof *solids;++i) {
+        strcpy((char *)G+SOLID+0xa0,solids[i].name); refresh();
+        CHECK(rain_cover_sample(&map,3,3,5)==solids[i].covered);
+    }
+    /* The same solid can have a visible instance and a hidden copy. */
+    static const struct { const char *name; unsigned flags; } hidden[] = {
+        {"XB_CP_CONDOREFONLY_1B_00",0x02}, {"XO_BLIMP_1B_00",0x10},
+    };
+    for (unsigned i=0;i<sizeof hidden/sizeof *hidden;++i) {
+        strcpy((char *)G+SOLID+0xa0,hidden[i].name);
+        M32(INSTANCE+0x18)=0x200|hidden[i].flags; refresh();
+        CHECK(!rain_cover_sample(&map,3,3,5));
+        M32(INSTANCE+0x18)=0x200; refresh();
+        CHECK(rain_cover_sample(&map,3,3,5));
+    }
+    memset(G+SOLID+0xa0,0,48);
 }
 static void scheduler_tests(void) {
     scene(0); M8(TEXTURE+0x55)=0; M32(INSTANCE+0x18)=0x200; M32(0x982b9c)=0;
@@ -367,6 +401,41 @@ static void race_paths(void) {
 }
 #endif
 
+@interface CoverEncoder : NSObject { @public float world[4][4]; }
+@end
+@implementation CoverEncoder
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)n atIndex:(NSUInteger)i {
+    if (i==22 && n==sizeof world) memcpy(world,bytes,n);
+}
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)n atIndex:(NSUInteger)i {}
+- (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)i {}
+@end
+
+static void placement_precision(void) {
+    CoverEncoder *encoder=[CoverEncoder new];
+    SmConstant wvp={.name="WorldViewProj",.set=2,.count=4,.reg=0};
+    SmResult vs={.constants=&wvp,.n_constants=1};
+    // Eye (2500,1800,60), forward (.8,.6,0), near .5 m.
+    float q=10000.f/9999.5f;
+    float vp[4][4]={{-.6f,0,.8f*q,.8f},{.8f,0,.6f*q,.6f},{0,2,0,0},{60,-120,-3080.5f*q,-3080}};
+    map.view=VIEW; M32(VIEW)=0x120000;
+    memcpy(G+M32(VIEW)+0x80,vp,sizeof vp);
+    for(int placed=0;placed<=1;++placed) {
+        float pos[3]={2548*placed,1836*placed,60*placed};
+        for(int j=0;j<4;++j) {
+            float t=0;
+            for(int i=0;i<3;++i) { dev.vsc[j][i]=vp[i][j]; t+=pos[i]*vp[i][j]; }
+            dev.vsc[j][3]=t+vp[3][j];
+        }
+        rain_cover_bind((id<MTLRenderCommandEncoder>)encoder,&vs);
+        double error=0;
+        for(int j=0;j<3;++j)for(int i=0;i<4;++i)
+            error=fmax(error,1000*fabs(encoder->world[j][i]-(i==3?pos[j]:i==j)));
+        printf("rain cover %s error %.3f mm\n",placed?"placed":"road",error);
+        CHECK(error<(placed?5:.5));
+    }
+    M32(VIEW)=0;
+}
 static void tests(void) {
     fixture();
     Cpu c={.ecx=RAIN,.esp=0x1000};
@@ -376,6 +445,7 @@ static void tests(void) {
     printf("Off allocations/draws: %llu/%llu\n",(unsigned long long)map.allocations,(unsigned long long)map.triangles);
     rain_cover_set(1);settle();expected_visible=2; c.ecx=RAIN; f_00758100(&c);
     CHECK(map.allocations==1 && map.triangles>0);
+    placement_precision();
     CHECK(rain_cover_sample(&map,3,3,5));CHECK(!rain_cover_sample(&map,30,30,5));
     CHECK(!rain_cover_sample(&map,3,3,12));CHECK(!rain_cover_sample(&map,3,3,9.8));
     CHECK(!rain_cover_sample(&map,NAN,3,5));CHECK(!rain_cover_sample(&map,3,3,INFINITY));

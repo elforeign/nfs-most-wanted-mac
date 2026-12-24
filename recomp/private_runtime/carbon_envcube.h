@@ -14,6 +14,7 @@
  */
 #ifndef CARBON_ENVCUBE_FIXTURE
 #include "render_internal.h"
+#include "carbon_water.h"
 #endif
 #include <math.h>
 
@@ -25,6 +26,19 @@ static uint32_t carbon_envcube_depths[6];
 static uint32_t carbon_envcube_original[119], carbon_envcube_callback[119];
 static unsigned carbon_envcube_faces, carbon_envcube_samples, carbon_envcube_generations;
 static unsigned carbon_envcube_stale, carbon_envcube_face_draws[6];
+#ifndef CARBON_ENVCUBE_FIXTURE
+static int carbon_envcube_water_observe;
+static uint64_t carbon_envcube_water_faces[6], carbon_water_planar_frame, carbon_water_planar_id;
+
+static int carbon_water_active_target(const Obj *texture) {
+    for (unsigned i=0; i<4; ++i) {
+        Obj *surface = obj(dev.rt[i]);
+        if (surface && (surface->guest == texture->guest || surface->parent == texture->guest ||
+                        (texture->gpu && surface->gpu == texture->gpu))) return 1;
+    }
+    return 0;
+}
+#endif
 
 static void carbon_envcube_request(uint32_t *edge, uint32_t *levels,
                                    uint32_t usage, uint32_t format, uint32_t caller) {
@@ -73,6 +87,26 @@ static void carbon_envcube_flush(void) {
     carbon_envcube_pending=0;
     if (diag_on) ++carbon_envcube_generations;
 }
+
+#ifndef CARBON_ENVCUBE_FIXTURE
+RenderTex *carbon_envcube_water_texture(void) {
+    Obj *cube = obj(carbon_envcube_cube);
+    if (!cube || cube->kind != K_CUBE || !(cube->usage & 1) ||
+        !carbon_water_cube_ready(dev.frames+1,carbon_envcube_water_faces,1,
+                                 carbon_water_active_target(cube),carbon_envcube_on && carbon_envcube_pending))
+        return NULL;
+    return gpu_tex(cube);
+}
+
+int carbon_water_planar_safe(int preview) {
+    Obj *planar = obj(dev.tex[2]);
+    if (!planar || planar->kind != K_TEXTURE || planar->guest != M32(0x00AB095Cu) ||
+        carbon_water_active_target(planar)) return 0;
+    if (preview) return 1;
+    return (planar->usage & 1) && planar->w > 1 && planar->h > 1 &&
+        planar->resource_id == carbon_water_planar_id && carbon_water_planar_frame == dev.frames+1;
+}
+#endif
 
 static int carbon_envcube_target(Cpu *c) {
     if (arg(c,1)==0) {
@@ -209,7 +243,22 @@ static int carbon_envcube_draw(Cpu *c, unsigned slot) {
         if (capture) dev.psc[30][0]=1.f-1.f/CARBON_ENVCUBE_LAMP_K;
         ++dev.ver_psc;
     }
+#ifndef CARBON_ENVCUBE_FIXTURE
+    uint64_t before = carbon_envcube_water_observe ? dev.draws : 0;
+#endif
     dispatch(c,carbon_envcube_original[slot]);
+#ifndef CARBON_ENVCUBE_FIXTURE
+    if (carbon_envcube_water_observe && dev.draws != before && rt) {
+        if (capture) carbon_envcube_water_faces[rt->face] = dev.frames+1;
+        else if (rt->parent && rt->parent == M32(0x00AB095Cu)) {
+            Obj *planar = obj(rt->parent);
+            if (planar) {
+                carbon_water_planar_frame = dev.frames+1;
+                carbon_water_planar_id = planar->resource_id;
+            }
+        }
+    }
+#endif
     if (lamp) { memcpy(dev.psc[30],energy,sizeof energy); ++dev.ver_psc; }
     for (unsigned s=0;s<16;++s) if (mask&(1u<<s)) memcpy(dev.ss[s],saved[s],sizeof saved[s]);
     return 1;
@@ -288,6 +337,10 @@ void live_picture_on_reset(Cpu *c) {
 static void carbon_envcube_allocated(void) {
     carbon_envcube_cube=M32(0x00AB0920u);
     carbon_envcube_pending=0;
+#ifndef CARBON_ENVCUBE_FIXTURE
+    memset(carbon_envcube_water_faces,0,sizeof carbon_envcube_water_faces);
+    carbon_water_planar_frame = carbon_water_planar_id = 0;
+#endif
     for (unsigned i=0;i<6;++i) carbon_envcube_depths[i]=M32(0x00AB093Cu+i*4);
 }
 
@@ -301,7 +354,12 @@ void carbon_envcube_allocate(Cpu *c, void (*original)(Cpu *)) {
     carbon_envcube_hdr=carbon_envcube_float || (value && !strcmp(value,"ldr"));
     value=getenv("NFS_CARBON_COAT");
     if (value && !strcmp(value,"0")) carbon_envcube_hdr=carbon_envcube_float=0;
-    if (!carbon_envcube_on && !carbon_envcube_hdr && !diag_on) {
+    int water = 0;
+#ifndef CARBON_ENVCUBE_FIXTURE
+    water = carbon_water_enabled() || carbon_water_diagnostic(diag_on);
+    carbon_envcube_water_observe = water;
+#endif
+    if (!carbon_envcube_on && !carbon_envcube_hdr && !diag_on && !water) {
         original(c); carbon_envcube_allocated(); return;
     }
     uint32_t device=M32(0x00AB0ABCu), vt=device?M32(device):0;

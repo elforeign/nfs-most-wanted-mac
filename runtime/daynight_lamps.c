@@ -25,6 +25,9 @@ typedef struct {
     uint64_t seen;
     uint16_t *ordinals;
 } LoadedPack;
+void night_lamps_bind(uint32_t section, uint32_t instances);
+int night_lamps_disabled(uint32_t fixture);
+
 static LoadedPack loaded[SECTION_LIMIT];
 static uint32_t scenery_load, scenery_unload, load_wrapper, unload_wrapper;
 static unsigned loaded_count, held, loads;
@@ -100,6 +103,7 @@ static void pack_load(Cpu *c, uint32_t chunk, uint32_t header) {
 
     call_guest(c, 0x00501A10u, 1, &guest);
     loaded[loaded_count++] = (LoadedPack){guest, chunk, size, section, UINT64_MAX, ordinals};
+    if (ordinals) night_lamps_bind(section, M32(header + 0x20));
     held += size;
     ++loads;
     if (diag_on) diag_event("daynight_lamps: load section=%u lamps=%u bytes=%u held=%u loads=%u derived=%d",
@@ -123,6 +127,7 @@ static int unload_scenery(Cpu *c) {
         uint32_t guest = loaded[i].guest;
         call_guest(c, 0x00501BF0u, 1, &guest);
         gfree(guest);
+        if (loaded[i].ordinals) night_lamps_bind(loaded[i].section, 0);
         free(loaded[i].ordinals);
         held -= loaded[i].size;
         loaded[i] = loaded[--loaded_count];
@@ -169,15 +174,16 @@ static int contains(const LoadedPack *pack, uint32_t flare) {
     return flare >= pack->guest && flare - pack->guest < pack->size;
 }
 
+static uint32_t pack_fixture(const LoadedPack *p, uint32_t flare) {
+    uint32_t offset = flare - (p->guest + NIGHT_LAMP_FIRST_FLARE);
+    if (p->ordinals && offset < p->size - NIGHT_LAMP_FIRST_FLARE && offset % NIGHT_LAMP_FLARE_STRIDE == 0)
+        return (p->section << 16) | (p->ordinals[offset / NIGHT_LAMP_FLARE_STRIDE] + 1u);
+    return 0;
+}
+
 uint32_t daynight_lamps_fixture(uint32_t pack, uint32_t flare) {
-    for (unsigned i = 0; i < loaded_count; ++i) {
-        const LoadedPack *p = &loaded[i];
-        if (!p->ordinals || pack != p->guest + NIGHT_LAMP_PACK_HEADER) continue;
-        uint32_t offset = flare - (p->guest + NIGHT_LAMP_FIRST_FLARE);
-        if (offset < p->size - NIGHT_LAMP_FIRST_FLARE && offset % NIGHT_LAMP_FLARE_STRIDE == 0)
-            return (p->section << 16) | (p->ordinals[offset / NIGHT_LAMP_FLARE_STRIDE] + 1u);
-        break;
-    }
+    for (unsigned i = 0; i < loaded_count; ++i)
+        if (pack == loaded[i].guest + NIGHT_LAMP_PACK_HEADER) return pack_fixture(&loaded[i], flare);
     return 0;
 }
 
@@ -202,6 +208,8 @@ void daynight_lamps_render(Cpu *c, void (*render)(Cpu *)) {
         }
     }
     float level = pack ? daynight_lamp_level() : 1.f;
+    if (pack && night_lamps_disabled(pack_fixture(pack, flare)))
+        level = 0;
     if (!(level > 0)) { c->eax = 0; c->esp += 4; return; }  // cdecl
     if (level < 1.f) {
         uint32_t intensity = c->esp + 16, saved = M32(intensity);

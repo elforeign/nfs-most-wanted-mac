@@ -44,6 +44,7 @@
 #endif
 #if NFS_GAME == NFS_GAME_PRIVATE
 #include "carbon_ao_glow.h"
+#include "carbon_water.h"
 #endif
 #include "paint_flake.h"
 #include "car_normals_port.h"
@@ -51,6 +52,7 @@
 #include "soft_smoke_half.h"
 #if NFS_GAME == NFS_GAME_MW
 #include "daynight_sky.h"
+#include "sun_disc.h"
 #include "daynight_stream.h"
 #endif
 #define HDRCLIP_COPY_TEST 1
@@ -790,6 +792,12 @@ id<MTLTexture> surface_target(uint32_t s, NSUInteger *level, NSUInteger *slice) 
 }
 
 // ---------------- setup ----------------
+int render_target_is_cube(void);
+int render_target_is_cube(void) {   // the car reflection capture (daynight_sky.c)
+    NSUInteger level, slice;
+    id<MTLTexture> t = dev.rt[0] ? surface_target(dev.rt[0], &level, &slice) : nil;
+    return t && t.textureType == MTLTextureTypeCube;
+}
 int user32_graphics_progress(uint32_t hwnd, int ready, int total);
 uint64_t report_start_tick(void);
 
@@ -1024,7 +1032,9 @@ void f_00662950(Cpu *c) { // BeginWorldLoad initializes the simulation.
 
 void render_resize(void) {
     if (!mtl) return;
+    uint32_t samples = render_msaa_count(dev.pp[4], dev.pp[5]);
 #if NFS_GAME == NFS_GAME_MW
+    if (samples != (uint32_t)render_msaa_samples()) pipeline_wait_for_aa(samples);
     if (pt_scaled || pt_depth_bound) render_float_scene_final(1);
     pt_serial = 0;
 #endif
@@ -1049,7 +1059,6 @@ void render_resize(void) {
     msaa_forget(&bb_rt); msaa_forget(&ad_rt);
     drop_ms_texture(&bb_rt); drop_ms_texture(&ad_rt);
     bb_rt.tex = backbuffer_tex; ad_rt.tex = autodepth_tex;
-    uint32_t samples = render_msaa_count(dev.pp[4], dev.pp[5]);
     if (samples > 1) {
         bb_rt.ms = new_ms_texture(MTLPixelFormatBGRA8Unorm, w, h, samples);
         if (hdrclip_on) { // Only the diagnostic reads individual scene samples.
@@ -1098,6 +1107,10 @@ static void render_float_backbuffer_begin(float headroom) {
     MTLRegion r=MTLRegionMake2D(0,0,target.width,target.height);
     MTLRegion source=MTLRegionMake2D(0,0,bb_rt.tex.width,bb_rt.tex.height);
     blit_quad(bb_rt.tex,source,target,0,0,r,0);if(fs_world_rt.ms)fs_world_rt.stale=1;
+#if NFS_GAME == NFS_GAME_MW
+    if (headroom>1 && target.sampleCount==2 && target.width==3840 && target.height==2160)
+        rt_hdr_seed(cmd,bb_rt.tex);
+#endif
     bb_rt=fs_world_rt;backbuffer_tex=bb_rt.tex;
     fs_active=1;fs_serial=frame_serial;pass_dirty=1;
 }
@@ -1149,7 +1162,13 @@ void render_float_scene_final(int preserve) {
         fs_hud=1;
     }
     if(!fs_active)return;
-    end_pass();msaa_resolve(&bb_rt);
+    end_pass();
+#if NFS_GAME == NFS_GAME_MW
+    // A full treatment reads its guest copy. The next world seeds every
+    // sample anew, so only a preserving transition needs a second resolve.
+    if(preserve || fs_headroom<=1)
+#endif
+        msaa_resolve(&bb_rt);
     fs_world_rt=bb_rt;bb_rt=fs_display_rt;backbuffer_tex=bb_rt.tex;fs_active=0;pass_dirty=1;
     if(fs_headroom>1) {
         if(!fs_composite_rt.tex) {
@@ -2387,6 +2406,12 @@ static id<MTLLibrary> shader_library(NSString *source, MTLCompileOptions *option
 }
 static pthread_mutex_t shader_source_mu = PTHREAD_MUTEX_INITIALIZER;
 static char *shader_replacement(ShaderEntry *e) {
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (e->variant >= CARBON_WATER_COLOUR && e->variant <= CARBON_WATER_PLANAR) {
+        extern char *carbon_daynight_water_shader(const uint32_t *,uint32_t,unsigned,const char *);
+        return carbon_daynight_water_shader(e->tokens,e->ntokens,e->variant,e->refl.msl);
+    }
+#endif
     // Material source generators have lazy compile-time switches shared with the
     // load-time eligibility checks. Serialize preparation, not Metal compilation.
     pthread_mutex_lock(&shader_source_mu);
@@ -2501,7 +2526,13 @@ static ShaderCompile prepare_entry(ShaderEntry *e) {
     return job;
 }
 
-static void compile_metal(ShaderCompile job) {
+static NSString *shader_primary_source(ShaderCompile job) {
+    ShaderEntry *e = job.entry;
+    return hdrclip_world_source([NSString stringWithUTF8String:job.replacement ?: e->refl.msl],
+                                e->key, e->mat, e->variant);
+}
+
+static void compile_metal(ShaderCompile job, NSString *primary_source) {
     ShaderEntry *e = job.entry;
     int profile = diag_on && __atomic_load_n(&startup_shader_profile, __ATOMIC_RELAXED);
     if (profile) startup_msl_ns = startup_cache_wait_ns = 0;
@@ -2514,14 +2545,21 @@ static void compile_metal(ShaderCompile job) {
         co.mathMode = MTLMathModeRelaxed;
         id<MTLLibrary> lib = nil;
         if (rep) {
-            lib = shader_library(hdrclip_world_source([NSString stringWithUTF8String:rep],e->key,e->mat,e->variant), co, &err, e->key);
-            if (!lib) { fprintf(stderr, "boot: render: replacement MSL compile failed, translation kept: %s\n", err.localizedDescription.UTF8String); e->mat = 0; }
-            else { free(e->refl.msl); e->refl.msl = rep; e->refl.msl_len = strlen(rep); rep = NULL; }
+            lib = shader_library(primary_source ?: shader_primary_source(job), co, &err, e->key);
+            if (!lib) {
+                fprintf(stderr, "boot: render: replacement MSL compile failed, translation kept: %s\n", err.localizedDescription.UTF8String);
+                e->mat = 0;
+                primary_source = nil;
+            } else { free(e->refl.msl); e->refl.msl = rep; e->refl.msl_len = strlen(rep); rep = NULL; }
             free(rep);
         }
         // A failed grass variant must never masquerade as a successful grass shader:
         // the caller falls back to the complete variant-0 PC draw, with PC bindings.
-        if (!lib && !e->variant) lib = shader_library(hdrclip_world_source([NSString stringWithUTF8String:e->refl.msl],e->key,e->mat,e->variant), co, &err, e->key);
+        if (!lib && !e->variant) {
+            NSString *source = primary_source ?: hdrclip_world_source(
+                [NSString stringWithUTF8String:e->refl.msl], e->key, e->mat, e->variant);
+            lib = shader_library(source, co, &err, e->key);
+        }
 #if NFS_GAME == NFS_GAME_MW
         if (!lib) fprintf(stderr, "boot: render: MSL compile failed: %s\n", err.localizedDescription.UTF8String);
 #else
@@ -2574,9 +2612,8 @@ static void order_startup_shaders(void) {
     qsort(startup_shaders, startup_shader_count, sizeof *startup_shaders, longest_shader_first);
 }
 
-static ShaderCompile *take_startup_shader(void) {
-    unsigned next = __atomic_fetch_add(&startup_shader_next, 1, __ATOMIC_RELAXED);
-    return next < startup_shader_count ? &startup_shaders[next] : NULL;
+static unsigned take_startup_shader_index(void) {
+    return __atomic_fetch_add(&startup_shader_next, 1, __ATOMIC_RELAXED);
 }
 // END offline startup shader ordering test
 
@@ -2601,13 +2638,44 @@ static unsigned startup_shader_workers(void) {
     return cores < 4 ? 4 : cores > 12 ? 12 : cores;
 }
 
+static NSArray<dispatch_block_t> *group_startup_shaders(void) {
+    NSMutableArray<dispatch_block_t> *groups = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSMutableArray<NSValue *> *> *followers = [NSMutableDictionary dictionary];
+    for (unsigned i = 0; i < startup_shader_count; ++i) {
+        ShaderCompile *first = &startup_shaders[i];
+        // The clipping diagnostic assigns per-shader instrumentation slots
+        // during compilation. Keep that path on its original schedule.
+        NSString *source = !hdrclip_on && first->translated ? shader_primary_source(*first) : nil;
+        NSMutableArray<NSValue *> *same_source = source ? followers[source] : nil;
+        if (same_source) {
+            [same_source addObject:[NSValue valueWithPointer:first]];
+            continue;
+        }
+        if (source) {
+            same_source = [NSMutableArray array];
+            followers[source] = same_source;
+        }
+        [groups addObject:[^{
+            @autoreleasepool { compile_metal(*first, source); }
+            for (NSValue *entry in same_source) {
+                ShaderCompile *job = entry.pointerValue;
+                @autoreleasepool { compile_metal(*job, source); }
+            }
+        } copy]];
+    }
+    return groups;
+}
+
 static dispatch_group_t submit_startup_shaders(void) {
     dispatch_group_t group = dispatch_group_create();
     if (!startup_shader_count) return group;
     order_startup_shaders();
+    NSArray<dispatch_block_t> *jobs = group_startup_shaders();
+    unsigned group_count = (unsigned)jobs.count;
     unsigned queue_count = startup_shader_workers();
-    if (queue_count > startup_shader_count) queue_count = startup_shader_count;
-    if (diag_on) diag_event("startup_shader_pool: queues=%u jobs=%u", queue_count, startup_shader_count);
+    if (queue_count > group_count) queue_count = group_count;
+    if (diag_on) diag_event("startup_shader_pool: queues=%u jobs=%u source_groups=%u",
+                            queue_count, startup_shader_count, group_count);
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
     for (unsigned i = 0; i < queue_count; ++i) {
@@ -2615,12 +2683,10 @@ static dispatch_group_t submit_startup_shaders(void) {
         snprintf(name, sizeof name, "nfsmw.startup-shader.%u", i);
         dispatch_queue_t shader_queue = i < 4 ? shader_workers[i] : dispatch_queue_create(name, attr);
         dispatch_group_async(group, shader_queue, ^{
-            // The next idle queue takes the longest remaining source. Length
-            // estimates compiler cost, so never pin a batch to one queue.
-            ShaderCompile *job;
-            while ((job = take_startup_shader())) {
-                @autoreleasepool { compile_metal(*job); }
-            }
+            // The next idle queue takes the longest remaining source group.
+            // Each entry still publishes its own function and reflection.
+            unsigned job;
+            while ((job = take_startup_shader_index()) < group_count) jobs[job]();
         });
     }
     return group;
@@ -2641,7 +2707,7 @@ static void compile_entry(ShaderEntry *e) {
             unsigned capacity = startup_shader_capacity ? 2 * startup_shader_capacity : 256;
             ShaderCompile *jobs = realloc(startup_shaders, capacity * sizeof *jobs);
             if (!jobs) {
-                compile_metal(prepare_entry(e));
+                compile_metal(prepare_entry(e), nil);
                 return;
             }
             startup_shaders = jobs;
@@ -2651,7 +2717,7 @@ static void compile_entry(ShaderEntry *e) {
         startup_shaders[startup_shader_count++] = prepare_entry(e);
         return;
     }
-    compile_metal(prepare_entry(e));
+    compile_metal(prepare_entry(e), nil);
 }
 
 static ShaderEntry *new_entry(uint64_t key, const uint32_t *tokens, uint32_t n, const SmOptions *opt, uint32_t variant) {
@@ -2738,6 +2804,10 @@ static int shader_cache_variant_valid(uint32_t variant) {
 static void cache_append(const ShaderEntry *e) {
 #if NFS_GAME == NFS_GAME_MW
     if (e->variant & RT_PAINT_VARIANT) return;
+#else
+    // Water is selected from the effect on each launch. Its diagnostic modes
+    // must not follow the next session or append rejected records every boot.
+    if (e->variant >= CARBON_WATER_COLOUR && e->variant <= CARBON_WATER_PLANAR) return;
 #endif
     if (e->variant&RT_BOUNCE_VARIANTS) return;
     char path[1024];
@@ -2936,6 +3006,19 @@ static void shader_preload_blob(const uint32_t *words, uint32_t count, const cha
         if (!n) continue;
         Obj s = {0}; s.tokens = (uint32_t *)words + i; s.ntokens = n;
         s.tokens_hash = fnv(s.tokens, 4 * (size_t)n, 1469598103934665603ull);
+        i += n - 1;
+        // Only bytecode exclusive to techniques 3-6. Shadow detail stops at
+        // 2 in these effects. Shared stages and demand compilation stay live.
+        switch (s.tokens_hash) {
+            case 0x92B6EAAEA4001456ull: case 0x6612E0AF7DCECD0Aull: case 0x9F1BA5E229FCE41Full: // world
+            case 0x268CB5F65C872238ull: case 0xCCAACC20F85F0BA7ull: case 0x242B92C6A96DE029ull: // worldreflect
+            case 0x668D008752809FA9ull: case 0x7C101FB03BCF7A1Eull:
+            case 0xD71DE6C5AA405EAAull: case 0xB2A0298B595A8C2Cull: case 0xB0057ADE7F4A5B3Full: // worldnormalmap
+            case 0x6EC3DBAF015942F1ull: case 0xC6A98AA234326217ull:
+            case 0xE3C84E78B9847542ull: case 0x6F1A7154236357C9ull: case 0xA8F9086D6BE6DB85ull: // car
+            case 0x40064267BE4B6733ull: case 0xD4B6AB8CE477F25Aull: case 0x10B22A6361C33088ull: // glossywindow
+                continue;
+        }
         ShaderShape *shape = shader_shape(s.tokens, n, s.tokens_hash);
         if (shape) {
             SmOptions opt; sm_default_options(&opt);
@@ -2976,7 +3059,6 @@ static void shader_preload_blob(const uint32_t *words, uint32_t count, const cha
                 }
             }
         }
-        i += n - 1;
     }
 }
 static void shader_catalogue_warm(void) {
@@ -3432,6 +3514,11 @@ static void ssao_record(uint32_t type,uint32_t prims,int indexed,int32_t base_ve
     memcpy(enc_ms,ssao_saved_ms,sizeof enc_ms);memcpy(enc_resolve,ssao_saved_resolve,sizeof enc_resolve);ssao_saved_enc=nil;mat_trees_draw=saved_tree;
     if(ssao_cpu_diag){ssao_diag_record_ns+=host_ticks()-t0;++ssao_diag_draws;}
 }
+#if NFS_GAME == NFS_GAME_MW
+static uint64_t sun_fog_frame;
+static float sun_extinction, sun_scale;
+static SunDepths sun_planes;
+#endif
 void render_draw(uint32_t type, uint32_t prims, int indexed, int32_t base_vertex, uint32_t min_index, uint32_t num_vertices,
 #if NFS_GAME == NFS_GAME_MW
                  uint32_t start, uint32_t up_vertices, uint32_t up_stride, uint32_t up_indices, uint32_t up_index_fmt) {
@@ -3458,8 +3545,43 @@ void render_draw(uint32_t type, uint32_t prims, int indexed, int32_t base_vertex
     if (lamp_n && lamp_writes_depth_stencil()) lamp_flush(1);
     mf_active = diag_on && mirror_flare_cop();
     mf_encoded = 0;
+    static float sun_glare;
+    if (sun_screen && q_active && diag_on && up_vertices)
+        diag_event("sun sample sim=%.5f serial=%llu x=%.6f y=%.6f input=%.6f",
+                   MF32(0x9885D8), (unsigned long long)frame_serial, MF32(up_vertices), MF32(up_vertices+4), MF32(0x93e030));
+    if (sun_screen > 0 && q_active) {
+        static uint64_t last_frame;
+        static float previous;
+        float visible = MF32(0x93e030);
+        if (last_frame + 1 == frame_serial) {
+            // Bound jumps when a delayed query skips several completed frames.
+            float target = .5f * (visible + previous);
+            sun_glare += fminf(.149f, fmaxf(-.149f, target - sun_glare));
+        } else sun_glare = visible;
+        previous = visible;
+        last_frame = frame_serial;
+        // Build the core at its original clear-sky intensity. Depth clips it
+        // immediately, even when the delayed query still says "covered".
+        // 006C024F truncates 256 * gain to a byte. Exactly 1 wraps to zero.
+        MF32(0x93e030) = 255.f / 256;
+        if (up_vertices && up_stride == sizeof(SunVertex) && type == 6 && prims == 2 && !indexed) {
+            SunVertex quad[4];
+            memcpy(quad, G + up_vertices, sizeof quad);
+            uint32_t view = M32(0x919650);
+            sun_planes = sun_depths(view ? (const float *)(G + view + 0x40) : NULL,
+                .5f * (quad[0].x + quad[2].x), .5f * (quad[0].y + quad[2].y),
+                sun_fog_frame == frame_serial ? sun_extinction : 0, sun_scale,
+                fog_x360() ? X360F_KMAXDIST_WORLD : 2500.f);
+            if (diag_on) diag_event("sun haze serial=%llu extinction=%g scale=%g first=%.8f glare=%.6f",
+                (unsigned long long)frame_serial, sun_extinction, sun_scale, sun_planes.z[0], sun_glare);
+        }
+    }
     int mf_n0 = mf_npend;
     draw_impl(type, prims, indexed, base_vertex, min_index, num_vertices, start, up_vertices, up_stride, up_indices, up_index_fmt);
+    if (sun_screen > 0) {
+        if (sun_screen == 2) MF32(0x93e030) = sun_glare;
+        sun_screen = q_active ? 2 : 1;
+    }
     if (mf_active) {
         ++mfs[mf_nodepth].entered; mfs[mf_nodepth].encoded += mf_encoded; mf_active = 0;
         if (mf_encoded && mf_npend == mf_n0 + 1 && up_vertices && !indexed) {         // the flare's identity, for flaredraws.txt
@@ -4191,10 +4313,19 @@ static id<MTLTexture> water_normal_upload(void) {
     uint32_t w, h;
     const uint8_t *rgba = mat_water_normal(&w, &h);
     if (!rgba || !w || !h) return nil;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+    BOOL mips = !mat_water_legacy();
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:mips];
     td.usage = MTLTextureUsageShaderRead;
     water_normal_texture = [mtl newTextureWithDescriptor:td];
     [water_normal_texture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba bytesPerRow:w * 4];
+    // Static wave normals. Submit once, ahead of the first frame using them on this queue.
+    if (water_normal_texture.mipmapLevelCount > 1) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit generateMipmapsForTexture:water_normal_texture];
+        [blit endEncoding];
+        [cb commit];
+    }
     return water_normal_texture;
 }
 #if NFS_GAME == NFS_GAME_MW
@@ -4956,10 +5087,26 @@ static id<MTLRenderPipelineState> forward_draw_pipeline(ShaderEntry *v, ShaderEn
 #include "carbon_post_replay.h"
 #endif
 
+#if NFS_GAME == NFS_GAME_PRIVATE
+#include "carbon_water_draw.h"
+#endif
+
 static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_vertex, uint32_t min_index, uint32_t num_vertices,
                       uint32_t start, uint32_t up_vertices, uint32_t up_stride, uint32_t up_indices, uint32_t up_index_fmt) {
     if (!mtl || !prims) return;
 #if NFS_GAME == NFS_GAME_MW
+    int sun_probe = sun_screen > 0 && q_active && type == 6 && prims == 2 && !indexed &&
+                    up_vertices && up_stride == sizeof(SunVertex);
+    int sun_core = sun_screen == 2 && !q_active && type == 6 && prims == 2 && !indexed &&
+                   up_vertices && up_stride == sizeof(SunVertex);
+    unsigned sun_count_layers = SUN_LAYERS;
+    if (sun_probe || sun_core) {
+        SunVertex quad[4];
+        memcpy(quad, G + up_vertices, sizeof quad);
+        // Query slots start at zero. An entirely clipped fan needs no draw.
+        if (sun_clipped(quad)) return;
+        if (sun_core) sun_count_layers = sun_core_layers(&sun_planes, quad);
+    }
     int car_shadow_draw = car_shadow_enabled && decal_depth_car_shadow(dev.tex[0]);
     int car_shadow = car_shadow_draw ? car_shadow_mode() : 0;
     if (car_shadow < 0) return;
@@ -5210,6 +5357,23 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
                 used_streams, need_zero, vkey, rt0, dst, rs, bounce_a2c);
         }
     }
+#if NFS_GAME == NFS_GAME_PRIVATE
+    CarbonWaterDraw palmont_water;
+    ShaderEntry *water_native = NULL;
+    static unsigned water_link_failed;
+    if (ps->tokens_hash == CARBON_WATER_PS && !forward_pso && !sign_direct && !headlight) {
+        memset(&palmont_water,0,sizeof palmont_water);
+        unsigned variant = carbon_water_draw_variant(ps,vs,&palmont_water);
+        if (variant && !(water_link_failed & (1u << (variant-CARBON_WATER_COLOUR)))) {
+            ShaderEntry *water_ps = get_shader_variant(ps,&po,variant);
+            if (!shader_pending(water_ps) && water_ps->ok) {
+                water_native = pse;
+                pse = water_ps;
+            }
+        }
+    }
+carbon_water_pipeline:
+#endif
     if (!forward_pso) side = gbuffer_ready(vse,pse,gbuffer,requested_side);
     else if (side != requested_side) render_gbuffer_incomplete(gbuffer);
     id<MTLFunction> car_fragment = nil;
@@ -5230,6 +5394,12 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     struct { uint64_t ps, vs; uint32_t fmts[4], bstate[8]; } pk = {pse->key, vse->key,
         {(uint32_t)rt0.pixelFormat, dst ? (uint32_t)dst.pixelFormat : 0, rs[168] & 15, (uint32_t)rt0.sampleCount},
         {(uint32_t)(blend | (a2c << 1) | (side << 2)), rs[19], rs[20], rs[171], rs[206], rs[207], rs[208], rs[209]}};
+#if NFS_GAME == NFS_GAME_MW
+    // The white probe neither tests alpha nor writes colour. Count depth
+    // samples directly, without running the textured flare fragment shader.
+    int sun_count = sun_probe && !side && !rs[15] && !(rs[168] & 15) && !a2c;
+    if (sun_count) pk.ps = 0;
+#endif
     if (sign_direct) pk.ps ^= 0x5349474E44495245ull;
     if (car_fragment) pk.ps ^= 0x434152534841444full;
     _Static_assert(sizeof pk == 64, "pipeline key bytes must have no padding");
@@ -5250,7 +5420,10 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         NSError *err = nil;
         uint64_t t0 = host_ticks();
 #if NFS_GAME == NFS_GAME_MW
-        if (car_fragment) pso = pipeline_cached_car_contact(pd, vse->key, pse->key, side, &err);
+        if (sun_count) {
+            pd.fragmentFunction = nil;
+            pso = pipeline_build(pd, "sun coverage", &err);
+        } else if (car_fragment) pso = pipeline_cached_car_contact(pd, vse->key, pse->key, side, &err);
         else
 #endif
         if (side && !sign_direct) pso = pipeline_cached_gbuffer(pd, vse->key, pse->key, side, "gbuffer draw", &err);
@@ -5282,6 +5455,13 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
 #if NFS_GAME == NFS_GAME_MW
         if (!pso) { fprintf(stderr, "boot: render: pipeline failed: %s\n", err.localizedDescription.UTF8String); ++stat_fail; return; }
 #else
+        if (!pso && water_native) {
+            water_link_failed |= 1u << (pse->variant-CARBON_WATER_COLOUR);
+            if (diag_on) diag_event("WATER pipeline fallback: %s",err.localizedDescription.UTF8String);
+            pse = water_native;
+            water_native = NULL;
+            goto carbon_water_pipeline;
+        }
         if (!pso) { fprintf(stderr, "boot: render: pipeline failed: %s\n", err.localizedDescription.UTF8String); if(diag_on)diag_event("PRIVATE PIPELINE REJECT error=%s",err.localizedDescription.UTF8String); ++stat_fail; return; }
 #endif
         map_put(&pipelines, pkey, pso);
@@ -5367,6 +5547,19 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     begin_pass();
     soft_smoke_encoding = 0;
 #if NFS_GAME == NFS_GAME_MW
+    // 006DBEC0 / 006DBFE0 populate the three PC bloom scratch surfaces.
+    // Keep recording them until the full X360 treatment actually succeeds.
+    if (vse->key == 0x10EC14D8F769FFF2ULL && type == 6 && prims == 2 && !blend &&
+        !dst && !q_active && !dev.rt[1] && !dev.rt[2] && !dev.rt[3] &&
+        rt0.width == 960 && rt0.height == 540 && rt0.sampleCount == 1) {
+        unsigned slot = dev.rt[0] == M32(0x00982990u) ? 1 :
+                        dev.rt[0] == M32(0x00982994u) ? 2 :
+                        dev.rt[0] == M32(0x00982998u) ? 3 : 0;
+        if ((slot == 1 && pse->key == 0x6926EBA765BD123AULL) ||
+            (slot == 3 && pse->key == 0xECA21B0A3ABE0E50ULL) ||
+            ((slot == 1 || slot == 2) && pse->key == 0x1216F54625AD74A3ULL))
+            rt_pc_filter(cmd,slot);
+    }
     id<MTLRenderCommandEncoder> tree_scene_encoder = nil;
     if (!ssao_replay && !lamp_replay) {
         int with_depth = trees_now.depth && trees_now.equal;
@@ -5445,6 +5638,15 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     if(hdrclip_float_store_active()){unsigned store=float_scene_store_policy(rt0.pixelFormat,dev.rt[0]);[enc setFragmentBytes:&store length:sizeof store atIndex:27];}
     id<MTLDepthStencilState> dss = headlights_casting()?depth_state_for(rs):depth_state();
     if(late_draw)dss=depth_state_for(rs);
+#if NFS_GAME == NFS_GAME_MW
+    // The invisible probe must leave scene depth intact. Only the first
+    // SunInfo layer is the disc. The remaining layers are lens glare.
+    if (sun_screen > 0 && (q_active || sun_screen == 2)) {
+        uint32_t lr[256]; memcpy(lr, rs, sizeof lr);
+        lr[7] = 1; lr[14] = 0; lr[23] = 4;
+        dss = depth_state_for(lr);
+    }
+#endif
     if (lamp_replay || ssao_replay) {
         uint32_t lr[256]; memcpy(lr, rs, sizeof lr); lr[14] = 0; lr[59] = 0;
         if (ssao_replay) { lr[52]=0;if (lr[23]==2) lr[23]=4; } // conservative coverage; original draw may have written z/stencil
@@ -5543,6 +5745,17 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     // constants: float constants go through the upload ring, only the registers the shader reads, and only when
     // they changed since the last upload; small arrays and the aux blocks are set when they differ from the bound ones
     // night_barrier.h: a self-lit barrier keeps its authored light at night (version 0: uploaded for this draw only)
+#if NFS_GAME == NFS_GAME_MW
+    // WORLD t0/t1 Fog_Br_Plus_Bm and FogValue (c8/c13 and c12/c17).
+    if (!ff && sun_fog_frame != frame_serial && dev.rt[0] == dev.backbuffer &&
+        (vs->tokens_hash == 0x090160e8e9a32d2cull || vs->tokens_hash == 0xed211730ccb25f1eull)) {
+        unsigned reg = vs->tokens_hash == 0x090160e8e9a32d2cull ? 8 : 12;
+        const float *br = dev.vsc[reg];
+        sun_extinction = .2126f * br[0] + .7152f * br[1] + .0722f * br[2];
+        sun_scale = dev.vsc[reg + 5][0];
+        sun_fog_frame = frame_serial;
+    }
+#endif
     const float *barrier_vsc = ff ? NULL : night_barrier_constants(dev.tex[0], vse->refl.constants, vse->refl.n_constants, dev.vsc);
     if (!bind_floats(0, ff ? ff_vsc[0] : barrier_vsc ? barrier_vsc : dev.vsc[0], ff || barrier_vsc ? 0 : dev.ver_vsc, vse->refl.float_rel ? 256 : vse->refl.float_max, 256) ||
         !bind_floats(1, ff ? ff_psc[0] : dev.psc[0], ff ? 0 : dev.ver_psc, pse->refl.float_rel ? 256 : pse->refl.float_max, 224)) return;
@@ -5588,9 +5801,18 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
     for (int s = 0; s < 16; ++s) { memcpy(&pa.lodbias[s], &dev.ss[s][8], 4); if (diag_on && sign_diag_on && sign_diag_canonical((unsigned)s)) pa.lodbias[s] = 0; }   // D3DSAMP_MIPMAPLODBIAS (a float), in the shader's lookups
     if (!(eb.have & EB_PSAUX) || memcmp(&eb.pa, &pa, sizeof pa)) { [enc setFragmentBytes:&pa length:sizeof pa atIndex:3]; eb.pa = pa; eb.have |= EB_PSAUX; }
 #if NFS_GAME == NFS_GAME_MW
+    id<MTLTexture> glint_mask = nil;
     if (pse->mat) {                      // a material-shader replacement's extra constants (materials.m)
         MatConsts mk;
         unsigned mk_length = mat_constants(pse->mat, (const float (*)[4])dev.vsc, &mk);
+        if (mat_road_glint(pse->mat)) mat_road_glint_constants(mk.k);
+        if (mat_road_glint(pse->mat) && mk.k[5][0] > 0) {
+            float info[4] = {0};
+            glint_mask = rt_sun_last_mask(info);
+            if (glint_mask && (info[0] != dev.viewport[2] || info[1] != dev.viewport[3])) glint_mask = nil;
+            mk.k[5][0] = dev.viewport[2]; mk.k[5][1] = dev.viewport[3];
+            mk.k[5][2] = info[2]; mk.k[5][3] = glint_mask ? info[3] : 0;
+        }
         if (mat_extra_texture(pse->mat) == MAT_TEX_CARNM && mk.k[11][0] > 1.5f && mk.k[11][2] < 0.5f)
             mk.k[11][2] = -paint_flake_fade_b();
         if (smoke_draw) {
@@ -5625,6 +5847,9 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
 #endif
 
     // textures and samplers
+#if NFS_GAME == NFS_GAME_PRIVATE
+    if (water_native && pse->variant == CARBON_WATER_COLOUR) carbon_water_bind(&palmont_water);
+#endif
     for (int k = 0; k < pse->refl.n_samplers; ++k) {
         int s = pse->refl.samplers[k].reg;
         if (diag_on) split_capture_receiver_texture((unsigned)s, dev.tex[s]);
@@ -5635,6 +5860,11 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         }
         RenderTex *g = t ? gpu_tex(t) : NULL;
         id<MTLTexture> tx = g ? g->tex : nil, substitute = nil; (void)substitute;
+#if NFS_GAME == NFS_GAME_PRIVATE
+        if (water_native && s == 2 && (pse->variant == CARBON_WATER_MASK ||
+            (pse->variant == CARBON_WATER_COLOUR && !palmont_water.constants.options[1])))
+            tx = zero_tex2d;
+#endif
 #if NFS_GAME == NFS_GAME_MW
         if (diag_on && s == 0) {                // test only: NFS_TEST_CARDRAW_MISS=1 drops sampler 0 of car draws, to show the cardraw missing-texture counter fires
             static int force = -1;
@@ -5690,6 +5920,12 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
             eb.ftex[10] = NULL; // the next ordinary draw rebinds its own slot
         }
     }
+#if NFS_GAME == NFS_GAME_MW
+    if (pse->mat && mat_road_glint(pse->mat)) {                          // road_glint.h: last frame's sun mask
+        id<MTLTexture> tx = glint_mask ?: zero_tex2d;
+        if (eb.ftex[ROAD_GLINT_TEX_SLOT] != (__bridge void *)tx) { [enc setFragmentTexture:tx atIndex:ROAD_GLINT_TEX_SLOT]; eb.ftex[ROAD_GLINT_TEX_SLOT] = (__bridge void *)tx; }
+    }
+#endif
     if (pse->mat && mat_extra_texture(pse->mat) == MAT_TEX_CARNM) {      // materials.m R26: this car draw's normal map (zero texture: none)
         Obj *nt = obj(mat_carnm_texture());
         if (nt && nt->kind != K_TEXTURE) { if (diag_on) ++bad_tex_binds; nt = NULL; }
@@ -5921,6 +6157,10 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         min_index = lo;
     }
     if (up_vertices && !indexed) first = 0;
+#if NFS_GAME == NFS_GAME_MW
+    unsigned sun_sides = sun_probe ? SUN_SIDES : sun_core ? 4 : 0;
+    if (sun_sides) { count = sun_count_layers * sun_sides; prims = sun_count_layers * (sun_sides - 2); }
+#endif
     for (int s = 0; s < 16; ++s) {
         if (!(used_streams & (1u << s))) continue;
         uint32_t src, stride = strides[s];
@@ -5937,6 +6177,16 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         void *p = ring_alloc(bytes, &off, &b);
         if (!p) return;
         uint32_t copy_bytes = up_vertices ? count * stride : bytes;
+#if NFS_GAME == NFS_GAME_MW
+        if (sun_sides) {
+            if (sun_probe) {
+                uint32_t area = sun_disc_fan(p, G + src, dev.viewport[2], dev.viewport[3]);
+                Obj *query = obj(q_active);
+                if (query) query->q_sun_area = area * SUN_LAYERS;
+            } else memcpy(p, G + src, 4 * stride);
+            sun_layers(p, sun_sides, &sun_planes, sun_count_layers);
+        } else
+#endif
         memcpy(p, G + (uint32_t)(src + from), copy_bytes);
         if (up_vertices) memset((uint8_t *)p + copy_bytes, 0, stride);
         // the buffer is bound so that index 0 is vertex `first` (base vertex applied in the copy)
@@ -5973,6 +6223,10 @@ static void draw_impl(uint32_t type, uint32_t prims, int indexed, int32_t base_v
         else { Obj *ib = obj(dev.indices); if (!ib) return; isrc = ib->mem[0]; }
         isrc += start * idx_bytes;
     }
+#if NFS_GAME == NFS_GAME_MW
+    if (sun_sides) sun_indices(out, sun_sides, sun_count_layers);
+    else
+#endif
     for (uint32_t k = 0; k < ilist; ++k) {
         uint32_t src_k = type == 6 ? (k % 3 == 0 ? 0 : k / 3 + k % 3) : k;
         uint32_t v = indexed ? (idx_bytes == 4 ? M32(isrc + 4 * src_k) : M16(isrc + 2 * src_k)) : src_k;
@@ -6047,10 +6301,12 @@ int render_mw_world_resolve_enabled(void) {
 }
 
 int render_mw_world_copy(uint32_t src, uint32_t dst) {
-    if (!mtl || src != dev.backbuffer || dst == src || float_scene_on || hdrclip_on ||
+    int edr=float_scene_on && fs_active && fs_headroom>1;
+    if (!mtl || src != dev.backbuffer || dst == src || (float_scene_on && !edr) || hdrclip_on ||
         frame_clear.flags || !enc || enc_ms[0] != &bb_rt || !enc_resolve[0] || !bb_rt.stale ||
         bb_rt.ms.sampleCount != 2 || bb_rt.ms.width != 3840 || bb_rt.ms.height != 2160 ||
-        bb_rt.tex.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+        bb_rt.tex.pixelFormat != (edr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm) ||
+        (edr && diag_on && postfx_look_variant("worldproof")) ||
         !render_mw_world_resolve_enabled()) return 0;
     Obj *surface = obj(dst);
     if (!surface || surface->lockable_rt || !surface->parent) return 0;
@@ -6062,7 +6318,7 @@ int render_mw_world_copy(uint32_t src, uint32_t dst) {
         output.pixelFormat != bb_rt.tex.pixelFormat ||
         !(output.usage & MTLTextureUsageRenderTarget) ||
         !rt_redirect_color_resolve(cmd, bb_rt.ms, bb_rt.tex, output)) return 0;
-    int compare = diag_on && postfx_look_variant("worldproof");
+    int compare = diag_on && postfx_look_variant(edr ? "hdrproof" : "worldproof");
     if (compare) rt_world_compare_resolve(cmd, bb_rt.tex);
     msaa_resolve(&bb_rt);
     if (compare) {

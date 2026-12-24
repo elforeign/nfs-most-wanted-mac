@@ -247,6 +247,89 @@ def opaque_tyres(d):
     return bytes(d)
 
 
+def collision_row(shared, car):
+    key = mw.hash32(car)
+    rows = [shared[o:o + 8 + size] for cid, o, size in mw.walk(shared)
+            if cid == 0x3B901 and size >= 64 and u32(shared, o + 64) == key]
+    require(len(rows) == 1, 'UC collision identity')
+    return rows[0]
+
+
+def box_lift(shared, car, collision):
+    """Undercover's body box half height minus the converted record's, in metres (both share one pivot)."""
+    return struct.unpack_from('<f', collision_row(shared, car), 64 + 96 + 36)[0] - struct.unpack_from(
+        '<h', collision, 20 + 16 + 18)[0] / 1000
+
+
+def collision_sidecar(shared, car, donor, models):
+    """Relocate UC's flat compound and pack MW bounds in width, height, length order."""
+    key, row = mw.hash32(car), collision_row(shared, car)
+    body, reloc, types, end = struct.unpack_from('<4I', row, 48)
+    require(body == 48 and body < reloc < types < end == len(row) - 64, 'UC collision sections')
+    data = row[64:64 + reloc]
+    links = dict(struct.iter_unpack('<II', row[64 + reloc:64 + types]))
+    count = u32(data, 4)
+    require(data[48:80].split(b'\0')[0] == car.encode() and
+            1 < count <= 128 and u32(data, 220) == count - 1, 'UC compound')
+    children = [links[links[216] + 4 * j] for j in range(count - 1)]
+
+    # The source broad phase sometimes excludes mirrors or roof trim. Fit the
+    # envelope to stock LOD A, retaining the collision pivot and all local shapes.
+    xyz = np.vstack([d['vertices'].view('<f4').reshape(-1, 9)[:, :3]
+                     for name, model in models.items() if name.endswith('_A') and
+                     not any(k in name for k in ('WHEEL', 'BRAKE', 'DRIVER', 'SEAT'))
+                     for d in model['draws']])
+    half = np.ptp(xyz, axis=0)[[1, 2, 0]] * .5
+
+    def mm(values):
+        return tuple(round(float(x) * 1000) for x in values)
+
+    raw = bytearray(struct.pack('<2I8x', key, count))
+    clouds = []
+    for index, at in enumerate([96] + children):
+        quat = struct.unpack_from('<4f', data, at)
+        local = struct.unpack_from('<3f', data, at + 16)
+        dims = struct.unpack_from('<3f', data, at + 32)
+        pivot = struct.unpack_from('<3f', data, at + 48)
+        kind = data[at + 82]
+        require(abs(sum(q*q for q in quat) - 1) < .001 and
+                (kind in (1, 4) if index else kind == 0), 'UC bound type or rotation')
+        flags, cloud = 0x40, -1
+        if not index:
+            dims = half
+        elif kind == 1:
+            # MW AddNode tests bits 1..3 before registering a primitive.
+            flags = 0x46
+        elif kind == 4:
+            # Convex vertices are root-relative, four X, four Y, four Z per block.
+            blocks, _, n = struct.unpack_from('<3I', data, at + 212)
+            require(4 <= n <= 4096 and blocks == (n + 3) // 4, 'UC convex vertex count')
+            values = np.frombuffer(data, '<f4', blocks * 12, links[at + 208])
+            points = values.reshape(-1, 3, 4).transpose(0, 2, 1).reshape(-1, 3)[:n]
+            require(np.allclose(np.ptp(points, axis=0) * .5,
+                                struct.unpack_from('<3f', data, at + 176), atol=.001), 'UC convex extent')
+            # MW AddNode has room for 16 float4s. Keep the six extrema,
+            # then fill the largest gaps with vertices from the same hull.
+            if n > 16:
+                keep = list(dict.fromkeys([*points.argmin(0), *points.argmax(0)]))
+                while len(keep) < 16:
+                    delta = points[:, None] - points[keep]
+                    distance = (delta * delta).sum(2).min(1)
+                    require(distance.max() > 0, 'UC convex distinct vertices')
+                    keep.append(distance.argmax())
+                points = points[sorted(keep)]
+                n = len(points)
+            packed = np.zeros((n, 4), '<f4')
+            packed[:, :3] = points - local
+            flags, cloud = 0x50, len(clouds)
+            clouds.append(struct.pack('<I12x', n) + packed.tobytes())
+        raw += struct.pack('<4h3hH3hBb3hh4x8s4x', *(round(q * 32767) for q in quat),
+                           *mm(local), flags, *mm(dims), 0 if index else count - 1, cloud,
+                           *mm(pivot), -1 if index else 1, data[at + 88:at + 96])
+    raw += struct.pack('<I12x', len(clouds)) + b''.join(clouds)
+    return mw.collision_sidecar(mw.aligned_chunk(0x3B901, 0, raw), car, donor)
+
+
 def convert(car, donor, source, native):
     """Convert the selected Undercover PC snapshot."""
     raw = bytearray(source[f'CARS/{car}/GEOMETRY.BIN'])
@@ -260,14 +343,18 @@ def convert(car, donor, source, native):
     local_images = {h for h, _ in mw.texture_blobs(textures)}
     shared = opaque_tyres(uc_batch.refpack(source['GLOBAL/GLOBALB.LZC']))
     template = ps_namespace.TEMPLATE
+    models = decode_sources(raw, car, local_images)
     bins = ps_namespace.stock_packs(
         car, donor, raw, textures, shared, shared,
         native[f'CARS/{donor}/GEOMETRY.BIN'], native[f'CARS/{donor}/TEXTURES.BIN'],
         native[f'CARS/{template}/GEOMETRY.BIN'], native[f'CARS/{template}/TEXTURES.BIN'], None,
-        decode=lambda data, name: decode_sources(data, name, local_images))
+        decode=lambda data, name: models)
     attributes = source['GLOBAL/ATTRIBUTES.BIN']
-    bins['WHEELFIT.BIN'] = mw.wheel_sidecar(attributes, car, donor, vaults=uc_attrib.vaults(attributes))
-    bins['PERFORMANCE.BIN'] = uc_attrib.performance(attributes, native['GLOBAL/ATTRIBUTES.BIN'], car, donor)
+    bins['COLLISION.BIN'] = collision_sidecar(shared, car, donor, models)
+    bins['WHEELFIT.BIN'] = uc_attrib.wheel_fit(attributes, native['GLOBAL/ATTRIBUTES.BIN'], car, donor,
+                                                box_lift=box_lift(shared, car, bins['COLLISION.BIN']))
+    bins['PERFORMANCE.BIN'] = uc_attrib.performance(attributes, native['GLOBAL/ATTRIBUTES.BIN'], car, donor,
+                                                    wheels=bins['WHEELFIT.BIN'])
     from . import car_audio_pack, car_audio_undercover
     if car_audio_undercover.admitted(attributes, car) and any(p.upper().startswith('SOUND/ENGINE/') for p in source):
         paths = car_audio_pack.resource_paths(attributes, car, source, game='undercover')

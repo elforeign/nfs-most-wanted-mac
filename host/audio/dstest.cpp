@@ -303,7 +303,9 @@ int main() {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mach/mach.h>
 #include <mutex>
+#include <pthread.h>
 #include <random>
 #include <string>
 #include <thread>
@@ -1300,6 +1302,23 @@ struct GameDevice {   // what Snd builds: priority level, primary 6-ch 44.1 kHz,
     }
 };
 
+// Slow wake: old mixer 0 recoveries, fixed 1. The first wake must keep working AC-3.
+static void test_slow_wake() {
+    ds_set_log(log_hook);
+    unsetenv("NFS_AUDIO");
+    setenv("NFS_AUDIO_TEST_DROP", "0.5/3,10/3", 1);
+    GameDevice game;
+    game.create(true);
+    unsetenv("NFS_AUDIO_TEST_DROP");
+    bool stereo = wait_logged("output now Stereo", 0, 18);
+    bool recovered = stereo && wait_logged("output now Dolby TrueHD", 0, 10);
+    CHECK(recovered && logged("output now", 0) == 3 && logged("output now Dolby Digital", 0) == 1,
+          "slow wake: recovered %d, expected Dolby Digital, stereo, TrueHD", recovered);
+    game.release();
+    ds_set_log(nullptr);
+    for (auto &line : g_log) printf("%s\n", line.c_str());
+}
+
 static void test_fake_device() {
     printf("fake HDMI TV: the game re-creating its device keeps the output\n");
     ds_set_log(log_hook);
@@ -1428,6 +1447,28 @@ static void test_fake_snd_drop() {
     ds_set_log(nullptr);
 }
 
+// The device mixer must be a real-time thread: under load an ordinary one wakes 40-100 ms late, past what the queue holds, and the player hears a dropout. Fixed: 1; without realtime_audio_thread(): 0, FAIL.
+static void test_mixer_realtime() {
+    static std::atomic<int> realtime;
+    realtime = -1;
+    DsConfig c;
+    ds_config_default(&c);
+    c.tap = [](void *, const float *, size_t) {   // runs on the mixer thread
+        thread_time_constraint_policy_data_t p;
+        mach_msg_type_number_t n = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+        boolean_t is_default = 0;
+        kern_return_t kr = thread_policy_get(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                                             (thread_policy_t)&p, &n, &is_default);
+        realtime = kr == KERN_SUCCESS && !is_default;
+    };
+    DsDevice *d = nullptr;
+    OK(ds_device_create(&c, &d));
+    for (int i = 0; i < 100 && realtime < 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(c.sink == DS_SINK_DEVICE && realtime == 1, "device mixer thread is real-time: %d", realtime.load());
+    ds_device_release(d);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));   // its parked output closes
+}
+
 static void test_fake_launch_mode(const char *choice) {
     ds_set_log(log_hook);
     bool pcm = !strcmp(choice, "pcm51");
@@ -1457,7 +1498,8 @@ int main(int argc, char **argv) {
         if (argc > 2 && std::string(argv[2]) == "pcm") test_fake_launch_mode("pcm51");
         else if (argc > 2 && (std::string(argv[2]) == "dd" || std::string(argv[2]) == "ddp")) test_fake_launch_mode(argv[2]);
         else if (argc > 2 && std::string(argv[2]) == "snddrop") test_fake_snd_drop();
-        else { test_fake_device(); test_fake_snd_drop(); }
+        else if (argc > 2 && std::string(argv[2]) == "wake") test_slow_wake();
+        else { test_fake_device(); test_fake_snd_drop(); test_mixer_realtime(); }
         printf("dstest fake: %d checks, %d failed\n", g_checks, g_fail);
         return g_fail ? 1 : 0;
     }

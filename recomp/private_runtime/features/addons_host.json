@@ -33,7 +33,7 @@
       "generated_data": null,
       "required_providers": [],
       "guest_layouts": {
-        "keyboard": "00570230 returns the static A604B8 object; 005C51B0 creates its +27C field. 00570340 validates characters; 005C5260 routes native editing; 005A00B0 / 005A0030 accept / cancel."
+        "keyboard": "00570230 returns the static A604B8 object; 005C51B0 creates its +27C field. 005CD120 state 1B opens the new-alias draft at A97BD8. 00570340 validates characters; 005AFF30 redraws edits; 005C5260 routes native editing; 005A00B0 / 005A0030 accept / cancel."
       }
     }
   },
@@ -55,8 +55,21 @@
     },
     "carbon_addons_host_text.c": {
       "source": "carbon_addons_host_text.c",
-      "sha256": "4078a21a72bb87d39eaf845cbd722c72f6a88b0bf6cfa4256c0efb7a28949e04",
+      "sha256": "6497c1b9454833fa31f383e98237aeb6e7d1ef8b9ef9c8c905a1514b4b0fdf93",
       "functions": {
+        "seed_alias": {
+          "read": [
+            10880184
+          ],
+          "write": [
+            10880184
+          ]
+        },
+        "carbon_addons_host_text_hidden": {
+          "read": [
+            10880184
+          ]
+        },
         "carbon_addons_host_text_snapshot": {
           "read": [
             10880184

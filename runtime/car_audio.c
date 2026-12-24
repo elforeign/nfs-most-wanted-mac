@@ -50,6 +50,7 @@ typedef struct {
     Package *package;
     const Tier *tier;
     int diag_started;
+    unsigned diag_ticks;
     int32_t resident[2][6];
     float tmx_gains[2][6];
     CarAudioRuntimeInstance instances[2];
@@ -533,7 +534,7 @@ static const struct { const char *car, *sha; } prostreet_shift_packages[] = {
     {"is350","bb9439e9b8c240cf14cd66f4d9a226d83bfc872fa77781b09713189452f23d8c"},
     {"lancerevox","5c165a12641cd436297092346708fe045eaee6beecd41013bcce53af11bd9533"},
     {"leoncupra","fed324fcee940480be518f4ac715df61078b7e1edab5d0aaeec4272093e6a9b4"},
-    {"mclarenf1","144ca3d520224a9bc4f3725a12b0b648d6f097cb5b4d31d263fa47c505e37896"},
+    {"mclarenf1","bda065d73b4fd9a47c3f873bf9dbbb6efb550eb14800dca3a62699eafe9955ce"},
     {"mustang03","4b1021e617cc993503966fadf05025b313cf93d988ef28014c006e933c9ce268"},
     {"nsx","6d9752990b687bb94066b67ef0fcc3cf81deab6b2eb53012c0f52dddefbaeac1"},
     {"rs4","9d0c556575e0c315e6671265e1f0b7c270bd74357784bec14eeb9eb6d8c718cf"},
@@ -743,6 +744,9 @@ int car_audio_load_stream(uint32_t key,uint64_t vault,const char *name,unsigned 
     digest(b,p->size,p->digest);
     char package_id[65]; hex(p->digest,package_id);
     int admitted=!strcmp(package_id,pin);
+    /* Earlier F1 imports (047/063) keep playing until the car is imported again. */
+    if(version==PROSTREET_SHIFT_VERSION && !strcasecmp(name,"mclarenf1") &&
+       !strcmp(package_id,"144ca3d520224a9bc4f3725a12b0b648d6f097cb5b4d31d263fa47c505e37896")) admitted=1;
     if(version==7 && !admitted) for(size_t i=0;i<sizeof undercover_pc_packages/sizeof *undercover_pc_packages;i++)
         if(!strcasecmp(name,undercover_pc_packages[i].car) && !strcmp(package_id,undercover_pc_packages[i].sha)) admitted=1;
     if(!admitted) goto fail;
@@ -1141,6 +1145,9 @@ static int update_tmx(Cpu *c,Engine *e) {
     float rpm=(float)(e->tier->tmx_minimum_rpm+e->tier->tmx_rpm_span*fmax(0,fmin(1,(normalized-1000)/9000)));
     for(unsigned layer=0;layer<2;layer++) {
         float input[5]={rpm,multiplier,throttle,0,throttle};
+        if(diag_on && !layer && e->diag_ticks++%30==0)
+            diag_event("addcar_audio: tmx rpm car=%s normalized=%.0f rpm=%.0f throttle=%.2f gain=%.3f",
+                p->name,normalized,rpm,throttle,gain);
         Resource *r=p->resource+e->tier->layer[layer][0];
         if(car_audio_tmx_gains(e->tier->tmx+layer,input,e->tmx_gains[layer])) return -1;
         unsigned sample=0;

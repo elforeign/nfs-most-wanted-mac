@@ -5,6 +5,8 @@ The synthetic PC stream has a luminous mesh and an upper-arm mesh. With the
 public build enabled, both bulb placements queue and draw at midnight (2 / 2)
 and neither draws at noon (2 / 0). Off and a deliberately disabled load draw 0.
 The archive is opened once before scenery loads and zero times with lamps Off.
+After a 20-tick override pulse in camera range, the old list and glow return
+1/1. The fixed path returns 0/0 until the cameras leave range.
 Delaying the scan to the first scenery load gives zero startup reads and fails.
 The broken loader fails the same positive oracle. No translated game loaders
 means exit 3. --generate retains the optional private bundle fallback.
@@ -318,6 +320,57 @@ int main(int argc,char **argv) {
     c=flare_cpu(flare); level=.5f;
     daynight_lamps_render(&c,render);
     assert(c.eax==1 && last_intensity==.5f && MF32(0xe00010)==1 && render_calls==3);
+    if (expect==2) {
+        level=1;
+        for (unsigned hit=1;;--hit) {
+            // Hit records/glow before 1/1, fixed 0/0. Restored and neighbour 1/1.
+            // AssignOverrides copies the low flags into the live placement.
+            M16(0x81000+0x18)=hit ? 0x10 : 0;
+            ++perf_nframes;
+            unsigned count, post=0, neighbour=0;
+            const NightLamp *lights=night_lamps_current(&count);
+            for (unsigned i=0;i<count;++i) {
+                post+=lights[i].fixture==0x40001;
+                neighbour+=lights[i].fixture==0x40002;
+            }
+            c=flare_cpu(flare); daynight_lamps_render(&c,render);
+            unsigned glow=c.eax;
+            c=flare_cpu(M32(flare)); daynight_lamps_render(&c,render);
+            printf("hit=%u records=%u glow=%u neighbour=%u/%u\n",hit,post,glow,neighbour,c.eax);
+            fflush(stdout);
+            assert(post==1-hit && glow==1-hit && neighbour==1 && c.eax==1 && count==2-hit);
+            if (!hit) break;
+        }
+        // A knocked-down pole's scenery bit clears 20 ticks after impact.
+        // Before: 1 record and 1 glow return in reach. Fixed: 0 and 0.
+        uint32_t camera=0x82000;
+        M32(0x919690)=camera;
+        memcpy(G+camera+0x40,G+0x81000+32,12);
+        unsigned live;
+        NightLamp steady[2];
+        const NightLamp *original=night_lamps_current(&live);
+        assert(live==2);
+        memcpy(steady,original,sizeof steady);
+        M16(0x81000+0x18)=0x10;
+        ++perf_nframes;
+        night_lamps_current(&live); assert(live==1);
+        M16(0x81000+0x18)=0;
+        perf_nframes+=20;
+        const NightLamp *remaining=night_lamps_current(&live);
+        c=flare_cpu(flare); daynight_lamps_render(&c,render);
+        printf("nearby relight records=%u glow=%u\n",live-1,c.eax);
+        fflush(stdout);
+        assert(live==1 && !memcmp(remaining,&steady[1],sizeof *remaining) && !c.eax);
+        M32(0x919700)=0x83000;
+        MF32(camera+0x40)+=250;
+        ++perf_nframes;
+        night_lamps_current(&live); assert(live==1);
+        M32(0x919700)=0;
+        ++perf_nframes;
+        remaining=night_lamps_current(&live);
+        assert(live==2 && !memcmp(remaining,steady,sizeof steady));
+        c=flare_cpu(flare); daynight_lamps_render(&c,render); assert(c.eax==1);
+    }
     // A different owner must not unload this section's pack.
     c=cpu(0x41000); callbacks[1](&c); check_cpu(c,7); assert(!frees);
     c=cpu(0x40000); callbacks[1](&c); check_cpu(c,7);

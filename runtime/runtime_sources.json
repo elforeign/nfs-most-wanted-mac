@@ -914,6 +914,23 @@
       "required_providers": [],
       "role": "auxiliary; not linked by either game runtime"
     },
+    "car_wheel_pose.h": {
+      "class": "mw",
+      "kind": "include",
+      "targets": ["mw-private", "mw-public"],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "car_wheel_pose_test.c": {
+      "class": "mw",
+      "kind": "unit",
+      "targets": [],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": [],
+      "role": "auxiliary; not linked by either game runtime"
+    },
     "car_shadow_msl.h": {
       "class": "mw",
       "kind": "include",
@@ -2477,6 +2494,14 @@
       "generated_data": null,
       "required_providers": []
     },
+    "road_glint.h": {
+      "class": "mw",
+      "kind": "include",
+      "targets": ["mw-private", "mw-public"],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
     "rt_sun.h": {
       "class": "mixed",
       "kind": "include",
@@ -3168,6 +3193,14 @@
       "generated_data": null,
       "required_providers": []
     },
+    "sun_disc.h": {
+      "class": "mw",
+      "kind": "include",
+      "targets": [],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
     "temporal_camera_control.inc": {
       "class": "mw",
       "kind": "include",
@@ -3346,6 +3379,14 @@
       "required_providers": []
     },
     "tunnelhold.h": {
+      "class": "mw",
+      "kind": "include",
+      "targets": [],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
+    "tyre_spray.h": {
       "class": "mw",
       "kind": "include",
       "targets": [],
@@ -3775,6 +3816,14 @@
       "generated_data": null,
       "required_providers": []
     },
+    "traffic_shadow.h": {
+      "class": "mw",
+      "kind": "include",
+      "targets": [],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
     "traffic_headlights.c": {
       "class": "mw",
       "kind": "unit",
@@ -3825,6 +3874,18 @@
       ],
       "constructors": "forbidden",
       "generated_data": "mw",
+      "required_providers": []
+    },
+    "local_prelight.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": [
+        "mw-private",
+        "mw-public",
+        "private"
+      ],
+      "constructors": "forbidden",
+      "generated_data": null,
       "required_providers": []
     },
     "daynight_lamps.h": {

@@ -1,6 +1,9 @@
 // Cars and moving scenery use the live guest roster and a separate Metal TLAS.
 #include "game_select.h"
 #include "car_shadow_pace.h"
+#if NFS_GAME == NFS_GAME_MW
+#include "car_wheel_pose.h"
+#endif
 #include "d3d9_internal.h"
 #include "rt_native.h"
 #include "rt_quality.h"
@@ -1022,6 +1025,21 @@ static void prop_models(RTVSnapshot *s, uint32_t tree, unsigned root, uint32_t a
 #include "game_rt_scene.h"
 #undef RT_VEHICLES_IMPLEMENTATION
 #else
+int postfx_look_variant(const char *);
+
+// CarRenderInfo::Render (0074E160) draws stock spoilers in body space.
+// Only an upgraded part uses the selected mount. Roof scoops always use theirs.
+static uint32_t spoiler_mount(uint32_t ride, uint32_t mount) {
+    static int match = -1;
+    if (match < 0) {
+        const char *v = getenv("NFS_RT_SPOILER_POSE");
+        match = !v || (strcmp(v,"0") && strcasecmp(v,"off"));
+    }
+    if (!match || (diag_on && postfx_look_variant("spoilerold"))) return mount;
+    uint32_t part = M32(ride+0xf8);
+    return guest_range(part,6) && (M8(part+5) >> 5) ? mount : 0;
+}
+
 static void mw_car(RTVSnapshot *s, uint32_t conn, uint32_t info) {
     unsigned lod = M32(info+0x1628);
     if (lod > 4) return;
@@ -1044,6 +1062,10 @@ static void mw_car(RTVSnapshot *s, uint32_t conn, uint32_t info) {
         unsigned part = i ? 0x3e : 0x2c;
         if (lod > M32(ride+0x30+4*i)) continue;
         uint32_t articulation = M32(info+(i ? 0x128c : 0x1284));
+        if (!i) {
+            if (diag_on && postfx_look_variant("spoileromit")) continue;
+            articulation = spoiler_mount(ride,articulation);
+        }
         float world[16]; memcpy(world,body,sizeof world);
         if (guest_range(articulation,0x50)) multiply(world,(const float *)(G+articulation+0x10),body);
         emit_model(s,part,M32(info+0xb84+0x14*part+lod*4)&~3u,world);
@@ -1052,12 +1074,20 @@ static void mw_car(RTVSnapshot *s, uint32_t conn, uint32_t info) {
     for (unsigned wheel = 0; wheel < 4; ++wheel) {
         uint32_t rims = M32(info+(wheel < 2 ? 0x10ac : 0x10c0)+wheel_lod*4) & ~3u;
         uint32_t tire = M32(info+(wheel < 2 ? 0xd64 : 0xe2c)+lod*4) & ~3u;
-        float local[16], world[16];
+        float local[16], world[16], pose[16];
+        uint32_t layout = M32(info+0x17b4);
+        unsigned axle = wheel > 1;
+        CarWheelPose drawn = {.radius=MF32(info+0x140+4*wheel),.width=MF32(info+0x130+4*wheel),
+            .centre=MF32(info+0x110+4*wheel),.brake=MF32(info+0x150+4*axle),
+            .camber=lod<2 && guest_range(layout,0xfc) ? MF32(layout+0xf0+8*axle) : 0};
+        drawn.half = drawn.width*MF32(info+0x120+4*axle)*MF32(0x00903314u);
         memcpy(local,G+conn+0x130+wheel*64,sizeof local);
-        multiply(world,local,body);
+        car_wheel_pose(pose,local,&drawn,wheel,0);
+        multiply(world,pose,body);
         emit_model(s,0x100+wheel,rims,world);
         memcpy(local,G+conn+0x230+wheel*64,sizeof local);
-        multiply(world,local,body);
+        car_wheel_pose(pose,local,&drawn,wheel,1);
+        multiply(world,pose,body);
         emit_model(s,0x110+wheel,tire,world);
     }
 }

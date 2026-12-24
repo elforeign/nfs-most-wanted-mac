@@ -1,4 +1,5 @@
 #include "game_select.h"
+#include "sun_disc.h"
 #include "render_internal.h"
 #include <assert.h>
 #include <stdarg.h>
@@ -104,6 +105,8 @@ int main(void) { @autoreleasepool {
     NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
       "struct V { float4 p [[position]]; float2 uv; };"
       "vertex V vs(uint i [[vertex_id]]) { float2 p=float2((i==1)?3:-1,(i==2)?3:-1); return {float4(p,.999,1),p}; }"
+      "vertex float4 plane(uint i [[vertex_id]], const device float *v [[buffer(0)]]) {"
+      "return float4(v[8*i]*40,v[8*i+1]*30,v[8*i+2],1); }"
       "fragment float4 ps(V v [[stage_in]], constant float &a [[buffer(0)]]) { float g=exp(-4*dot(v.uv,v.uv)); return float4(float3(1,.75,.25)*g*a,1); }";
     NSError *error = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error]; assert(lib);
@@ -178,6 +181,92 @@ int main(void) { @autoreleasepool {
     finish(3);
     printf("three-frame-old roof count %u pixels\n", delayed_roof);
     if (delayed_roof != 0) return 2;
+    // At 4K the nominal 32x32 probe spans 192x144 screen pixels.
+    // A thin occluder must dim the lens even above 1024 passing pixels.
+    SunVertex quad[4] = {{-.05f,1.f/15}, {0}, {.05f,-1.f/15}}, fan[SUN_SIDES];
+    uint32_t area = sun_disc_fan(fan, quad, 3840, 2160);
+    assert(area == 21161 && area == 4 * sun_disc_fan(fan, quad, 1920, 1080) + 1);
+    for (unsigned i=0; i<SUN_SIDES; ++i) assert(fan[i].z == 1);
+    assert(!sun_clipped(quad));
+    quad[0].x = .99f; quad[2].x = 1.09f;
+    assert(!sun_clipped(quad));
+    quad[0].x = 1.01f;
+    assert(sun_clipped(quad));
+    quad[0].x = -.05f; quad[2].x = .05f;
+    // A fully covered disc behind a 95% faded surface retains 238/255
+    // in both paths. The prior far-plane-only test retains 0/255.
+    float projection[16] = {[0]=1, [5]=1, [10]=1.00005f, [14]=-.500025f};
+    SunDepths depths = sun_depths(projection, 0, 0, .00072f, 1, 7000);
+#ifdef TEST_FAR_PLANE_ONLY
+    for (unsigned i=0; i<SUN_LAYERS; ++i) depths.z[i] = 1;
+#endif
+    SunVertex core[4*SUN_LAYERS] = {0}, probe[SUN_SIDES*SUN_LAYERS];
+    for (unsigned i=0; i<4; ++i) core[i].attrib[0] = 0xffffffffu;
+    sun_disc_fan(probe, quad, 3840, 2160);
+    SunDepths clamped = sun_depths(projection, 0, 0, .000180516f, 4, 7000);
+    unsigned merged = sun_core_layers(&clamped, core);
+    assert(merged == 12);
+    sun_layers(core, 4, &clamped, merged);
+    assert((core[4*11].attrib[0] >> 24) == 68);
+    core[0].attrib[0] = 0x8effffffu;
+    assert(sun_core_layers(&clamped, core) == 15);
+    for (unsigned i=0; i<4; ++i) core[i].attrib[0] = 0xffffffffu;
+    unsigned core_count = sun_core_layers(&depths, core);
+    sun_layers(core, 4, &depths, core_count);
+    sun_layers(probe, SUN_SIDES, &depths, SUN_LAYERS);
+    float wall = projection[10] + projection[14] / 30;
+    float far_building = projection[10] + projection[14] / (-logf(.05f) / .00072f);
+    // Count a fully covered 32x32 patch with the same fragment-free depth
+    // test as the screen query. Clear sky passes all 15 planes.
+    pd.vertexFunction = [lib newFunctionWithName:@"plane"];
+    pd.fragmentFunction = nil;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+    id<MTLRenderPipelineState> count = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+    assert(count);
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.depthAttachment.texture = target(MTLPixelFormatDepth32Float);
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.clearDepth = 1;
+    pass.visibilityResultBuffer = vis_buf;
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:count];
+    [encoder setDepthStencilState:depth_state];
+    // Scale the inscribed fan to twice the target radius in the test vertex shader.
+    id<MTLBuffer> vertices = [device newBufferWithBytes:probe length:sizeof probe options:MTLResourceStorageModeShared];
+    [encoder setVertexBuffer:vertices offset:0 atIndex:0];
+    [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+    unsigned layers = SUN_LAYERS;
+#ifdef TEST_DROP_LAYER
+    --layers;
+#endif
+    unsigned indices = 3 * (SUN_SIDES - 2) * layers;
+    id<MTLBuffer> ib = [device newBufferWithLength:indices * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    sun_indices(ib.contents, SUN_SIDES, layers);
+    [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indices indexType:MTLIndexTypeUInt32
+                      indexBuffer:ib indexBufferOffset:0];
+    [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
+    assert(command.status == MTLCommandBufferStatusCompleted);
+    uint64_t samples = *(uint64_t *)vis_buf.contents;
+    printf("sky samples %llu\n", (unsigned long long)samples);
+    if (samples != 15360) return 6;
+    unsigned alpha = 0, haze = 0, passed = 0;
+    for (unsigned i=0; i<SUN_LAYERS; ++i) {
+        if (probe[SUN_SIDES*i].z <= far_building) ++passed;
+        if (i >= core_count) continue;
+        SunVertex v = core[4*i];
+        assert(v.z > wall && v.z <= 1);
+        alpha += v.attrib[0] >> 24;
+        if (v.z <= far_building) haze += v.attrib[0] >> 24;
+    }
+    printf("wall 0, haze %u, sky %u, query %u/%d\n", haze, alpha, passed, SUN_LAYERS);
+    if (alpha != 255 || haze != 238 || passed != 14) return 5;
+    queries[3].q_sun_area = area;
+    for (unsigned i=0; i<=8; ++i) {
+        queries[3].q_cached = 0;
+        ((uint64_t *)vis_buf.contents)[3] = area * i / 8;
+        if (get(3, 0x006D0405u) != i * 128) return 4;
+    }
 #endif
     free(G);
     return 0;

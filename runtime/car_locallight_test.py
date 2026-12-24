@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
 """Independent summed-lamp term; rig bytes preserved for facing/away normals.
+Street lamp 2 m above the panel, lacquer disabled: centre red increment 0.236523
+before the exposure shoulder, about 0.044 after (must stay below the 0.075 red albedo).
+Imported tunnel lights: gain 45 (burnt out) and excluded (0 lamps, too dark) both fail; now 7 on road and cars.
+The coast exit is checked on retail solids by local_prelight_test and on Metal by render_gbuffer_test.
+--ceiling-proof at 12.5 s (tunnelold,tunnelnew,lamplightoff held passes).
+Reviewed bounce FAIL: normalized upper/ceiling 0.750/0.753, wall luma 0.862.
+With road white, no opponents FAIL: 0.860/1.060, wall luma 1.004, ceiling R-B 21.8.
+--tunnel-proof (wall/road code, clipped): original 122.61/86.30, 9.645%; excluded 30.66/25.02, 0.080%;
+a tenth 41.65/39.83, 0.136%. Keep both near 40. At sim 14 allow rear red to differ from
+the adjacent lane red by up to 50%. Original 138.6/68.4 = 2.03 FAIL, road incidence 39.1/57.2 = 0.68 PASS.
 Default On: the 'default' run (variable unset) must light like =1; on the old Off default it fails (line 217,
 2332 failures); '0' is Off (startup reads only, 0 work). Solo A/B 11-14 (8 runs): a 6.176, a2 6.021, b 6.238, c 6.191 ms.
 Two-lamp 30 m walk (4 m height, 0.1 m steps): max direction <3 deg, level <0.01.
@@ -63,6 +73,7 @@ uint32_t gmalloc_try(uint32_t n) { abort(); }
 uint64_t host_ticks(void) { return 0; }
 void f_00502030_orig(Cpu *c) { c->eax=123; }
 static uint64_t frame;
+volatile uint64_t perf_nframes;
 uint64_t diag_current_frame(void) { return frame; }
 void diag_event(const char *f,...) { (void)f; }
 int diag_shot_due(uint64_t f) { (void)f; return 0; }
@@ -145,7 +156,7 @@ int main(int argc,char **argv) {
     car_locallight_gather(origin,NULL,&g);
     if (off) {
         CHECK(g.lamps==0 && !registered && !built && !context_used);
-        CHECK(environment_reads==2 && !allocations);
+        CHECK(environment_reads==3 && !allocations);
         // Off entry points must not touch outputs, contexts, or the guest stack.
         memset(&selected,0xa5,sizeof selected);
         CarLocalLight untouched=selected;
@@ -165,13 +176,17 @@ int main(int argc,char **argv) {
         float constants[CAR_LOCAL_LIGHT_CONSTANTS][4]={{0}},zero[4]={0};
         float *lp=constants[12], *rgb=constants[13]; car_locallight_constants(constants);
         CHECK(!memcmp(lp,zero,sizeof lp) && !memcmp(rgb,zero,sizeof rgb));
-        CHECK(environment_reads==2 && !allocations);
+        CHECK(environment_reads==3 && !allocations);
         printf("off failures=%d getenv_startup=%u getenv_calls=0 allocations=%u\n",failures,environment_reads,allocations);
         return failures!=0;
     }
-    float w=.75f*(45/265.f)*(1-125.f/225);
+    CHECK(g.lamps==1 && lamp_count==10 && misplaced==1);
+    // Reuse the decoded positions and colours as street flares for the rig checks.
+    for(unsigned i=0;i<lamp_count;i++) lamps[i].gain=0;
+    car_locallight_gather(origin,NULL,&g);
+    float w=.75f*(1-125.f/225);
     CHECK(registered==car_locallight_apply);
-    CHECK(g.lamps==1 && NEAR(g.nearest,sqrtf(125)) && lamp_count==10 && misplaced==1);
+    CHECK(g.lamps==1 && NEAR(g.nearest,sqrtf(125)));
     CHECK(NEAR(g.lights[0].rgb[0],w) && NEAR(g.lights[0].rgb[1],.25f*w) && NEAR(g.lights[0].rgb[2],.0625f*w));
     CHECK(NEAR(g.lights[0].position[0],10) && NEAR(g.lights[0].position[1],0) && NEAR(g.lights[0].position[2],5));
     float turned[3][3]={{0,-1,0},{1,0,0},{0,0,1}};
@@ -244,6 +259,8 @@ int main(int argc,char **argv) {
 
     // More than the old ring's 1024 contexts must survive queued draws.
     loaded=1; ++serial; ++frame; MF32(POS)=0; matrix(0);
+    refresh();
+    for(unsigned i=0;i<lamp_count;i++) lamps[i].gain=0;
     car_locallight_apply(CTX,POS,MAT,1);
     for(unsigned i=0;i<2300;i++) car_locallight_clone(0x100000+64*i,CTX,MAT);
     CHECK(context_used==2301 && context_room>=8192);
@@ -284,8 +301,32 @@ int main(int argc,char **argv) {
     CHECK(g.lamps==CAR_LOCAL_LIGHT_MAX);
     CHECK(NEAR(g.lights[0].pool.numerator,70) && NEAR(g.lights[0].pool.soft,18) &&
           NEAR(g.lights[0].pool.radius2,484));
+    CarLocalLight saved_selection=selected;
+    selected=g;
+    float off_pool[52][4]={0},sum_pool[52][4]={0};
+    CHECK(!car_light_sum_on);
+    car_locallight_constants(off_pool);
+    car_light_sum_on=1;
+    car_locallight_constants(sum_pool);
+    CHECK(NEAR(sum_pool[13][2],8192.f/NIGHT_LIGHT_DIFFUSE) && off_pool[13][2]==0);
+    sum_pool[13][2]=0;
+    CHECK(!memcmp(off_pool,sum_pool,sizeof off_pool));
+    car_light_sum_on=0;
+    selected=saved_selection;
     CHECK(light_luma(&g) > 18.9f && light_luma(&g) < 19.1f);
     car_lamp_reflections_on=0;
+    // Imported tunnel lights reach road and cars alike, each a tenth of a street lamp.
+    lamp_count=19;
+    for(unsigned i=0;i<lamp_count;i++)
+        many[i]=(Lamp){.position={0,0,3},.radius=15,.rgb={1,1,1},.gain=45,.soft=15};
+    float view[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1},white[3]={1,1,1};
+    LampPoolParams pool={0};
+    unsigned n=select_lamps(view,white,0,&pool,NULL,0);
+    gather(origin,NULL,NIGHT_LIGHT_UNIT/NIGHT_LIGHT_DIFFUSE,&g);
+    printf("tunnel lamps road=%u car=%u gain=%.1f/%.1f soft=%.0f\n",n,g.lamps,
+           pool.lamps[0].range[0],g.lights[0].pool.numerator,pool.lamps[0].range[1]);
+    CHECK(n==19 && g.lamps==19 && NEAR(pool.lamps[0].range[0],7) &&
+          NEAR(g.lights[0].pool.numerator,7) && NEAR(pool.lamps[0].range[1],18));
     lamps=saved_lamps;lamp_count=saved_count;
 
 
@@ -403,8 +444,8 @@ static void car_locallight_constants(float k[52][4]){
         pre += f'static const char {name}[]="{name}";\n'
     for name in ('car_paint_on', 'ripples_on', 'parallax_on', 'particles_always', 'car_vs_nm_on', 'car_t0_on'):
         pre += f'static int {name}(void){{return 1;}}\n'
-    for name in ('particle_t0_patch', 'parallax_ps_patch', 'car_vs_cover_patch', 'car_vs_nm_patch',
-                 'car_t0_ps_patch', 'ripple_vs_patch', 'ripple_ps_patch'):
+    for name in ('particle_t0_patch', 'car_vs_cover_patch', 'car_vs_nm_patch',
+                 'car_t0_ps_patch', 'road_vs_patch', 'road_ps_patch', 'wall_ps_patch'):
         pre += f'static char *{name}(const char *s){{return (char *)s;}}\n'
     for name in ('particle_constants', 'parallax_constants', 'car_paint_constants', 'carbon_lamp_constants', 'ripple_constants'):
         pre += f'static void {name}(const float (*v)[4],MatConsts *k){{k->k[0][0]=7;}}\n'
@@ -515,7 +556,7 @@ def shader_checks(temp):
     pre += 'static const char car_paint_msl[]=' + native
     pre += 'static const char car_local_math[]=' + initializer(source, 'car_local_math')
     pre += 'static const char car_lamp_radiance_msl[]=' + initializer(source, 'car_lamp_radiance_msl')
-    pre += 'static int on, car_lamp_reflections_on; static int car_locallight_enabled(void){return on;}\nstatic int car_light_hdr(void){return 1;}\n'
+    pre += 'static int on, car_lamp_reflections_on, car_light_sum_on;\nint postfx_look_listed(const char *v){return 0;} static int car_locallight_enabled(void){return on;}\nstatic int car_light_hdr(void){return 1;}\n'
     for name in ('dup_replace', 'edit', 'car_vs_patch', 'car_vs_nm_patch', 'car_t0_ps_patch',
                  'car_lamp_radiance_shader', 'car_local_shader'):
         pre += function(source, name) + '\n'
@@ -566,7 +607,12 @@ int main(int argc,char **argv){
         subprocess.run([temp / 'shader', temp / (stem + '.metal'), reflected, str(mode), temp / f'off{mode}.metal', 'reflections'],
                        check=True, capture_output=True)
         args = [temp / 'gpu', temp / f'off{mode}.metal', reflected, str(no_shadow), 'reflections']
-        subprocess.run(args, check=True)
+        result = subprocess.run(args, stderr=subprocess.PIPE, text=True)
+        print(result.stderr, end='')
+        result.check_returncode()
+        red = float(result.stderr.split('street diffuse red=')[1].splitlines()[0])
+        # The two vertex fixtures supply red albedos of .3*.25 and 1*.25.
+        assert red < (.25 if no_shadow else .075), f'street diffuse red={red}'
         control = reflected.read_text()
         assert control.count('256.f') == 1
         reflected.write_text(control.replace('256.f', '1.f'))
@@ -847,7 +893,13 @@ int main(int argc,char **argv){
 def run():
     with tempfile.TemporaryDirectory(prefix='carlight-') as tmp:
         temp = Path(tmp)
-        (temp / 'harness.c').write_text(HARNESS)
+        # Compile the actual world selector alongside the car gather, without Metal.
+        header = (RUNTIME / 'lamp_pools.h').read_text()
+        pools = (RUNTIME / 'lamp_pools.m').read_text()
+        selector = ('#include "lighting_colour.h"\n#define rt_world_lamp_instance(x) 0\n'
+                    + header[header.index('#define LAMP_POOL_CAPACITY'):header.index('// Project tangent')]
+                    + pools[pools.index('static unsigned select_lamps('):pools.index('static id<MTLTexture> receiver_mask')])
+        (temp / 'harness.c').write_text(HARNESS.replace('typedef NightLamp Lamp;', 'typedef NightLamp Lamp;\n' + selector))
         cmd = ['clang', '-w', '-std=c11', '-I' + str(RUNTIME), '-I' + str(ROOT / 'recomp'), str(temp / 'harness.c'),
                '-DTEST_SOURCE="' + str(SOURCE) + '"']
         results = {}
@@ -874,7 +926,62 @@ def run():
     return 0
 
 
+def ceiling_proof(path):
+    """Highlander 10.2.1, lockstep, midnight dry, 12.5 s. Sample the soffit between strips."""
+    import numpy as np
+    from PIL import Image
+    with Image.open(path) as image:
+        assert image.size == (3440, 2160)
+        rgb = np.asarray(image.convert('RGB').resize((640, 384)))
+    # The same held pass with pools disabled provides the baked colour at each patch.
+    stem = Path(path).stem.rsplit('_', 1)[0]
+    def sample(tag):
+        with Image.open(Path(path).with_name(f'{stem}_{tag}.png')) as image:
+            return np.asarray(image.convert('RGB').resize((640, 384)))
+    baked = sample('lamplightoff')
+    old = sample('tunnelold')
+    def patch(image, x, y, w=42, h=18):
+        return image[y:y+h, x:x+w].mean((0, 1))
+    def warmth(*rect):
+        red, green, _ = patch(rgb, *rect) / patch(baked, *rect)
+        return red / green
+    wall = warmth(103, 223)
+    upper = warmth(103, 121) / wall
+    ceiling = warmth(330, 55, 38, 20) / wall
+    y = [.2126, .7152, .0722]
+    gain = (patch(rgb, 103, 121) @ y) / (patch(old, 103, 121) @ y)
+    red, _, blue = patch(rgb, 330, 55, 38, 20)
+    ok = red - blue >= 10 and .9 <= upper <= 1.1 and .9 <= ceiling <= 1.1 and 1 <= gain <= 1.1
+    print(f'{"PASS" if ok else "FAIL"} ceiling R-B={red-blue:.1f} '
+          f'normalized R/G vs wall upper={upper:.3f} ceiling={ceiling:.3f} upper luma={gain:.3f}')
+    return int(not ok)
+
+
+def tunnel_proof(path):
+    """Highlander 10.2.1, midnight dry, sim 14. Audit wall and road crops."""
+    import numpy as np
+    from PIL import Image
+    with Image.open(path) as image:
+        assert image.size == (3440, 2160)
+        rgb = np.asarray(image.convert('RGB'))
+    wall = rgb[1100:1700, 100:1100].mean((0, 1))
+    road = rgb[1250:1650, 1000:1500].mean((0, 1))
+    y = [.2126, .7152, .0722]
+    clip = 100 * (rgb.max(2) >= 250).mean()
+    # Compare the same channel on the rear panel and lane on either side of the bumper.
+    rear = rgb[1490:1700, 1500:1940, 0].mean()
+    lane = (rgb[1650:1780, 1100:1250, 0].mean() + rgb[1650:1780, 2200:2350, 0].mean()) / 2
+    ok = 35 <= wall @ y <= 50 and 35 <= road @ y <= 50 and clip < .3 and .5 * lane <= rear <= 1.5 * lane
+    print(f'{"PASS" if ok else "FAIL"} wall={wall @ y:.2f} road={road @ y:.2f} clipped={clip:.3f}% '
+          f'rearR={rear:.1f} laneR={lane:.1f} ratio={rear/lane:.2f}')
+    return int(not ok)
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '--ceiling-proof':
+        raise SystemExit(ceiling_proof(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] == '--tunnel-proof':
+        raise SystemExit(tunnel_proof(sys.argv[2]))
     if sys.argv[1:] == ['--off-work']:
         with tempfile.TemporaryDirectory(prefix='carlight-off-') as tmp:
             off_work_checks(Path(tmp))

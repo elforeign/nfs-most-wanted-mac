@@ -5,7 +5,7 @@
 enum { AUTOBEAM_LOW_RANGE = 120, AUTOBEAM_HIGH_RANGE = 250 };
 
 typedef struct {
-    float rise, lamp_hold, car_hold, cast_hold;
+    float rise, lamp_hold, car_hold, tunnel_hold, cast_hold, clear_time;
     int armed;
 } AutobeamState;
 

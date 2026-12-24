@@ -88,9 +88,11 @@ def fragments(old):
         section(lamps, 'static NSString *folder;', 'static NSString *hex_digest('),
         function(lamps, 'int daynight_stream_wanted('),
         'static struct { void *vbuf[16]; } eb;',  # copied ring upload invalidates cached static bindings
+        '#include "sun_disc.h"', 'static SunDepths sun_planes;',
         'static void upload_vertices(uint32_t up_vertices, uint32_t stride, uint32_t count) {',
         '    uint32_t strides[] = {stride}, used_streams = 1, first = 0;',
         '    int indexed = 0, base_vertex = 0;',
+        '    uint32_t sun_probe = 0, sun_core = 0, prims = 1, sun_count_layers = SUN_LAYERS;',
         upload, '}',
         '#define obj obj_lookup_for_lamps\nstatic void bind_lamp_stream(Obj *vs) {\n' + bind + '}\n#undef obj',
     ))

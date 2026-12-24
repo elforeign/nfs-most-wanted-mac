@@ -719,7 +719,10 @@ void note_underrun(DsDevice &d, uint64_t count = 1) {
 
 void mixer_thread(DsDevice *dp) {
     DsDevice &d = *dp;
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    // A late wake empties the device's queue. Under heavy load even a user-interactive thread wakes 40-100 ms late
+    // (the queue holds 21 ms of PCM, 85 ms of TrueHD); a real-time one stays under 1 ms.
+    if (d.cfg.sink != DS_SINK_DEVICE || !media::realtime_audio_thread())
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     const size_t n = (size_t)d.cfg.block_frames;
     std::vector<uint32_t> events;
     std::vector<float> pcm, zeros(n * kOut, 0.0f);
@@ -1017,10 +1020,10 @@ void close_all_at_exit() {
 }
 
 // Opens an output on the current default device on a background thread; the mixer swaps it in (follow_output).
-void open_in_background(DsDevice &d, uint32_t released_device = 0) {
+void open_in_background(DsDevice &d, uint32_t released_device = 0, bool retry_stereo = false) {
     if (d.opening.exchange(true)) return;
     if (d.opener.joinable()) d.opener.join();
-    d.opener = std::thread([&d, released_device] {
+    d.opener = std::thread([&d, released_device, retry_stereo] {
         // Launch only: passthrough moved the default to the speakers while it held the TV. As in ds_device_create
         // after a parked close, give macOS up to 0.5 s to restore it before Automatic chooses the next output.
         if (released_device && media::device_alive(released_device))
@@ -1028,10 +1031,11 @@ void open_in_background(DsDevice &d, uint32_t released_device = 0) {
         std::string why = getenv("NFS_AUDIO") ? "NFS_AUDIO" : "chosen in the Audio menu";
         DsOutputMode mode = d.want_mode;
         if (d.cfg.auto_mode) {
-            mode = ds_mode(media::preferred_output_mode(&why, d.passthrough_failures < 3));
+            mode = ds_mode(media::preferred_output_mode(&why, retry_stereo || d.passthrough_failures < 3));
         }
         int rate = output_rate(d, mode);
-        auto out = open_output(mode, rate, &d);
+        // Keep the stereo fallback playing while probing. Never replace it with another stereo stream.
+        auto out = retry_stereo && mode == DS_OUT_STEREO ? nullptr : open_output(mode, rate, &d);
         if (bitstream(mode)) {
             // Passthrough failing (a TV that is still waking up, the device held by another app): retry it for a few
             // seconds, then play PCM rather than nothing.
@@ -1041,7 +1045,7 @@ void open_in_background(DsDevice &d, uint32_t released_device = 0) {
             else if (++d.passthrough_failures >= 3) {
                 mode = mode != DS_OUT_DOLBY_DIGITAL ? ds_mode(media::preferred_output_mode(nullptr, false)) : DS_OUT_STEREO;
                 rate = output_rate(d, mode);
-                out = open_output(mode, rate, &d);
+                if (!retry_stereo || mode != DS_OUT_STEREO) out = open_output(mode, rate, &d);
                 why += std::string("; passthrough refused, ") + mode_label(mode) + " instead";
             }
         }
@@ -1142,8 +1146,9 @@ void follow_output(DsDevice &d) {
             if (rate != d.cfg.mix_rate) rebase_rate(d, rate);
             else { d.snap_played = p; d.snap_time = Clock::now(); d.primed = false; ++d.clock_generation; }
             d.detached = false;
+            d.retry_at = Clock::now() + std::chrono::seconds(5);
             ds_log("device %u: output now %s (%s)", d.id, out_text(*d.out, rate).c_str(), why.c_str());
-        } else if (rate) {
+        } else if (rate && d.detached) {
             d.retry_at = Clock::now() + std::chrono::seconds(1);       // nothing usable yet: try again in a second
         }
         if (rate && d.launch_reopening) {
@@ -1168,6 +1173,11 @@ void follow_output(DsDevice &d) {
                                                           : d.out->device() == media::default_output_device())) return;
         if (!d.detached) detach(d, "the default output device changed");
         open_in_background(d);
+    } else if (!d.detached && d.cfg.auto_mode && d.cfg.mode == DS_OUT_STEREO &&
+               !d.opening && now >= d.retry_at && d.passthrough_failures >= 3 && d.passthrough_failures < 8) {
+        // Back off (5, 10, 20, 40, 80 s), then stop: a TV that always refuses must not have its stereo disturbed.
+        d.retry_at = now + std::chrono::seconds(5 << (d.passthrough_failures - 3));
+        open_in_background(d, 0, true);
     } else if (d.detached && !d.opening && now >= d.retry_at) {
         d.retry_at = now + std::chrono::seconds(1);
         open_in_background(d);

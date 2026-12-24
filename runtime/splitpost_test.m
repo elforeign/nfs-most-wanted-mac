@@ -221,6 +221,8 @@ void texdump(uint32_t h,id<MTLTexture>t){(void)h;(void)t;}
 id<MTLBlitCommandEncoder> gpt_blit(id<MTLCommandBuffer>c,const char*s,...){(void)c;(void)s;return(id)[TBlit new];}
 
 void render_mw_lamp_pools_prewarm(void) {}
+id rt_render_list_new_compact(void) { abort(); }
+void rt_render_list_choice(id a,id b,id<MTLRenderCommandEncoder> e) { (void)a;(void)b;(void)e;abort(); }
 void rt_discard_resolved_samples(id<MTLCommandBuffer> cb, id<MTLTexture> samples) {
     (void)cb; (void)samples;
 }

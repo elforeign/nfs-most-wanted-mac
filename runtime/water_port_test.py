@@ -1,4 +1,8 @@
-"""Authored water (NFS_WATER=port) production proof, bare (no console or PC assets).
+"""Water production proof, bare (no console or PC assets).
+
+The console normal upload on a 256x256 checker returned 1 level before the fix (exit 31).
+It now returns 9, with a 127 or 128 average in the last texel. The disabled control returns 1.
+For a translated plane, the depth row gives 120 m in view space and -0.5 with the old projection.
 
 The production patch and wave kernel (runtime/water_port.m) on translator-shaped world shaders, a checker reflection,
 a 16 m plane, sun off: the generated maps displace 15,874/16,384 pixels from the flat-normal control (>0); suppressed
@@ -8,6 +12,7 @@ pixels (0 with the height rule removed). Also: generator numbers (significant he
 exact 128 m tiling, animation in simulation time, shaders without the anchors keep PC (NULL), the menu row's
 availability without console files and the provider decided without game state.
 
+Without console files the material dispatch produces 2/2 shaders, 0/2 when bypassed.
 Default provider (production water_provider_get compiled with a stubbed roots_x360_has): no console files + switch unset
 -> port; console files + unset -> console; =pc -> console path (PC water); =port -> port. The old default (unset ->
 console) returns console for the first case and fails it; the production rule passes all of them.
@@ -84,7 +89,33 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "sm_translate.h"
+static int roots_x360_has(const char *feature) { (void)feature; return 0; }
+#include "water_dispatch.inc"
 static id<MTLDevice> mtl;
+static id<MTLCommandQueue> queue;
+static id<MTLTexture> water_normal_texture;
+WATER_OPTION
+static int check_depth(int legacy) {
+    struct { float world[4][4]; } mat_water_draw = {.world={{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,20,0,1}}};
+    float platform[32] = {0}, out[32][4] = {{0}};
+    platform[6] = 1; platform[14] = 100;     // camera looks along world Y
+    platform[26] = 1; platform[30] = -0.5f; // perspective projection
+    uint32_t v = 0;
+#define F32(offset) platform[(offset)/4]
+    WATER_MATRICES
+#undef F32
+    printf("sea depth=%g\n", out[14][3]);
+    return out[14][3] == (legacy ? -0.5f : 120.f);
+}
+static const uint8_t *mat_water_normal(uint32_t *w, uint32_t *h) {
+    static uint8_t pixels[256 * 256 * 4];
+    *w = *h = 256;
+    for (int i = 0; i < 256 * 256; ++i)
+        memset(pixels + 4*i, (i ^ (i >> 8)) & 1 ? 255 : 0, 4);
+    return pixels;
+}
+UPLOAD_NORMAL
 static id<MTLRenderPipelineState> pipeline(const char *vs, const char *ps) {
     NSError *e = nil;
     id<MTLLibrary> v = [mtl newLibraryWithSource:@(vs) options:nil error:&e];
@@ -145,8 +176,11 @@ static unsigned differ(const float *a, const float *b) {
 }
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc < 2) return 2;
-    const char *vs = VERTEX, *ps = PIXEL;
-    char *pv = water_port_shader(vs, 1), *pp = water_port_shader(ps, 0);
+    const char *vs = @VERTEX@, *ps = @PIXEL@;
+    unsetenv("NFS_WATER");
+    SmResult vertex = {.msl = (char *)vs}, pixel = {.msl = (char *)ps};
+    char *pv = mat_water_shader(&vertex, SM_VERTEX, 0, 0);
+    char *pp = mat_water_shader(&pixel, SM_PIXEL, 0, 0);
     if (!pv || !pp) return 19;
     // A shader without the anchors (old translation, or another effect) keeps the PC draw.
     char *bare = strdup(ps); *strstr(bare, "r0, t2\n") = 'q';
@@ -156,6 +190,21 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (k[21][0] != 2.5f || k[22][2] != 0.7f) return 21;
     if (strcmp(argv[1], "gpu")) { puts("patch anchors ok"); return 0; }
     mtl = MTLCreateSystemDefaultDevice(); if (!mtl) { puts("SKIP: no Metal device"); return 3; }
+    queue = [mtl newCommandQueue];
+    int legacy = !strcmp(argv[1], "legacy");
+    if (legacy) setenv("NFS_WATER_FIX", "0", 1);
+    else unsetenv("NFS_WATER_FIX");
+    if (!check_depth(legacy)) return 34;
+    id<MTLTexture> normal = water_normal_upload();
+    printf("water levels=%lu\n", (unsigned long)normal.mipmapLevelCount);
+    if (legacy) return normal.mipmapLevelCount == 1 ? 0 : 33;
+    if (normal.mipmapLevelCount != 9 || normal != water_normal_upload()) return 31;
+    id<MTLCommandBuffer> fence = [queue commandBuffer];
+    [fence commit]; [fence waitUntilCompleted];
+    uint8_t avg[4];
+    [normal getBytes:avg bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:8];
+    printf("water 1x1=%u\n", avg[0]);
+    if (avg[0] < 127 || avg[0] > 128) return 32;
     id<MTLRenderPipelineState> waves = pipeline(pv, pp);
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:128 height:128 mipmapped:NO];
     d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageRenderTarget;
@@ -243,17 +292,33 @@ def main():
     with tempfile.TemporaryDirectory(prefix='water-port-') as directory:
         tmp = Path(directory)
         (tmp / 'gen').mkdir()
+        # Compile through the authored return. No console shader bodies are present.
+        start = material.index('char *mat_water_shader(')
+        end = material.index('    if (!X360_SHADER_BODIES)', start)
+        (tmp / 'water_dispatch.inc').write_text(
+            'static int water_provider;\nstatic int water_provider_get(void) {' + provider + '\n}\n'
+            + material[start:end] + '    return NULL;\n}\n')
 
         def build(header, name):
             (tmp / 'gen/port_water.inc').write_text(header)
-            (tmp / 'h.m').write_text(HARNESS.replace('VERTEX', json.dumps(VERTEX)).replace('PIXEL', json.dumps(PIXEL)))
+            render = (RT / 'render.m').read_text()
+            start = render.index('static id<MTLTexture> water_normal_upload(void)')
+            upload = render[start:render.index('\n}', start) + 2]
+            start = material.index('int mat_water_legacy(void)')
+            option = material[start:material.index('\n}', start) + 2]
+            start = material.index('if (mat_water_legacy()', material.index('int mat_water_constants('))
+            matrices = material[start:material.index('if (water_provider_get()', start)]
+            (tmp / 'h.m').write_text(HARNESS.replace('@VERTEX@', json.dumps(VERTEX)).replace('@PIXEL@', json.dumps(PIXEL))
+                                     .replace('WATER_OPTION', option).replace('WATER_MATRICES', matrices)
+                                     .replace('UPLOAD_NORMAL', upload))
             # A copy beside the test's gen/: an include resolves next to the including file first.
             (tmp / 'water_port.m').write_text((RT / 'water_port.m').read_text())
-            run(['clang', '-O1', '-fobjc-arc', '-Wall', '-Wextra', '-I', tmp, '-I', RT, tmp / 'h.m', tmp / 'water_port.m',
+            run(['clang', '-O1', '-fobjc-arc', '-Wall', '-Wextra', '-I', tmp, '-I', RT, '-I', ROOT / 'host/shaders', tmp / 'h.m', tmp / 'water_port.m',
                  '-framework', 'Foundation', '-framework', 'Metal', '-o', tmp / name])
             return tmp / name
         good = build(head, 'good')
         print(run([good, 'cpu']))
+        print(run([good, 'legacy']))
         animated = run([good, 'gpu', tmp / 'waves.raw'])
         # The flat-normal control and the broken run: suppressed generation, every band amplitude 0.
         zero = re.sub(r'float4\(([^,]+), ([^,]+), [^,]+, ', r'float4(\1, \2, 0.0f, ', head)

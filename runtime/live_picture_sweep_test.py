@@ -219,7 +219,7 @@ def main():
         assert not sweep.picture(base / 'simshot_018.00.png', image)[0]
         image.write_bytes(b'broken PNG')
         assert not sweep.picture(base / 'simshot_018.00.png', image)[0]
-        for changed, expected in ((3, True), (4, False)):
+        for changed, expected in ((1, True), (2, False)):  # of 100 blocks; the chase limit is 1.5 %
             pixels = np.full((80, 80, 3), 100, dtype=np.uint8)
             pixels[:8, :changed*8] = 113
             Image.fromarray(pixels).save(image)

@@ -10,7 +10,7 @@ F10 1917/4; pause 1913/6; opening 1917/4; scale 1917/6; old fonts 2637/6;
 old step 1917/6; modified release 1917/1; wheel 1917/2; page/repeat 1917/4.
 31 controls rejected; replay key/pad/focus/disconnect: 1917 checks, 8/5/4/2 failures. Large panel 1960x1280; body 10, step 14; 28 lines
 versus 14 in each previous layout, for both Guide and What to test.
-Streaming input adds 10 checks: good 1921/0; repeat/editor-pad/close faults have 6/1/1 failures (1921 checks).
+Streaming input: good 1969/0, original Circle handling 1969/2. Repeat/editor-pad/Circle/close faults have 6/7/2/3 failures.
 4K composition: good 1961/0; old cap 1961/10, unclipped 1961/5, ignored End 1961/10.
 Each control changes code in a scratch copy; a nonzero test exit is required.
 """
@@ -49,7 +49,7 @@ MUTATIONS = {
     'f10': ('portmenu.m', 'if (!o) guide_close();', 'if (0) guide_close();'),
     'pause': ('portmenu.m', 'return is_open && portmenu_racing();', 'return 0;'),
     'opening': ('portmenu.m', 'if (trig) { last_phys = phys; return ~0u; }', 'if (trig && 0) { last_phys = phys; return ~0u; }'),
-    'scale': ('guide.m', 'return active ? 2 : 1;', 'return 1;'),
+    'scale': ('guide.m', 'return active ? 2 : 4;', 'return 1;'),
     'end': ('portmenu.m', 'case 0x23: guide_command(GUIDE_END); break;', 'case 0x23: break;'),
     'old_fonts': ('guide.m', 'NSDictionary *normal=attributes(heading==1 ? 14 : heading==2 ? 12 : 10', 'NSDictionary *normal=attributes(heading==1 ? 28 : heading==2 ? 24 : 20'),
     'old_step': ('guide.m', 'fmax(14,ceil(ascent+descent+2))', 'fmax(28,ceil(ascent+descent+4))'),
@@ -100,7 +100,7 @@ def build_and_run(base, name, mutation=None):
     checks, failures = map(int, counts.groups())
     print(f'{name}: {checks} checks, {failures} failures')
     PROOF.append(f'{name}: {checks} checks, {failures} failures')
-    raster = [line for line in result.stdout.splitlines() if line.startswith('guide 4K ')]
+    raster = [line for line in result.stdout.splitlines() if line.startswith(('guide 4K ', 'F10 '))]
     if name in {'good', 'scale', 'clip', 'end'}:
         for line in raster:
             print(line)
@@ -122,7 +122,8 @@ def main():
             build_and_run(base, name, mutation)
         for name,mutation in [
             ('stream-repeat',('portmenu.m','(!repeat && !was_down)','((void)was_down, !repeat)')),
-            ('stream-editor-pad',('portmenu.m','if(stream_key_editing()) { last_phys=phys; hold_after_close=phys; return ~0u; }','if(0) { last_phys=phys; hold_after_close=phys; return ~0u; }')),
+            ('stream-editor-pad',('portmenu.m','if (stream_key_editing()) {','if (0) {')),
+            ('stream-circle',('portmenu.m','if (phys & ~last_phys & B_CIRCLE) stream_key_close();','(void)phys;')),
             ('stream-close',('portmenu.m','if (!o) stream_key_close();','(void)o;')),
             ('replay-key',('portmenu.m','if(replaySave) replay_save_action(0);','if(0 && replaySave) replay_save_action(0);')),
             ('replay-pad',('portmenu.m','if(replayPad.save) replay_save_action(0);','if(0 && replayPad.save) replay_save_action(0);')),

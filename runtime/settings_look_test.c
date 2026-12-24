@@ -467,13 +467,43 @@ int main(int argc,char **argv) {
         CHECK(!s->hidden && (!s->locked || !strcmp(argv[2],"locked")));
     }
     if(failures) { printf("missing/invalid rows=%d\n",failures); return 1; }
-    CHECK(settings_count()==33);
+    CHECK(settings_count()==35);
     Setting *preset=settings_find("graphics.look_preset");
     CHECK(preset && preset->nchoices==3 && preset->derived && preset->own_pref && !*preset->pref);
     CHECK(settings_look_apply(PRESET_X360)==-1);
     CHECK(!getenv("NFS_SIMHZ") && !getenv("NFS_CARBON_SURROUND"));
     const char *op=argv[2];
-    if(!strcmp(op,"controllers_save") || !strcmp(op,"controllers_load")) {
+    if(!strcmp(op,"water_default")) {
+        Setting *water=settings_find("graphics.carbon_water");
+        CHECK(water && water->def==1 && settings_get(water->id)==1);
+        CHECK(port_daynight_selector()==1);
+        CHECK(carbon_water_enabled()==1);
+        if(water) {
+            change(water,-1);
+            CHECK(settings_get(water->id)==0 && carbon_water_enabled()==0);
+            change(water,1);
+            CHECK(settings_get(water->id)==1 && carbon_water_enabled()==1);
+            settings_look_apply(PRESET_PC);
+            CHECK(settings_get(water->id)==0 && carbon_water_enabled()==0);
+            settings_look_apply(PRESET_PORT);
+            CHECK(settings_get(water->id)==1 && carbon_water_enabled()==1);
+        }
+        printf("water default, F10 and preset: %d failures\n", failures);
+    } else if(!strcmp(op,"water_save") || !strcmp(op,"water_load")) {
+        Setting *water=settings_find("graphics.carbon_water");
+        int value=atoi(argv[3]);
+        CHECK(water && water->category==SET_PICTURE && !water->restart && water->live_env && water->def==1);
+        CHECK(water && water->env && !strcmp(water->env,"NFS_CARBON_WATER"));
+        if(water && !strcmp(op,"water_save")) {
+            int boot=water->boot_value;
+            if (value != settings_get(water->id)) change(water,value ? 1 : -1);
+            CHECK(water->boot_value==boot);
+        }
+        if(water) CHECK(settings_get(water->id)==value);
+        CHECK(carbon_water_enabled()==value);
+        const char *pick=getenv("NFS_CARBON_WATER");
+        CHECK(value ? !pick : pick && !strcmp(pick,"off"));
+    } else if(!strcmp(op,"controllers_save") || !strcmp(op,"controllers_load")) {
         Setting *pads=settings_find("controls.pads");
         int value=atoi(argv[3]);
         CHECK(pads && pads->restart && pads->nchoices==2 && pads->def==0);
@@ -501,6 +531,7 @@ int main(int argc,char **argv) {
         settings_set(settings_find("graphics.carbon_ao"),1);
         settings_find("graphics.daynight")->boot_value=0;
         settings_find("graphics.carbon_lamplight")->boot_value=0;   // a restart row since the lamp rows joined the preset
+        settings_find("graphics.carbon_daylight")->boot_value=0;
         settings_set(settings_find("graphics.look_preset"),1);
         CHECK(!strcmp(port_status,"Look applied."));
         settings_set(settings_find("graphics.daynight"),1);
@@ -511,6 +542,7 @@ int main(int argc,char **argv) {
         CHECK(selected(2)==0 && selected(6)==0 && selected(7)==12);
         settings_find("graphics.daynight")->boot_value=1;
         settings_find("graphics.carbon_lamplight")->boot_value=1;
+        settings_find("graphics.carbon_daylight")->boot_value=1;
         settings_set(settings_find("graphics.look_preset"),0);
         CHECK(!strcmp(port_status,"Look applied."));
     } else if(!strcmp(op,"defaults")) {

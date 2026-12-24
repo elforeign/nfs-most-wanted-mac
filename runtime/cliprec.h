@@ -25,6 +25,7 @@ void replay_status(char *buf, int size);
 void replay_save_status(char *buf, int size);
 // Headroom belongs to the captured frame, sampled before asynchronous presentation.
 #ifdef __OBJC__
+int cliprec_active(void);
 void cliprec_present(id<MTLCommandBuffer> __unsafe_unretained cb, id<MTLTexture> __unsafe_unretained src, id<CAMetalDrawable> __unsafe_unretained drawable, float headroom);
 #endif
 #ifdef __cplusplus

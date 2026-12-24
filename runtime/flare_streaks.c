@@ -266,6 +266,10 @@ static void split_streak_head(float *corner, float *uv, uint32_t *colour, float 
 
 // From the Render 006BE750 hook (daynight_sky.c), before the polygon is submitted.
 void flare_streaks_poly(Cpu *c) {
+    if (M32(c->esp) == RENDER_RET && M32(c->ebp + 4) == 0x0074323Au && !M32(c->ebp + 0x1c)) {
+        extern void daynight_head_poly(Cpu *);
+        daynight_head_poly(c);
+    }
     if (enabled < 0) {
         enabled = streaks_env(); daynight = on_env("NFS_DAYNIGHT");
         soft_head = on_env("NFS_FLARE_SOFT_HEAD");

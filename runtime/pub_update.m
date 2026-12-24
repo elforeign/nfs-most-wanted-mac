@@ -580,13 +580,13 @@ static void log_press(int unused) {
     if (pu_job) [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:[pu_job stringByAppendingPathComponent:@"helper.log"]]];
 }
 static void update_text(char *buf, int n);
-static Setting s_update = {.id="online.check_updates", .category=SET_DISPLAY, .order=61, .label="Check for updates", .type=SET_ACTION,
+static Setting s_update = {.id="online.check_updates", .category=SET_DIAGNOSTICS, .order=11, .label="Check for updates", .type=SET_ACTION,
     .help="Asks GitHub only when pressed. Update now prepares an update for the next launch.", .apply=update_press, .value_text=update_text};
-static Setting s_cancel = {.id="online.cancel_update", .category=SET_DISPLAY, .order=62, .label="Cancel update", .type=SET_ACTION,
+static Setting s_cancel = {.id="online.cancel_update", .category=SET_DIAGNOSTICS, .order=12, .label="Cancel update", .type=SET_ACTION,
     .help="Cancel download, preparation, or a ready update before the next launch.", .apply=cancel_press};
-static Setting s_retry = {.id="online.retry_update", .category=SET_DISPLAY, .order=63, .label="Retry update", .type=SET_ACTION,
+static Setting s_retry = {.id="online.retry_update", .category=SET_DIAGNOSTICS, .order=13, .label="Retry update", .type=SET_ACTION,
     .help="Start a fresh attempt after a failure or cancellation.", .apply=retry_press};
-static Setting s_log = {.id="online.update_log", .category=SET_DISPLAY, .order=64, .label="Open log", .type=SET_ACTION,
+static Setting s_log = {.id="online.update_log", .category=SET_TESTING, .order=120, .label="Open log", .type=SET_ACTION,
     .help="Open the local update log for details and corrective steps.", .apply=log_press};
 static void update_text(char *buf, int n) {
     if (roots_exported()) {
@@ -597,9 +597,23 @@ static void update_text(char *buf, int n) {
         return;
     }
     PULoad(); pu_status(buf, n); pu_status(pu_help, sizeof pu_help); s_update.help = pu_help;
+#if NFS_GAME == NFS_GAME_MW
+    // Keep variable-length server and installer messages in the readout.
+    s_update.help = "Check for updates here. For download or preparation errors, see Testing tools > Open log.";
+    int retry = pu_state == PU_UPDATE_FAILED || pu_state == PU_CANCELLED || pu_state == PU_FAILED;
+    s_retry.hidden = !retry;
+    s_cancel.hidden = !(pu_busy() || pu_state == PU_READY) || pu_state == PU_CANCELLING;
+    s_update.type = retry ? SET_INFO : SET_ACTION;
+    s_update.label = pu_state == PU_NEWER ? "Update now" : retry || pu_busy() || pu_state == PU_READY ? "Update status" : "Check for updates";
+#else
     s_update.label = pu_state == PU_NEWER ? "Update now" : (pu_state == PU_UPDATE_FAILED || pu_state == PU_CANCELLED) ? "Retry update" : (pu_busy() || pu_state == PU_READY) ? "Update status" : "Check for updates";
+#endif
 }
 __attribute__((constructor)) static void pub_update_register(void) {
+#if NFS_GAME == NFS_GAME_PRIVATE
+    s_update.category = s_cancel.category = s_retry.category = s_log.category = SET_DISPLAY;
+    s_update.order = 61; s_cancel.order = 62; s_retry.order = 63; s_log.order = 64;
+#endif
 #if NFS_GAME == NFS_GAME_PRIVATE && !defined(NFS_PUBLIC)
     return;  // a private Carbon build has no update rows, like Most Wanted's (build.sh: NFS_PUBLIC=1 only)
 #endif

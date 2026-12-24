@@ -80,6 +80,9 @@ char *mat_soft_smoke_late_shader(const uint32_t *tokens, uint32_t n, const SmRes
 // vsc = the device's vertex shader float constants.
 unsigned mat_constants(int id, const float (*vsc)[4], MatConsts *out);
 // An extra texture the replacement samples (MAT_TEX_*, 0 = none): render.m binds it at fragment texture(MAT_TEX_SLOT).
+enum { ROAD_GLINT_TEX_SLOT = 13 };           // road_glint.h
+int mat_road_glint(int id);
+void mat_road_glint_constants(float k[][4]);
 enum { MAT_TEX_SLOT = 15, MAT_TEX_RIPPLES = 1, MAT_TEX_CARNM = 2 };
 int mat_flake_volume_ok(void);    // 2: generated flake-only volume; 1: console volume; 0: absent.
 uint32_t mat_carnm_texture(void);   // MAT_TEX_CARNM: this car draw's tangent-space normal map (a guest D3D texture), 0 = none
@@ -135,6 +138,7 @@ typedef struct MatWaterDraw { uint32_t mesh, view; float world[4][4]; } MatWater
 extern MatWaterDraw mat_water_draw;
 void materials_set_water(int x360);
 int mat_water_enabled(void);
+int mat_water_legacy(void);
 int mat_water_port(void);         // NFS_WATER=port: the authored provider (water_port.m), fixed for the run
 char *mat_water_shader(const SmResult *pc, int stage, uint16_t input_int, uint16_t input_uint);
 int mat_water_constants(const SmResult *pcvs, const float (*vsc)[4], float out[32][4]);

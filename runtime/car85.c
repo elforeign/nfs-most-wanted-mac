@@ -577,7 +577,7 @@ static int on(void) {
             ++nadditions;
 #else
             if (car->wheel_fit[0]) load_wheel_fit(a,car->wheel_fit);
-            if (a->render_fit) load_collision(a,NULL);
+            load_collision(a,NULL);
             if (car->physics[0]) load_physics(a,car->physics);
             if (car->solid_map[0]) load_solid_map(a,car->solid_map);
             if (car->paint[0]) load_default_paint(a,car->paint);
@@ -651,7 +651,7 @@ static int on(void) {
             for (unsigned i = 0; i < nadditions; ++i)
                 if (!strcmp(a->name, additions[i].name)) fail("duplicate manifest folder");
             load_wheel_fit(a,NULL);
-            if (a->render_fit) load_collision(a,NULL);
+            load_collision(a,NULL);
             load_physics(a,NULL);
 #if !defined(NFS_PUBLIC) || !NFS_PUBLIC
             if (car_performance_enabled()) {
@@ -1010,9 +1010,10 @@ static void register_logos(Cpu *c) {
 // queue the retail Lua-bound JumpToCarLot transition (00605250 -> EQuitToFE,
 // context 5, Car_Select.fng). The ordinary lot builds its own stock filter.
 static void car_lot_probe(Cpu *c, uint32_t row) {
-    static int queued;
-    if (queued || !diag_on || !scratch_profile() || !on() || !manifest_mode ||
-        !getenv("NFS_TEST_ADDCARS_CARLOT")) return;
+    static int queued, requested = -1;
+    if (queued || !diag_on) return;
+    if (requested < 0) requested = getenv("NFS_TEST_ADDCARS_CARLOT") != NULL;
+    if (!requested || !scratch_profile() || !on() || !manifest_mode) return;
     uint32_t db = M32(0x0091CF90u);
     if (!db || M32(0x00925E90u) != 6 || !(M32(db + 0x12C) & 1)) return;
     if (!row) {
@@ -1251,10 +1252,93 @@ void f_00755800(Cpu *c) {
     if (!nadditions && !traffic_active) { f_00755800_orig(c); return; }
     model_00755800(c);
 }
+// 0074DF10 builds a list of eLightFlare nodes owned by CarRenderInfo.
+// Brake flares retain the pair rule. Headlights project independently by
+// hash, so even a car with just one authored side needs the other key.
+static void added_lamp_flares(Cpu *c, uint32_t info, const char *name, int head) {
+    const char *setting = head ? getenv("NFS_ADDED_HEAD_FLARES") : getenv("NFS_ADDED_TAIL_FLARES");
+    if (setting && (!strcmp(setting,"0") || !strcasecmp(setting,"off"))) return;
+    static const uint32_t hashes[][2] = {{0x31a66786u,0xbf700a79u},{0x9db90133u,0xd09091c6u}};
+    const uint32_t *lamp = hashes[head];
+    uint32_t list = info + 0x104;
+    unsigned missing = 3;
+    for (uint32_t p = M32(list); p && p != list; p = M32(p)) {
+        if (M32(p+8) == lamp[0]) missing &= ~1u;
+        if (M32(p+8) == lamp[1]) missing &= ~2u;
+    }
+    if (head && !missing) return;
+    unsigned lod = M32(info+0x1628);
+    if (lod > 4 || !M32(info+0x88) || !M32(list+4)) return;
+    // The retractable covers are welded into KIT00_BODY by conversion.
+    // Their LOD A front faces come from the two bumper insert bounds.
+    int covers = head && !strcmp(name,"CORVETTE67");
+    uint32_t keys[2] = {0};
+    for (int i = 0; i < 2; ++i) {
+        if (head && !(missing & (1u << i))) continue;
+        char label[96];
+        if (covers) snprintf(label,sizeof label,"NFSAD_%s_KIT00_BODY_%c",name,'A'+lod);
+        else snprintf(label,sizeof label,"NFSAD_%s_KIT00_%s_%s_%c",name,i ? "RIGHT" : "LEFT",
+                      head ? "HEADLIGHT" : "BRAKELIGHT",'A'+lod);
+        keys[i] = parts_hash(label);
+    }
+    for (unsigned part = 0; part < 0x4c; ++part) {
+        uint32_t model = M32(info+0xb84+20*part+4*lod) & ~3u;
+        uint32_t solid = model ? M32(model+12) : 0;
+        if (!solid) continue;
+        uint32_t hash = M32(solid+16);
+        if (!hash) continue;
+        for (unsigned side = 0; side < 2; ++side) {
+            if (hash != keys[side]) continue;
+            keys[side] = 0;
+            float x = covers ? 2.174f : MF32(solid+(head ? 48 : 32));
+            float y = covers ? (side ? -.470f : .470f) : (MF32(solid+36)+MF32(solid+52))*.5f;
+            float z = covers ? .410f : (MF32(solid+40)+MF32(solid+56))*.5f;
+            if (!(isfinite(x) && isfinite(y) && isfinite(z) && (head ? x > 0 : x < 0))) continue;
+            if (!head && missing != 3) {
+                // A hash can cover both sides. Match by physical Y, including
+                // the single full-width Challenger lens. Keep distinct bulbs.
+                for (uint32_t p = M32(list); p && p != list; p = M32(p)) {
+                    if (M32(p+8) != lamp[0] && M32(p+8) != lamp[1]) continue;
+                    float py = MF32(p+20);
+                    if (MF32(solid+36) >= 0 && py < 0) continue;
+                    if (MF32(solid+52) <= 0 && py >= 0) continue;
+                    if (MF32(p+16) <= x + .03f && MF32(p+32) < 0) continue;
+                    MF32(p+16) = x;
+                    MF32(p+24) = z;
+                    if (!(MF32(p+32) < 0)) {
+                        MF32(p+32) = -1;
+                        MF32(p+36) = MF32(p+40) = 0;
+                    }
+                }
+                continue;
+            }
+            // Same allocator, type and intrusive list as 0074DFF8.
+            Cpu saved = *c;
+            c->ecx = 0x925b30;
+            uint32_t p = call_guest(c,0x005d29d0,2,(uint32_t[]){0x30,0});
+            *c = saved;
+            if (!p) return;
+            memset(G+p,0,0x30);
+            M32(p+8) = lamp[side];
+            MF32(p+16) = x; MF32(p+20) = y; MF32(p+24) = z;
+            MF32(p+32) = head ? 1 : -1;
+            M8(p+44) = head ? 0 : 1; M8(p+45) = 4;
+            uint32_t tail = M32(list+4);
+            M32(p) = list; M32(p+4) = tail; M32(tail) = p; M32(list+4) = p;
+            if (diag_on) diag_event("added %s flare %s side=%u xyz=%.3f %.3f %.3f",head ? "head" : "tail",name,side,x,y,z);
+        }
+    }
+}
 static __attribute__((noinline)) void model_0075F5D0(Cpu *c) {
     Addition *saved=model_namespace;
     model_namespace=solid_context(M32(c->esp+4));
+    uint32_t info = c->ecx;
+    Addition *a = model_namespace;
     f_0075F5D0_orig(c); model_namespace=saved;
+    if (a && a != &traffic_addition) {
+        added_lamp_flares(c,info,a->name,0);
+        added_lamp_flares(c,info,a->name,1);
+    }
 }
 void f_0075F5D0(Cpu *c) {
     if (temporal_state_requested) temporal_car_construct(c->ecx);
@@ -1809,8 +1893,12 @@ void car85_vault_loaded(Cpu *c, uint32_t vault) {
 static const char *reconcile_stock(uint32_t db, unsigned *inserted);
 
 static void proof_menu(uint32_t db) {
-    const char *requested = getenv("NFS_TEST_ADDCARS_PROOF");
-    if (!requested || strcmp(requested, "1")) return;
+    static int requested = -1;
+    if (requested < 0) {
+        const char *value = getenv("NFS_TEST_ADDCARS_PROOF");
+        requested = value && !strcmp(value, "1");
+    }
+    if (!requested) return;
     if (!manifest_mode || catalog_mode || !diag_on || !scratch_profile())
         fail("proof menu requires a guarded TEST manifest");
     // Hide ordinary native stock rows during a scratch capture sequence.

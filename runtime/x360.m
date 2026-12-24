@@ -9,16 +9,16 @@
 // the view becomes identity and the projection the X360 LiSPSM fit (x360_shadow_fit.cpp) over the player's frustum, so
 // the view-projection the casters and receivers use is X360's. The light direction is the one the PC fit uses:
 // *TimeOfDayPointer + 0x180, pointing towards the sun (the PC puts its light at centre + k * that).
-// The rest of the X360 shadow path (plan S3, S4, §1.4, item 9), on with NFS_SHADOW_FIT=x360 (default), each overridable:
+// The rest of the X360 shadow path (plan S3, S4, §1.4, item 9), on with NFS_SHADOW_FIT=x360 (default):
 // - map size (NFS_SHADOW_SIZE, X360 X360E_SHADOW_SIZE, PC 1024): GetShadowWidth/Height (006C86B0/C0) and the colour and depth
 //   textures FUN_006c8770 creates. Every user of the size (RT table viewport, SHADOWMAPSCALE = 1/size, the car
 //   shadow's texel centre at 006D6BE2) asks GetShadowWidth/Height.
 // - texel centre (always): the bias matrix FUN_006e44c0 multiplies into view 15's projection (D3DXMatrixMultiply
 //   at 006E5428) has 0.5 + 0.5/1024 compiled in (006E53FC/006E5407); it becomes 0.5 + 0.5/size. D3D9 pixel centres
 //   are emulated (sm_translate pos_fixup), so the D3D9 half-texel term is right for the actual size.
-// - white border (NFS_SHADOW_BORDER=white|clamp): receivers sample the depth map with CLAMP; X360 uses BORDER with
+// - white border: receivers sample the depth map with CLAMP; X360 uses BORDER with
 //   a white border, so outside the map is lit. render.m forces it on every compare (shadow-map) sampler.
-// - caster cull (NFS_SHADOW_CULL=front|none): FUN_006c68b0 sets the effect's cull mode from the pass mode
+// - caster cull: FUN_006c68b0 sets the effect's cull mode from the pass mode
 //   008FAE6C: 1 (shadow pass) gives D3DCULL_NONE, 2 (normal) CW, 3 (mirrored) CCW, the X360 caster rule
 //   (eEffect_SetMaterialTextures: front faces culled, double-sided materials stay NONE). So in the shadow pass
 //   (00982B38 = 1) the function runs with mode 3. FUN_006c6d10 skips the material setup when a draw repeats the last
@@ -72,9 +72,7 @@ static void shadow_options(void) {
     shadow_size = fit == 2 ? X360E_SHADOW_SIZE : 1024;
     if ((e = getenv("NFS_SHADOW_SIZE")) && atoi(e) >= 256 && atoi(e) <= 4096) shadow_size = atoi(e);
     shadow_border = fit == 2;
-    if ((e = getenv("NFS_SHADOW_BORDER"))) shadow_border = !strcmp(e, "white");
     shadow_cull_front = fit == 2;
-    if ((e = getenv("NFS_SHADOW_CULL"))) shadow_cull_front = !strcmp(e, "front");
     if (diag_on) diag_event("x360: shadow fit %s, map %dx%d, border %s, caster cull %s", fit == 2 ? "x360" : fit ? "x360range" : "pc",
                             shadow_size, shadow_size, shadow_border ? "white" : "clamp", shadow_cull_front ? "front" : "none");
 }
@@ -97,7 +95,7 @@ void f_006C86C0(Cpu *c) { shadow_options(); c->eax = (uint32_t)shadow_size; c->e
 static int creating_shadow_maps;
 void f_006C8770_orig(Cpu *c);
 void f_006C8770(Cpu *c) {                // creates the shadow colour target and depth texture (1024 compiled in)
-    if (pending_fit >= 0) fit = -1;      // refresh the preset at recreation, retaining explicit size/border/cull overrides
+    if (pending_fit >= 0) fit = -1;      // refresh the preset at recreation, retaining the explicit map size
     shadow_options();
     pending_fit = -1;
     if (!fit) {

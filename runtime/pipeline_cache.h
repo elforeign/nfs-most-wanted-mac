@@ -18,6 +18,7 @@ void pipeline_history_open(const char *dir);
 // Queue prewarm during device creation after shader publication. MW waits for
                                                                                   
 void pipeline_prewarm(dispatch_queue_t __strong queues[4], NSUInteger scene_samples);
+void pipeline_wait_for_aa(NSUInteger samples);
 int pipeline_catalogue_ready(void);  // MW race-load boundary
 void pipeline_frame_stats(unsigned long long *count, unsigned long long *ns);
 void pipeline_loading_done(void);

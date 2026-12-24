@@ -3,7 +3,8 @@
 // The game's variable is a plain int here (the real one is guest memory at 0x00901808). Checks: (1) the row shows the game's value
 // whichever way it changed (Video options -> row, row -> game variable), (2) a row change asks for the device Reset and stores the level
 // in the registry once, an unchanged choice does neither, (3) the row is in Picture, (4) AA still writes its own value only to the registry, with a My picks snapshot in app.txt.
-// Result: PASS, 0 failures. Broken run (-DAA_TEST_BROKEN: the mock game ignores the row's apply, i.e. no sync from the row): FAIL, 5 failures.
+// Result: PASS, 0 failures. Original broken run (-DAA_TEST_BROKEN: the mock game ignores the row's apply): FAIL, 5 failures before the Default check.
+// Default from Off: level 2 (4x) before the fix, level 1 (2x) after, matching first_run_settings in d3d9.m.
 #include <stdio.h>
 #include <string.h>
 #include "settings.h"
@@ -51,6 +52,8 @@ int main(void) {
     CHECK(settings_set(aa, 0) && game_level == 0);
     CHECK(napp == 0);                                                               // no separate AA app.txt key
     CHECK(look_writes == 8 && strstr(picks, "graphics.antialiasing=off")); // two automatic My picks snapshots
+    settings_reset(aa);
+    CHECK(game_level == 1);
     printf("aa_setting_test: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures != 0;
 }

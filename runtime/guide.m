@@ -35,7 +35,7 @@ __attribute__((constructor)) static void register_guide(void) {
 }
 void guide_refresh(void) { testing_row.hidden = ![NSFileManager.defaultManager fileExistsAtPath:resource(1) ?: @""]; }
 int guide_active(void) { return active; }
-double guide_scale_cap(void) { return active ? 2 : 1; }   // a large panel; the text inside is half size
+double guide_scale_cap(void) { return active ? 2 : 4; }   // Keep the half-size guide layout. Settings fit up to a 4K window.
 void guide_close(void) { active=0; }
 
 static NSDictionary *attributes(double size, int bold) {
@@ -147,7 +147,7 @@ void guide_draw(CGContextRef ctx, double panel_height, CGRect viewport, int xbox
     }
     label(ctx,[NSString stringWithFormat:@"%d%%",maximum>0 ? (int)lround(100*offset/maximum) : 100],viewport.origin.x,panel_height-552,8);
     label(ctx,xbox ? @"D-pad / ↑↓ / wheel  scroll    LB RB / PgUp PgDn  page    B / Esc  Back    F10  close" :
-          @"D-pad / ↑↓ / wheel  scroll    L1 R1 / PgUp PgDn  page    ○ / Esc  Back    F10  close",viewport.origin.x,panel_height-602,8);
+          @"D-pad / ↑↓ / wheel  scroll    L1 R1 / PgUp PgDn  page    △ / Esc  Back    F10  close",viewport.origin.x,panel_height-602,8);
 }
 
 enum { CREATE=64, L3=256, R3=512 };

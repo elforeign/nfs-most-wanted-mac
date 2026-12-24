@@ -96,6 +96,8 @@ static int car_local_test(const char *material, const char *patched, int no_shad
             if(cb.status!=MTLCommandBufferStatusCompleted)return 1;
             [targets[fp] getBytes:fp?(void *)output[mutant]:(void *)bgra[mutant] bytesPerRow:1024*(fp?16:4) fromRegion:MTLRegionMake2D(0,0,1024,1) mipmapLevel:0];
         }
+        if(lamp==4 && !power && !nm && !roll)
+            fprintf(stderr,"street diffuse red=%.6f\n",output[1][512][0]-output[0][512][0]);
         if(lamp==5) {
             float centre=output[1][512][0]-output[0][512][0];
             float edge=output[1][10][0]-output[0][10][0];

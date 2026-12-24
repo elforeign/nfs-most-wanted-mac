@@ -709,13 +709,14 @@ static void stats_second(uint64_t frame, uint64_t now, uint32_t state) {
 // The main thread waiting for messages on purpose (an inactive window, user32.m wait_messages): no stall or hang
 // reports meanwhile, and frame times restart when the next frame comes.
 void diag_idle(int idle) {
-    if (idle == idle_now) return;
-    idle_now = idle;                     // always: report.m's hang watchdog runs in normal play too
-    if (diag_on) diag_event(idle ? "main thread idle: waiting for messages" : "main thread drawing again");
+    if (idle == __atomic_load_n(&idle_now, __ATOMIC_ACQUIRE)) return;
+    // Publish the new frame clock before a watchdog can see us awake.
     __atomic_store_n(&last_frame_ns, host_ticks(), __ATOMIC_RELEASE);
+    __atomic_store_n(&idle_now, idle, __ATOMIC_RELEASE);
+    if (diag_on) diag_event(idle ? "main thread idle: waiting for messages" : "main thread drawing again");
 }
-uint64_t diag_last_frame_ns(void) { return last_frame_ns; }
-int diag_is_idle(void) { return idle_now || __atomic_load_n(&exiting, __ATOMIC_ACQUIRE); }
+uint64_t diag_last_frame_ns(void) { return __atomic_load_n(&last_frame_ns, __ATOMIC_ACQUIRE); }
+int diag_is_idle(void) { return __atomic_load_n(&idle_now, __ATOMIC_ACQUIRE) || __atomic_load_n(&exiting, __ATOMIC_ACQUIRE); }
 
 // Scripted race characters (BOOT_DIAG, races): GManager::mObj (0x0091E00C) keeps the GCharacters that
 // GCharacter::Spawn (00601320) has asked for in a vector at +0x80..+0x84; ServicePendingCharacters (005FDD60) walks it
@@ -1861,6 +1862,8 @@ void diag_capture_end(void) {
     }
 }
 static uint64_t diag_capture_late(uint64_t *from) {
+    // The monitor's post-sample check alone can see a wake after sampling an idle gap.
+    if (diag_is_idle()) { *from = 0; return 0; }
     unsigned epoch = __atomic_load_n(&capture_epoch, __ATOMIC_ACQUIRE);
     uint64_t late = framelate_ns(&last_frame_ns, host_ticks, from);
     // A capture that began or ended during the sample invalidates it too.

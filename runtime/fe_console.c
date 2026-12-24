@@ -159,6 +159,8 @@ void f_00588860(Cpu *c);                                    // UIWidgetMenu::Add
 void f_0056CB20(Cpu *c);                                    // cSlider::InitValues
 void f_0056CD20(Cpu *c);                                    // cSlider::SetValue
 void f_00574BC0(Cpu *c);                                    // FESliderWidget::UpdateSlider
+void f_00524850(Cpu *c);                                    // FEngFindObject
+void f_00564BC0(Cpu *c);                                    // FEngSetCenterY
 void f_007696B0(Cpu *c);                                    // SetTimeOfDay(float)
 
 // Calls below the live guest frame, preserving its registers/x87 state and calling convention.
@@ -240,6 +242,10 @@ void f_005295F0(Cpu *c) {                                   // UIOptionsScreen::
     if (bright.screen == screen) bright.widget = 0;
     f_005295F0_orig(c);
     if (!pause || M8(screen + 0x154)) { mw_lighting_setup(c, screen); return; }
+    // Pause_PCDisplayOptions: move the instructions and both logos together.
+    // Absolute Y (54 -> 90) leaves room for row five on every Basic rebuild.
+    uint32_t calibration = tod_call(c, f_00524850, 0, 2, (uint32_t[]){M32(screen + 0x10), 0xAD6B204Fu});
+    if (calibration) tod_call(c, f_00564BC0, 0, 2, (uint32_t[]){calibration, 0x42B40000u});
     if (tod.screen != screen) {
         brightness_add(c, screen);
         mw_lighting_setup(c, screen);

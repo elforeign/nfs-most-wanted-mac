@@ -1,6 +1,7 @@
 /* Compile the production ripple + shelter patch and render the roof fixture.
- * Fixed 0/24 channel failures; inverted compare 15/24 FAIL. The paired Python
- * driver runs both. Film dry/wet: fixed 0/48; film omitted 18/48 FAIL.
+ * Rain and dry each pass 24/24 channels. Original mask and gain failed
+ * 12/24 in rain. The inverted comparison fails 18/24.
+ * Water film passes 48/48. Omitting its patch fails 18/48.
  * No game process, installed assets or window.
  */
 #define main rain_cover_cpu_main
@@ -91,16 +92,18 @@ static int gpu(const char *vertex,const char *pixel,int film) {
     SmConstant wvp={.name="WorldViewProj",.set=2,.count=4,.reg=0};
     SmResult reflection_info={.constants=&wvp,.n_constants=1};
     const float points[][3]={{3,3,5},{30,30,5},{0,0,5},{3,3,12},{1,2,3},{30,30,5}};
-    int bad=0,channels=0;
-    for(unsigned sample=0;sample<(film?12u:6u);++sample) {
+    int bad=0,channels=0,dry_bad=0;
+    for(unsigned sample=0;sample<12;++sample) {
         unsigned point_index=sample%6;
-        int wet=sample>=6;
+        int dry=!film && sample>=6, wet=film && sample>=6;
         memset(dev.vsc,0,sizeof dev.vsc);for(int i=0;i<4;++i)dev.vsc[i][i]=1;
         /* Local (1,2,3) becomes world (3,3,5): compare the actual renderer
          * constant binding, not an identity-only shader approximation. */
         if(point_index==4){dev.vsc[0][3]=2;dev.vsc[1][3]=1;dev.vsc[2][3]=2;}
+        // Points 1 and 5 are identical open pavement on either side of a
+        // camera zone crossing. Only the camera's authored flag changes.
         M32(RAIN+0x234)=point_index==5;
-        MatConsts material={0};material.k[0][0]=1;
+        MatConsts material={0};material.k[0][0]=dry?0:1;
         float constants[2][4]={{0}};
         constants[1][3]=wet?1:0;
         MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
@@ -119,19 +122,25 @@ static int gpu(const char *vertex,const char *pixel,int film) {
         [cb commit];[cb waitUntilCompleted];
         if(cb.status==MTLCommandBufferStatusError){fprintf(stderr,"command: %s\n",cb.error.description.UTF8String);return 2;}
         float got[4];[output getBytes:got bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
-        int covered=point_index==0||point_index==4||point_index==5;
+        int covered=point_index==0||point_index==4;
         /* At normal incidence, air/water reflectance is ((1.33-1)/(1.33+1))^2.
          * Shelter removes ripples while preserving this wet film response. */
         const float fresnel=.0200593122f;
         for(int j=0;j<4;++j){
-            float expected=j==3?1:covered?colour[j]:(colour[j]+.2f)*.5f;
+            if(dry) {
+                dry_bad+=!isfinite(got[j])||fabsf(got[j]-colour[j])>1e-5f;
+                continue;
+            }
+            // Glint = .25 * 2 * (.6 - .2), with the fixture's .5 rain gain.
+            float expected=j==3?1:colour[j]+(covered?0:.2f*.5f);
             if(wet&&j<3)expected*=fresnel;
             ++channels;bad+=!isfinite(got[j])||fabsf(got[j]-expected)>1e-5f;
         }
     }
     printf("GPU cover: %d failures / %d channels (roof/open/gap/above/transform/authored)\n",bad,channels);
     rain_cover_set(0);map=(RainCoverMap){0};back=(RainCoverMap){0};gpu_map=nil;free(G);G=NULL;
-    return bad?1:0;
+    if(!film)printf("dry: %d failures / 24 channels\n",dry_bad);
+    return bad||dry_bad?1:0;
 }
 int main(int argc,char **argv) { @autoreleasepool {
     if(argc==5&&!strcmp(argv[1],"--emit"))return emit(argv[2],argv[3],atoi(argv[4]),0);

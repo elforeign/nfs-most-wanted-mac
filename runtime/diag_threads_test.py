@@ -250,6 +250,7 @@ static uint64_t carbon_frames, carbon_one, carbon_zero, carbon_multi;
 static void portmenu_pass(Cpu *c) { (void)c; }
 static int portmenu_hold(void) { return 0; }
 static int postfx_ab_hold(void) { return 0; }
+static int carbon_look_holding;
 static int rt_path_hold(void) { return 0; }
 static void carbon_simrate_real_time(void) {}
 void diag_warp_pass(Cpu *c) { (void)c; }

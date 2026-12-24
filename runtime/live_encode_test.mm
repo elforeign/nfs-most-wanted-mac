@@ -322,6 +322,8 @@ static void lifetime() {
     printf("lifetime: blocked=4 recycled=4 status=%d origin=%s pending=0 refs=%u/%u\n",
         (int)failed.status(),failed.failure().reason(),liveRetains,liveReleases);
 }
+// After releasing four callbacks: resumed=0 frames=0 status=-12915 before,
+// resumed=1 frames=5 status=0 with a transient skip.
 static void overload() {
     live::Encoder encoder(live::Profile::youtube(320,180));
     deferOutput=true;
@@ -331,12 +333,24 @@ static void overload() {
     encoder.complete();
     auto pixel=image(); bool accepted=encoder.encode(pixel,CMTimeMake(4,60),CMTimeMake(1,60)); CVPixelBufferRelease(pixel);
     printf("overload: fifth accepted=%d pending=%u status=%d refs=%u\n",accepted,encoder.pending(),(int)encoder.status(),liveRetains); fflush(stdout);
-    check(!accepted && encoder.pending()==4 && encoder.status() && liveRetains==4,"live overload leaves four recording surfaces available");
-    releaseHeld(kVTVideoEncoderNotAvailableNowErr); deferOutput=false;
+    check(!accepted && encoder.pending()==4 && liveRetains==4,"live overload leaves four recording surfaces available");
+    releaseHeld(); deferOutput=false;
     check(!encoder.pending() && liveRetains==liveReleases,"live overload retires all surface references");
+    pixel=image();
+    bool resumed=encoder.encode(pixel,CMTimeMake(5,60),CMTimeMake(1,60));
+    encoder.complete();
+    printf("overload: resumed=%d frames=%llu status=%d\n",resumed,(unsigned long long)encoder.frames(),(int)encoder.status()); fflush(stdout);
+    check(resumed && encoder.frames()==5 && !encoder.status(),"live resumes after a skipped fifth frame");
+
+    deferOutput=true;
+    for(int i=6;i<10;++i) check(encoder.encode(pixel,CMTimeMake(i,60),CMTimeMake(1,60)),"refill live queue");
+    encoder.complete();
+    check(!encoder.encode(pixel,CMTimeMake(189,60),CMTimeMake(1,60)),"three seconds without progress");
+    CVPixelBufferRelease(pixel);
+    releaseHeld(); deferOutput=false;
     auto failure=encoder.failure();
     check(failure.code==kVTVideoEncoderNotAvailableNowErr && failure.source==live::EncoderFailure::Source::pendingLimit &&
-        failure.pending==4 && encoder.peakPending()==4 && encoder.submissions()==4,"first error retains four-frame saturation evidence");
+        failure.pending==4 && encoder.peakPending()==4 && encoder.submissions()==9 && liveRetains==liveReleases,"first error retains four-frame saturation evidence");
     printf("overload: origin=%s pending_at_error=%u peak_pending=%u submits=%llu\n",
         failure.reason(),(unsigned)failure.pending,encoder.peakPending(),(unsigned long long)encoder.submissions());
 }

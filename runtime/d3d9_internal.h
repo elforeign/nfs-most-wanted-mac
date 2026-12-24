@@ -43,6 +43,7 @@ typedef struct Obj {
     uint32_t qtype;
     int q_state, q_cached;                   // render_query.m, occlusion: q_state 1 counting, 2 ended; q_cached: q_result read
     uint64_t q_serial;                       // the frame whose command buffer holds the counts
+    uint32_t q_sun_area; // full projected test disc, before viewport clipping
     uint32_t q_slot[8], q_samples[8], q_nseg, q_result;   // visibility-buffer slot and sample count per pass it spanned
     // Metal side (render.m)
     void *gpu;                   // RenderTex / RenderShader, owned by render.m

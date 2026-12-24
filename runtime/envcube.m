@@ -132,6 +132,7 @@ static float envcube_test_phase=-1;
 #if NFS_GAME == NFS_GAME_MW
 #include "x360_internal.h"
 #include "rt_paint.h"
+#include "particles_physical.h"
 static int envcube_one_face;
 
 void f_006DA350_orig(Cpu *c);
@@ -252,6 +253,42 @@ static void envcube_created(Obj *t, uint32_t caller, uint32_t output) {
     for (unsigned i = 0; i < 32; ++i) if (!envcubes[i].guest) { envcubes[i].guest = t->guest; return; }
     fprintf(stderr, "envcube: more than 32 live capture cubes\n"); abort();
 }
+
+// One small mip from the live car reflection per six-face cycle. The
+// completion handler only publishes availability. The render thread owns
+// the buffer and never reuses it until the GPU has finished writing it.
+static void envcube_particle_sky(id<MTLTexture> cube) {
+    static id<MTLBuffer> data;
+    static _Atomic int pending;
+    static uint64_t last;
+    if (dev.frames-last < 6 || pending == 1 || cube.mipmapLevelCount < 5 ||
+        !particles_physical_enabled() || M32(GAMEFLOW_STATE) != 6) return;
+    static float up[6][3];
+    if (pending == 2 && dev.frames-last < 24) particles_physical_sky(data.contents,up);
+    pending=0;
+    // Keep the projections from the copy, even if the car turns before
+    // completion. 006CEFA0 maps slices to views in order 1,3,4,5,0,2.
+    for (int f=0; f<6; ++f) {
+        uint32_t view=M32(0x00982D60u + f*4u);
+        uint32_t p=view ? M32(view) : 0;
+        if (!p) return;
+        // World Z row of a 90-degree view-projection, columns X, Y, W.
+        up[f][0]=MF32(p+0xa0); up[f][1]=MF32(p+0xa4); up[f][2]=MF32(p+0xac);
+    }
+    if (!data) data=[mtl newBufferWithLength:6*4096 options:MTLResourceStorageModeShared];
+    if (!data) return;
+    id<MTLBlitCommandEncoder> b=[cmd blitCommandEncoder];
+    if (!b) return;
+    for (int f=0; f<6; ++f)
+        [b copyFromTexture:cube sourceSlice:f sourceLevel:cube.mipmapLevelCount-5 sourceOrigin:MTLOriginMake(0,0,0)
+            sourceSize:MTLSizeMake(16,16,1) toBuffer:data destinationOffset:f*4096 destinationBytesPerRow:256 destinationBytesPerImage:4096];
+    [b endEncoding];
+    last=dev.frames;
+    pending=1;
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        pending=done.status==MTLCommandBufferStatusCompleted ? 2 : 0;
+    }];
+}
 static void envcube_flush(EnvCubeState *d) {
     if (!envcube_sharp || !d || !d->pending) return;
     Obj *t = obj(d->guest); if (!t || t->levels < 2) return;
@@ -302,7 +339,11 @@ static void envcube_flush(EnvCubeState *d) {
     if (native) n=envcube_generate_blit(cmd,g->tex,envcube_broken);
     else n=envcube_generate(cmd,g->tex,d->views,envcube_pso,envcube_broken);
     if (diag_on) { if (native) d->mip_blits += n!=0; else d->mip_passes += n; }
-    if (n == 6*(t->levels-1)) { if (diag_on) ++d->generations; d->pending = 0; }
+    if (n == 6*(t->levels-1)) {
+        if (d->guest==M32(0x00982A30u)) envcube_particle_sky(g->tex);
+        if (diag_on) ++d->generations;
+        d->pending = 0;
+    }
 }
 static void envcube_target_change(uint32_t old, uint32_t next) {
     if (!envcube_sharp || old == next) return;

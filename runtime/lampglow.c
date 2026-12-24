@@ -5,7 +5,7 @@
 #include "host.h"
 #include "settings.h"
 
-static Setting police_glow = {.id = "graphics.lamp_glow", .category = SET_CARS, .order = 37,
+static Setting police_glow = {.id = "graphics.lamp_glow", .category = SET_LIGHTING, .order = 48,
     .label = "Police light glow", .help = "Adds a soft red and blue glow around flashing police lamps in the X360 post-processing chain.",
     .type = SET_TOGGLE, .def = 0, .env = "NFS_LAMP_GLOW"};
 __attribute__((constructor)) static void lamp_register(void) { settings_add(&police_glow); }

@@ -110,6 +110,8 @@ static void game_snapshot(Cpu *c) {
 }
 #else
 int carbon_addons_host_text_snapshot(Cpu *, OskCapture *);
+int carbon_addons_host_text_hidden(void);
+void carbon_addons_host_text_show(void);
 void carbon_addons_host_text_event(Cpu *, uint32_t, int, unsigned);
 void carbon_addons_host_text_restart(void) { retire_game(); }
 static uint64_t game_epoch;
@@ -310,6 +312,14 @@ int osk_pad(int port, uint32_t buttons, int up, int down, int left, int right,
             if (edge & 32) osk_toggle(1);
         }
     } else {
+#if NFS_GAME != NFS_GAME_MW
+        // A closed alias pad comes back on a confirm press, which the game does not see.
+        if (!s->active && connected && port == last_pad && (edge & 5) && carbon_addons_host_text_hidden()) {
+            carbon_addons_host_text_show();
+            held[port] = buttons;
+            taking = 1;
+        } else
+#endif
         if (!buttons && !dir) {
             held[port] = 0;
             // A neutral pad can confirm an alias on its first press after keyboard entry.

@@ -94,7 +94,13 @@ bool Encoder::encode(CVPixelBufferRef pixel,CMTime pts,CMTime duration) {
        CMTimeCompare(duration,kCMTimeZero)<=0 ||
        (CMTIME_IS_NUMERIC(lastPTS) && CMTimeCompare(pts,lastPTS)<=0)) { fail(Source::input,paramErr); return false; }
     // The capture queue is the only producer. Callbacks can only lower pending.
-    if(pending()>=maxPending) { fail(Source::pendingLimit,kVTVideoEncoderNotAvailableNowErr); return false; }
+    if(pending()>=maxPending) {
+        // Skip without retaining another surface. Only stop after three seconds
+        // of video without a successful submission.
+        if(CMTimeCompare(CMTimeSubtract(pts,lastPTS),CMTimeMake(3,1))>=0)
+            fail(Source::pendingLimit,kVTVideoEncoderNotAvailableNowErr);
+        return false;
+    }
     const unsigned inFlight=pending_.fetch_add(1)+1;
     peakPending_=std::max(peakPending_,inFlight);
     bool idr=CMTimeCompare(pts,nextIDR)>=0;

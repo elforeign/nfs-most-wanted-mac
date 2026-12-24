@@ -163,6 +163,13 @@ void carbon_simrate_real_time(void) {
  * one Sim::Message. Its reciprocal 009EC0A8 and cap 8 are fixed at 60 Hz;
  * keep that original path intact and use the selected reciprocal/cap here. */
 void carbon_simrate_batch(Cpu *c, void (*original)(Cpu *)) {
+    int carbon_look_holds_sim(void);
+    if (diag_on && carbon_look_holds_sim()) {
+        carbon_lock_running = 0;
+        c->eax &= 0xFFFFFF00u;
+        c->esp += 4;
+        return;
+    }
     uint32_t manager = M32(0x00B4CFE0u);
     int lock = carbon_lockstep_on() && M32(0x00A99BBCu) == 6 && manager && M32(manager + 0x24u) == 3;
     carbon_lock_running = lock;

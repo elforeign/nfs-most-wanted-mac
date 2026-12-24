@@ -241,7 +241,7 @@ def main():
                         '#include "night_lamps.h"\n#include "lighting_colour.h"\n#include "daynight.h"\n' +
                         '#define CAR_SHADOW_OFF16 ""\n#define PCS_CAR_SHADOW_FLOOR "0.2"\n' +
                         lits.text(None, 'port flake fixture') + '\n' + helper + '\n' + body +
-                        '\nstatic int car_lamp_reflections_on;\nstatic int car_locallight_enabled(void){return 1;}\n' +
+                        '\nstatic int car_lamp_reflections_on, car_light_sum_on;\nint postfx_look_listed(const char *v){return 0;}\nstatic int car_locallight_enabled(void){return 1;}\n' +
                         material[material.index('static const char car_local_math'):material.index('static int car_lamp_radiance_shader')] +
                         '\n'.join(function(material, n) for n in ('dup_replace', 'edit', 'car_lamp_radiance_shader', 'car_local_shader')) +
                         '\nint main(void){char *s=car_local_shader(strdup(car_paint_msl),0,0);if(!s)return 1;fputs(s,stdout);free(s);}\n')

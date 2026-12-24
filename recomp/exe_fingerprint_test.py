@@ -174,7 +174,7 @@ extern const char speed_exe_sha256[];
     main = '''int main(int argc, char **argv) {
     if (argc != 2) return 2;
     char why[1400] = "";
-    int result = check_game_dir(argv[1], why, sizeof why);
+    int result = check_game_exe(argv[1], why, sizeof why);
     puts(why);
     return result;
 }

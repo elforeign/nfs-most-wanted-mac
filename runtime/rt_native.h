@@ -41,6 +41,9 @@ void rt_frame_comparison(id<MTLCommandBuffer> cb, id<MTLTexture> image, RTFrameC
 int rt_redirect_color_resolve(id<MTLCommandBuffer> cb, id<MTLTexture> samples,
                               id<MTLTexture> original, id<MTLTexture> destination);
 void rt_discard_resolved_samples(id<MTLCommandBuffer> cb, id<MTLTexture> samples);
+void rt_hdr_seed(id<MTLCommandBuffer> cb, id<MTLTexture> source);
+void rt_pc_filter(id<MTLCommandBuffer> cb, unsigned slot);
+void rt_hdr_finish(id<MTLCommandBuffer> cb, id<MTLTexture> samples, id<MTLTexture> resolved);
 void rt_world_compare_clear(id<MTLCommandBuffer> cb);
 void rt_world_compare_resolve(id<MTLCommandBuffer> cb, id<MTLTexture> original);
 void rt_world_compare_copy(id<MTLCommandBuffer> cb);

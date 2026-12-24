@@ -7,6 +7,8 @@ finalizer. Background encoding must still allow stall_1; nested capture time is
 charged once; 300+300 ms outside a capture must still report. Diag Off: zero
 clock calls. No assets or GPU.
 Short wall-clock polling fixture: registered in the serial offline batch.
+MW virtual 5 s gaps, stall files (idle / during wake log / sampled across
+wake / play): original 0/1/1/1, fixed 0/0/0/1.
 """
 from pathlib import Path
 import hashlib
@@ -28,7 +30,7 @@ def function(source, signature):
     return source[start:end]
 
 
-PRE = r'''
+COMMON = r'''
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
 #include <pthread.h>
@@ -42,17 +44,19 @@ PRE = r'''
 static int diag_on=1, stop, clock_calls;
 static uint64_t frame_now=900, last_frame_ns;
 static const char *diag_dir;
+static void diag_report(const char *name,const char *why) {
+    char p[1024]; snprintf(p,sizeof p,"%s/%s",diag_dir,name);
+    FILE *f=fopen(p,"w"); if(!f)abort(); fprintf(f,"%s\n",why); fclose(f);
+}
+static void boot_write_call_counts(FILE *f) { (void)f; }
+'''
+PRE = COMMON + r'''
 static uint64_t host_ticks(void) {
     __atomic_fetch_add(&clock_calls,1,__ATOMIC_RELAXED);
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)t.tv_sec*1000000000ull+t.tv_nsec;
 }
 static int diag_is_idle(void) { return 0; }
-static void diag_report(const char *name,const char *why) {
-    char p[1024]; snprintf(p,sizeof p,"%s/%s",diag_dir,name);
-    FILE *f=fopen(p,"w"); if(!f)abort(); fprintf(f,"%s\n",why); fclose(f);
-}
-static void boot_write_call_counts(FILE *f) { (void)f; }
 static void profile_wait_100ms(void) { usleep(10000); if(__atomic_load_n(&stop,__ATOMIC_ACQUIRE))pthread_exit(NULL); }
 static int delayed_finalize(CGImageDestinationRef dst) {
     usleep(750000); return CGImageDestinationFinalize(dst);
@@ -93,11 +97,72 @@ int main(int argc,char **argv) {
 '''
 
 
+def idle_check(diag, helpers, tmp):
+    # Schedule a single monitor poll at each side of the wake transition.
+    # No wall-clock races. Use the same report writer as the capture tests.
+    idle = function(diag, 'void diag_idle(') + '\n' + function(diag, 'int diag_is_idle(')
+    monitor = function(diag, 'static void *hang_monitor(')
+    frame = function(diag, 'void diag_frame(')
+    wake = frame[frame.index('diag_idle(0);'):frame.index('#ifdef NFS_JOC_LIVE')]
+    duration = next(line for line in frame.splitlines() if 'float fms = ' in line)
+    report = (ROOT / 'runtime/report.m').read_text()
+    note = next(line for line in report.splitlines() if 'report_note("stall: a frame' in line)
+    unit = COMMON + r'''
+#include <setjmp.h>
+static int idle_now, exiting, polls, wake_log, wake_sample;
+static jmp_buf done;
+static void poll_once(void);
+static void diag_event(const char *msg) { if (wake_log) poll_once(); }
+static void profile_wait_100ms(void) { if (polls++) longjmp(done, 1); }
+static uint64_t clock_ns = 1000000000ull;
+static uint64_t host_ticks(void) { return clock_ns; }
+''' + idle + '\n' + helpers + r'''
+static uint64_t sample(uint64_t *from) {
+    uint64_t late = diag_capture_late(from);
+    if (wake_sample) diag_idle(0);
+    return late;
+}
+#define diag_capture_late sample
+''' + monitor + r'''
+static void poll_once(void) { if (!setjmp(done)) hang_monitor(NULL); }
+static int notes;
+static void report_note(const char *msg, ...) { ++notes; }
+int main(int argc, char **argv) {
+    diag_dir = argv[1];
+    last_frame_ns = clock_ns;
+    if (strcmp(argv[2], "play")) diag_idle(1);
+    clock_ns += 5000000000ull;
+    wake_log = !strcmp(argv[2], "wake-log");
+    wake_sample = !strcmp(argv[2], "wake-sample");
+    if (wake_log) diag_idle(0); else poll_once();
+    uint64_t frame = frame_now;
+    struct { float frame_ms; } perf, *p = &perf;
+''' + wake + duration + '\n    p->frame_ms = fms;\n' + note + r'''
+    return notes;
+}
+'''
+    c = tmp / 'idle.c'
+    c.write_text(unit)
+    exe = tmp / 'idle'
+    subprocess.run(['clang', '-std=c11', '-Werror', '-I', str(ROOT / 'runtime'), str(c), '-o', str(exe)], check=True)
+    stalls = []
+    for mode in ('background', 'wake-log', 'wake-sample', 'play'):
+        out = tmp / ('idle-' + mode)
+        out.mkdir()
+        result = subprocess.run([str(exe), str(out), mode], timeout=5)
+        assert result.returncode == int(mode == 'play'), mode
+        stalls.append(len(list(out.glob('stall_*.txt'))))
+    print('MW 5 s idle/wake-log/wake-sample/play stalls', stalls)
+    assert stalls == [0, 0, 0, 1]
+
+
 def main():
     assert hashlib.sha256(OLD.encode()).hexdigest() == OLD_SHA
     diag = (ROOT / 'runtime/diag.c').read_text()
     helpers = diag.split('// Only synchronous diagnostic work', 1)[1]
     helpers = '// Only synchronous diagnostic work' + helpers
+    with tempfile.TemporaryDirectory(prefix='diag-idle-') as tmp:
+        idle_check(diag, helpers, Path(tmp))
     # Verify the hooks bracket the synchronous readback, not the whole frame.
     selected = subprocess.run(['unifdef', '-DNFS_GAME=1', '-DNFS_GAME_MW=1',
                                '-DNFS_GAME_PRIVATE=2'],

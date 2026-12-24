@@ -233,11 +233,27 @@ ProStreet engine and exhaust recordings for the installed MW engine upgrade
 level. Set it to `0` or `off` to keep the stock pair at every level. The mapping uses
 source kit grade `4 − MW engine cap + installed level`. Stock, turbo-only and
 engine levels without an authored variant use the stock pair. The McLaren F1
-retains `047/063` at every level. Existing imports without the v10 sidecars keep
+uses `114/127` at every level. Existing imports without the v10 sidecars keep
 their stock ProStreet sounds. In Setup, open **Manage installed extras**, choose
 the ProStreet source and click **Import selected cars** to get the alternate
 recordings. Restart the game after import. The shipped sweetener and shift
 banks continue to follow the stock source selectors.
+
+The McLaren F1 imports the pair the retail ProStreet file names for it, engine
+114 and exhaust 127 with sweetener 068 and the same gear bank, from both
+supported attribute files. The recordings are labelled Cadillac CTS-V.R. An F1
+imported earlier holds `047/063` (Carrera GT engine, Diablo exhaust) and keeps
+playing it until the car is imported again. The car's own idle (800 rpm), red
+line (7,500) and maximum (7,800) come from ProStreet; the game's normalized
+range maps onto the overlap of the two recordings, 1,842 to 8,259 rpm.
+
+Run `runtime/car_audio_prostreet_test.py --f1-comparison` with the project
+Python to write mono WAVs under `../.runs/mw_audit/final/morning/f1_sound/`.
+The offline player fixture models 800–7,800 rpm as normalized 1,000–10,000.
+At idle the retail pair shares the lower overlap bound plus one (1,842 rpm).
+Each RMS-matched clip has two seconds of idle, seven seconds rising from
+1,000 to 7,500 rpm and three seconds of lift-off. The joined file plays
+`047/063`, `114/127`, then comparison-only `106/106` with one-second gaps.
 
 All 14 reviewed Undercover PC additions admit version-6 stock player audio
 from an optional Undercover Xbox 360 disc image, selected separately in Setup
@@ -541,9 +557,31 @@ engine torque, speed limits, drivetrain and zero-speed brake and steering
 calibration. MW uses those inputs for driving and to estimate stock speed
 and acceleration on the retail scale. MW supplies the handling endpoints,
 suspension, contact, steering and brake envelopes, and nitrous kits.
-Superleggera keeps its own save ID and fit with the authored LP560-4 tuning
-link. Reimport existing Undercover cars to add source performance. Earlier
-approved generations still load and retain save compatibility.
+Superleggera keeps its own save ID. Earlier approved generations still
+load and retain save compatibility.
+
+Revision 36 imports each Undercover car's collision compound from GLOBALB.
+The stock body mesh sets the outer envelope. The compound supplies the
+pivot, oriented boxes and convex points. Boxes use MW's 0x46 contact flags.
+Each convex cloud retains 16 source vertices including the extrema on
+all three axes. Superleggera has boxes only.
+Thirteen cars use their linked stock track, wheelbase, front axle and tyre
+dimensions. Ride height is converted (revision 37). Both games read
+RIDE_HEIGHT in inches as the unloaded height, but Undercover's springs are
+about ten times softer, with ten times the progression, and its renderer
+then moves the body by an ecar height (0x5B85FACC, inches) and pitch
+(0xE95257C2, degrees). The converter computes that resting height at each
+axle and adds back the compression of the MW donor's springs. Travel stays
+with those springs, and the donor's drawn height offset is dropped. Copied
+unchanged, the fields left the cars up to 26 cm too high. Ten cars read in
+game rest within 1.3 cm of the calculation, except the IS F and CLS 55,
+which rest 2-3 cm lower for a reason not yet found. The
+scaled siblings retain their speed targets through final-drive correction
+for rolling diameter. Superleggera has no matching stock tuning record
+and retains its wheel offsets and existing MW physical dimensions.
+The private converter writes the same three sidecars as Setup, and the
+private loader reads collision whatever the wheel fit version.
+Reimport to use the new records. Existing installations need no migration.
 
 Seven Undercover PC imports with source performance carry front and rear
 service brake curves in CPF5. Live brake torque scales with road speed using
@@ -551,3 +589,24 @@ the installed MW brake layout and the source curve's gain from zero mph.
 MW applies its usual pedal and brake-lock multipliers to that torque.
 Reimport to add the curves. Set `NFS_ADDCAR_UC_BRAKES=off` at startup to
 hold each axle at its zero-speed brake torque.
+
+## MW lamps and spoiler shadows
+
+NFS_ADDED_HEAD_FLARES defaults on. For each missing headlight hash, MW
+uses the front face of the loaded stock headlight bounds, or the measured
+cover position on the 1967 Corvette body. Authored markers stay in place.
+Set it to 0 before launch to disable the fallback. The held headlightoff
+diagnostic disables the player beam for any car.
+
+When the game builds neither left nor right brake flares for an added car,
+the runtime uses the rear face of each loaded stock brake lamp's bounding
+box. The resulting flares use MW's normal night, braking and damage logic.
+NFS_ADDED_TAIL_FLARES defaults on. Set it to 0 before launch to keep
+only authored brake flares. BOOT_DIAG_LOOK_AB=tailoff suppresses both side
+flares on the held frame for stock and added cars.
+
+NFS_RT_SPOILER_POSE defaults on. The MW ray scene keeps stock panels
+in body space and uses the spoiler mount for upgraded parts, matching
+the draw at 0074E160. Set it to 0 before launch to apply the mount to
+all spoilers. BOOT_DIAG_LOOK_AB=spoilerold selects that pose on a held frame.
+The spoileromit variant drops just the spoiler from the held ray scene.

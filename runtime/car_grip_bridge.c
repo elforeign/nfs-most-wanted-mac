@@ -36,8 +36,8 @@ static void grip_apply(int on) {
 }
 static const char *const grip_values[]={"off","on"};
 static Setting grip_setting={
-    .id="cars.added_grip", .category=SET_CARS, .order=56,
-    .label="Added cars' own grip",
+    .id="cars.added_grip", .category=SET_GAMEPLAY, .order=97,
+    .label="Use added cars' original handling",
     .help="Added cars use the grip and steering help they were built with. Off keeps the borrowed grip of the car they replace. Takes effect from the next race or car change.",
     .type=SET_TOGGLE, .values=grip_values, .def=0,
     .env="NFS_ADDCAR_GRIP", .apply=grip_apply

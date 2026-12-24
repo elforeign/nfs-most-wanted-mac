@@ -30,6 +30,7 @@ RATE_HARNESS = r'''
 
 uint8_t *G;
 int diag_on;
+int carbon_look_holds_sim(void) { return 0; }
 int user32_display_hz(void) { return 120; }
 void diag_event(const char *fmt, ...) { abort(); }
 uint32_t call_guest(Cpu *c, uint32_t addr, int argc, const uint32_t *args) { abort(); }

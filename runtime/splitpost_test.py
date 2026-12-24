@@ -76,8 +76,18 @@ static inline float F32(uint32_t a){return MF32(a);}
 static inline void put_float(uint32_t a,float f){MF32(a)=f;}
 static X360PostParams params[2];
 static X360PostView contexts[2];
-void render_mw_lamp_pools(uint32_t texture,uint32_t platform,const X360PostView *view) {
-    (void)texture;(void)platform;(void)view;
+// Mirror pool submissions before tone mapping: omitted hook 0, normal 1.
+static unsigned mirror_pools, mirror_filtered;
+void f_006E6E40_orig(Cpu *c){(void)c;}
+int probe_mirror_ab(void){return 0;}
+int render_x360_mirror(uint32_t tex,const X360PostParams *p,float exposure,int signature){
+    CHECK(tex==71 && mirror_pools==1);++mirror_filtered;return 1;
+}
+void render_mw_lamp_pools(uint32_t texture,uint32_t platform,const X360PostView *view,uint32_t mirror_depth) {
+    if(mirror_depth){
+        CHECK(texture==71 && platform==72 && mirror_depth==73 && !view && !mirror_filtered);
+        ++mirror_pools;
+    }
 }
 void rt_raycost_post(uint32_t platform,int mode) {
     (void)platform;(void)mode;abort();
@@ -170,6 +180,10 @@ int main(void){
   printf("test rain: %u checks / %u failures\n",checks,failures);free(G);return failures?1:0;
  }
 
+ postfx=1;mirror_have=1;M8(MIRROR_ON)=1;
+ M32(MIRROR_TEXTURE)=71;M32(MIRROR_VIEW)=72;M32(MIRROR_DEPTH)=73;
+ f_006E6E40(&c);CHECK(mirror_filtered==1);
+ M8(MIRROR_ON)=0;
  postfx=1;drops_have_tex=1;drops_tex[0]=1;drops_tex[1]=2;s_bloom.value=100;
  M32(VT_PLAT)=0x400000;M32(VT_TECHNIQUE)=0x430000;M32(GAMEFLOW_STATE)=6;
  M32(MOTION_BLUR_ON)=1;MF32(REAL_TIME_ELAPSED)=1.f/30;
@@ -263,6 +277,7 @@ with tempfile.TemporaryDirectory(prefix='splitpost-') as tmp:
     assert hook('test-rain-positive',fixture,True)==0
     assert hook('test-rain-omitted',fixture.replace('if (active) test_rain_override();',''),True)!=0
     mutations={
+        'mirror-pools-omitted': ('if (M32(MIRROR_DEPTH))','if (0)'),
         'PC-lens-unreported': ('if (drawn>0) probe_applied(PROBE_RAINDROPS,drawn);','(void)drawn;'),
         'restart-readback-stale': ('++split_post_generation;\n    render_x360_post_reset();', '++split_post_generation;\n    (void)0;'),
         'restart-history-stale': ('void split_post_restart(void) {\n    ++split_post_generation;', 'void split_post_restart(void) {\n    return;\n    ++split_post_generation;'),

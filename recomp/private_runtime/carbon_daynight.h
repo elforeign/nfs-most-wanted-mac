@@ -8,14 +8,15 @@
 #include <string.h>
 #include <strings.h>
 #include "carbon_daynight_shader.h"
+#include "carbon_water.h"
 #if __has_include("carbon_worldreflect_shader.inc")
 #include "carbon_worldreflect_shader.inc"
 #define CARBON_WORLDREFLECT 1
 #else
 #define CARBON_WORLDREFLECT 0
 static uint32_t *carbon_worldreflect_shader_variant(const uint32_t *original,
-    uint32_t count, const uint32_t *current, uint32_t current_count, uint32_t *patched_count) {
-    (void)original; (void)count; (void)current; (void)current_count; (void)patched_count;
+    uint32_t count, const uint32_t *current, uint32_t current_count, uint32_t *patched_count, int twilight) {
+    (void)twilight; (void)original; (void)count; (void)current; (void)current_count; (void)patched_count;
     return NULL;
 }
 #endif
@@ -38,6 +39,7 @@ static int carbon_dn_configured, carbon_dn_enabled, carbon_dn_fixed;
 static uint64_t carbon_dn_isolate_moon_frame;
 static double carbon_dn_fixed_hour;
 static DaynightClock carbon_dn_policy;
+static int carbon_dn_in_prologue;
 static struct {
     uint32_t object;
     double hour;
@@ -136,12 +138,138 @@ uint32_t *carbon_daynight_shader(const uint32_t *tokens, uint32_t count, uint32_
     uint32_t variant_count = count;
     if (carbon_dn_on()) variant = carbon_dn_world_variant(tokens,count,&variant_count,carbon_dn_trees_on());
     uint32_t *reflect = carbon_worldreflect_shader_variant(tokens,count,
-        variant ? variant : tokens,variant_count,patched_count);
+        variant ? variant : tokens,variant_count,patched_count,carbon_daylight_enabled());
     if (reflect) { free(variant); return reflect; }
     if (variant) { *patched_count=variant_count; return variant; }
     if (!carbon_dn_on()) return NULL;
     uint32_t *sky = carbon_dn_sky_variant(tokens,count,patched_count);
     return sky && carbon_dn_moon_on() ? carbon_dn_moon_variant(sky,patched_count) : sky;
+}
+
+/* The draw selector has already matched the paired VS before requesting
+ * this variant. Recheck the exact native PS at the translation boundary. */
+char *carbon_daynight_water_shader(const uint32_t *tokens, uint32_t count,
+                                  unsigned variant, const char *translated) {
+    if (count != 388 || tokens[0] != 0xffff0200u ||
+        carbon_dn_shader_key(tokens,count) != CARBON_WATER_PS) return NULL;
+    return carbon_water_source(translated,variant);
+}
+
+static struct {
+    CarbonWaterConstants constants;
+    uint32_t frame, view, solid;
+    int ready;
+} carbon_water_draw_state;
+
+int carbon_shadow_light(float position[4], float direct[4], float ambient[3]);
+
+unsigned carbon_water_capture_mode(int *enabled) {
+    *enabled = carbon_water_enabled();
+    unsigned diagnostic = carbon_water_diagnostic(diag_on);
+    if (!diag_on) return diagnostic;
+    if (postfx_look_variant("watermask")) return CARBON_WATER_MASK;
+    if (postfx_look_variant("waterplanar")) return CARBON_WATER_PLANAR;
+    if (postfx_look_variant("wateron") || postfx_look_variant("water18on") ||
+        postfx_look_variant("water00on")) *enabled = 1;
+    return diagnostic;
+}
+
+static int carbon_water_capture_active(void) {
+    int enabled;
+    unsigned diagnostic = carbon_water_capture_mode(&enabled);
+    return enabled || diagnostic;
+}
+
+static float carbon_water_linear(float v) {
+    v = fmaxf(0,v);
+    return v <= .04045f ? v / 12.92f : powf((v + .055f) / 1.055f,2.4f);
+}
+
+/* 0073E3B0 sets the native WATER PCA ticker, weights and planar handle first.
+ * Scope the extra constants to the same guest view and frame. */
+void carbon_water_setup(Cpu *c, void (*original)(Cpu *)) {
+    original(c);
+    if (!carbon_water_capture_active()) return;
+    CarbonWaterConstants *w = &carbon_water_draw_state.constants;
+    carbon_water_draw_state.ready = 0;
+    uint32_t view = M32(0x00AB08F4u), tod = M32(0x00B77F34u);
+    unsigned index = view ? M32(view+4) : 32;
+    if (index >= 32 || !tod || !carbon_shadow_light(w->sun,w->direct,w->ambient)) return;
+    carbon_water_draw_state.view = view;
+    carbon_water_draw_state.frame = M32(0x00AB0A78u);
+    float night = carbon_daynight_night();
+    w->options[3] = night;
+    w->sky[3] = carbon_daylight_weight();
+    uint32_t weather = M32(0x00B4AF7Cu + index*0x80u);
+    w->options[2] = weather ? fminf(1,fmaxf(0,carbon_dn_float(weather+0x28c))) : 0;
+    w->animation[0] = carbon_dn_float(0x00B4CFA8u);
+
+    // Use the live dome and horizon inputs with the clock's night palette.
+    DaynightRecord night_sky;
+    carbon_dn_night_record(&night_sky);
+    float sky[3], haze[3];
+    memcpy(sky,gptr(tod+0x70),sizeof sky);
+    memcpy(haze,gptr(tod+0x80),sizeof haze);
+    if (lighting_mode_d65()) {
+        uint32_t fog = M32(0x00B4295Cu);
+        if (fog) memcpy(haze,gptr(fog),sizeof haze);
+        lighting_colour_d65(haze);
+        lighting_colour_d65(night_sky.sky);
+        lighting_colour_d65(night_sky.haze);
+    }
+    for (unsigned i=0; i<3; ++i) {
+        w->sky[i] = (1-night)*carbon_water_linear(sky[i]) +
+                    night*carbon_water_linear(night_sky.sky[i]);
+        w->haze[i] = (1-night)*carbon_water_linear(haze[i]) +
+                     night*carbon_water_linear(night_sky.haze[i]);
+    }
+    carbon_water_draw_state.ready = 1;
+}
+
+/* Deterministic diagnostic weather for matched stills. The native weather
+ * integrator still drives its own wetness, particles and render constants. */
+void carbon_water_weather(Cpu *c, void (*original)(Cpu *)) {
+    static int force = -2;
+    if (force == -2) {
+        const char *value = diag_on ? getenv("BOOT_DIAG_WATER_WEATHER") : NULL;
+        force = value && !strcmp(value,"dry") ? 0 : value && !strcmp(value,"rain") ? 1 : -1;
+    }
+    if (force < 0 || M32(0x00A99BBCu) != 6) {
+        original(c);
+        return;
+    }
+    x87_push(c,force);
+    c->esp += 4;
+}
+
+/* 00727930 queues the solid header at draw+24 and its world matrix at +30.
+ * The solid's archive key is at +10. Transform vectors with the 3x3 only. */
+static int carbon_water_mesh_draw(Cpu *c, void (*original)(Cpu *)) {
+    if (M32(c->ecx+4) != 26 || !carbon_water_capture_active()) return 0;
+    uint32_t draw = M32(c->esp+16);
+    uint32_t solid_ptr = draw ? M32(draw+0x24) : 0;
+    if (!solid_ptr) return 0;
+    uint32_t matrix = M32(draw+0x30);
+    CarbonWaterConstants *w = &carbon_water_draw_state.constants;
+    for (unsigned axis=0; axis<3; ++axis) {
+        for (unsigned local=0; local<3; ++local) {
+            float x = matrix ? carbon_dn_float(matrix+16*local+4*axis) : (axis == local);
+            if (!isfinite(x)) return 0;
+            w->basis[axis][local] = x;
+        }
+    }
+    carbon_water_draw_state.solid = M32(solid_ptr+0x10);
+    original(c);
+    carbon_water_draw_state.solid = 0;
+    return 1;
+}
+
+uint32_t carbon_water_inputs(CarbonWaterConstants *out, int *ready) {
+    *ready = carbon_water_draw_state.solid && carbon_water_draw_state.ready &&
+        carbon_water_draw_state.frame == M32(0x00AB0A78u) &&
+        carbon_water_draw_state.view == M32(0x00AB08F4u);
+    if (*ready) *out = carbon_water_draw_state.constants;
+    return carbon_water_draw_state.solid;
 }
 
 /* Day weight of the converted-material paths. Zero with the clock absent,
@@ -292,6 +420,10 @@ static int carbon_reflect_draw(Cpu *c, void (*original)(Cpu *)) {
         /* c31 selects the Rockport wet taper, source transport, Rockport
          * beam mirror and Palmont pavement, respectively. */
         float selector[4]={rockport?1.f:0.f,day,deck?1.f:0.f,pavement?1.f:0.f};
+        // The native cone disappears at zero lamp level. Fade the isolated
+        // contribution during twilight so the last lit frame is continuous.
+        if (!day && !pavement && !rockport && carbon_dn_clock.sample.night>0)
+            selector[1]=-carbon_daylight_weight();
         Cpu upload=*c; upload.esp-=192;
         memcpy(G+upload.esp,selector,16);
         uint32_t select[]={device,31,upload.esp,1};
@@ -387,11 +519,87 @@ static int carbon_tree_draw(Cpu *c, void (*original)(Cpu *)) {
 #include "carbon_c3fog.h"
 #endif
 
+/* 500 lux indoors vs 100 klux on a wall of equal reflectance gives
+ * .005 linear, about .061 encoded. Scale only the interior contribution. */
+#define CARBON_INTERIOR_GAIN .061f
+
+/* Effects 4 and 5 also draw cars. Road signs, posts and backs use
+ * a view-dependent RGB range of 7 on top of cvDiffuseMin. Fade
+ * that extra RGB with daylight, keeping the rig, texture and alpha.
+ * 0071ECB0 commits the effect immediately before the indexed draw. */
+static int carbon_sign_draw(Cpu *c, void (*original)(Cpu *)) {
+    uint32_t fx=M32(c->ecx+4);
+    if (fx!=4 && fx!=5) return 0;
+    uint32_t draw=M32(c->esp+16), texture=draw?M32(draw+4):0;
+    if (!texture || M8(texture+88)<4 || memcmp(G+texture+89,"SGN_",4)) return 0;
+    float day=carbon_daylight_weight();
+    if (day<=0) return 0;
+    uint32_t effect=M32(c->ecx+0x44), vt=effect?M32(effect):0;
+    uint32_t range=M32(c->ecx+0x70+0x2e*0x28); // cvDiffuseRange
+    if (!vt || !range) return 0;
+    Cpu work=*c;
+    work.esp-=32;
+    uint32_t args[]={effect,range,work.esp};
+    if (call_guest(&work,M32(vt+0x8c),3,args)) return 0;
+    float rgb[4], saved[4];
+    memcpy(rgb,G+args[2],sizeof rgb);
+    memcpy(saved,rgb,sizeof saved);
+    if (rgb[0]!=7 || rgb[1]!=7 || rgb[2]!=7) return 0;
+    for (int k=0;k<3;++k) rgb[k]*=1-day;
+    memcpy(G+args[2]+16,rgb,sizeof rgb);
+    uint32_t set[]={effect,range,args[2]+16};
+    if (call_guest(&work,M32(vt+0x88),3,set)) return 0;
+    original(c);
+    memcpy(G+args[2],saved,sizeof saved);
+    call_guest(&work,M32(vt+0x88),3,args);
+    call_guest(&work,M32(vt+0x104),1,&effect);
+    return 1;
+}
+
+/* 00727930 stores diffuse TextureInfo at draw+4. Restrict the change to
+ * lit window cards in native WORLD, leaving signs and race overlays alone. */
+static int carbon_window_draw(Cpu *c, void (*original)(Cpu *)) {
+    if (M32(c->ecx+4) != 0 || !carbon_daylight_enabled()) return 0;
+    uint32_t draw=M32(c->esp+16), texture=draw?M32(draw+4):0;
+    if (!texture) return 0;
+    switch (M32(texture+12)) {
+        case 0x2e116747u: // ARC_WINDOW_STOREINTERIOR_01_D
+        case 0x730e0405u: // ARC_GLASS_HERITAGEINTERIOR_01_D
+        case 0x6a05d5e8u: // ARC_STUCCO_LITWINDOW_01_D
+        case 0xaa9f304du: // ARC_WINDOWS_LIT_04_D
+        case 0x1afb43f0u: // ARC_WINDOWS_LITUP_02_D
+        case 0xb9597d42u: case 0xb9598183u: case 0xb95985c4u: // ARC_WINDOWS_LIGHTED_01..03_D
+            break;
+        default: return 0;
+    }
+    float day=carbon_daylight_weight();
+    if (day<=0) return 0;
+    uint32_t device=M32(0x00AB0ABCu), vt=device?M32(device):0;
+    if (!vt) return 0;
+    Cpu upload=*c; upload.esp-=64;
+    uint32_t restore[]={device,241,upload.esp,2};
+    call_guest(&upload,M32(vt+95*4),4,restore);
+    if ((int32_t)upload.eax<0) return 0;
+    float dim[2][4];
+    memcpy(dim,G+restore[2],sizeof dim);
+    float gain=1-day*(1-CARBON_INTERIOR_GAIN);
+    for (unsigned i=0;i<2;++i) for(unsigned k=0;k<3;++k) dim[i][k]*=gain;
+    memcpy(G+restore[2]+32,dim,sizeof dim);
+    uint32_t set[]={device,241,restore[2]+32,2};
+    call_guest(&upload,M32(vt+94*4),4,set);
+    original(c);
+    call_guest(&upload,M32(vt+94*4),4,restore);
+    return 1;
+}
+
 void carbon_facade_draw(Cpu *c, void (*original)(Cpu *)) {
+    if (carbon_water_mesh_draw(c,original)) return;
     if (carbon_reflect_draw(c,original)) return;
 #if __has_include("carbon_c3fog.h")
     if (carbon_c3fog_draw(c,original)) return;
 #endif
+    if (carbon_sign_draw(c,original)) return;
+    if (carbon_window_draw(c,original)) return;
     if (carbon_tree_draw(c,original)) return;
     uint32_t draw = M32(c->esp+16), mesh = draw ? M32(draw+0x1c) : 0;
     if (!mesh || (M32(mesh+0x30) & 0xffffu) != 25 || M32(c->ecx+4) != 25) {
@@ -404,6 +612,13 @@ void carbon_facade_draw(Cpu *c, void (*original)(Cpu *)) {
         const DaynightRecord *record = &carbon_dn_clock.record;
         for (int k=0; k<3; ++k)
             vertex[k] = 2 * record->ambient[k] * record->ambient[3];
+    }
+    // Reflective storefronts also use this interior behind native glass.
+    // Dim the vertex diffuse and retain the original pixel reflection.
+    uint32_t texture=M32(draw+4);
+    if (M32(mesh+0x30)==25 && texture && M32(texture+12)==0x2e116747u) {
+        vertex[3]=carbon_daylight_weight();
+        for (int k=0;k<3;++k) vertex[k]=2*CARBON_INTERIOR_GAIN;
     }
     float pixel[4] = {day,0,0,0};
     uint32_t device = M32(0x00AB0ABCu), vt = device ? M32(device) : 0;
@@ -418,6 +633,15 @@ void carbon_facade_draw(Cpu *c, void (*original)(Cpu *)) {
         call_guest(&upload,M32(vt+109*4),4,pa);
     }
     original(c);
+}
+
+static int carbon_dn_cross_prologue(uint32_t event) {
+    uint32_t attrs = event ? M32(event+4) : 0;
+    /* 00613890 reads the cached native race-name hash. "1.cross" is the
+     * opening chase in race_bin_santafe, with retail night scenery. */
+    if (!attrs || M32(attrs+0x14) != 0x99c27e3bu) return 0;
+    const char *overlay = getenv("NFS_CARBON_TRACK_OVERLAY");
+    return overlay && *overlay;
 }
 
 static void carbon_dn_drive(uint32_t tod, int refresh) {
@@ -435,12 +659,24 @@ static void carbon_dn_drive(uint32_t tod, int refresh) {
     input.phase = carbon_dn_float(tod+8);
     input.azimuth = carbon_dn_float(tod+0xc);
     input.tilt = carbon_dn_float(tod+0x10);
-    input.race = race && M32(race+0x6a14) != 0;
+    uint32_t event = race ? M32(race+0x6a1c) : 0;
     input.career = race && M32(race+0x6a18) == 3 ? 2 : 0;
-    input.race_id = input.race ? M32(race+0x6a1c) : 0;
+    int prologue = input.career && carbon_dn_cross_prologue(event);
+    input.race = prologue || (race && M32(race+0x6a14) != 0);
+    input.race_id = input.race ? event : 0;
     input.paused = refresh || (sim && M32(sim+0x24) == 4);
     input.override = carbon_dn_fixed;
     input.override_hour = carbon_dn_fixed_hour;
+    if (diag_on && (postfx_look_variant("water18warm") ||
+        postfx_look_variant("water18off") || postfx_look_variant("water18on"))) {
+        input.override = 1;
+        input.override_hour = 18;
+    }
+    if (diag_on && (postfx_look_variant("water00warm") ||
+        postfx_look_variant("water00off") || postfx_look_variant("water00on"))) {
+        input.override = 1;
+        input.override_hour = 0;
+    }
     const char *mode_text = getenv("NFS_DAYNIGHT_MODE");
     DaynightMode mode = mode_text && !strcasecmp(mode_text,"cycle") ? DAYNIGHT_CYCLE :
                         mode_text && !strcasecmp(mode_text,"fixed") ? DAYNIGHT_FIXED : DAYNIGHT_GAME;
@@ -448,10 +684,27 @@ static void carbon_dn_drive(uint32_t tod, int refresh) {
     if (carbon_dn_menu_policy) carbon_dn_menu_policy(&mode, &hour);
     double rate = carbon_dn_number("NFS_TEST_DAYNIGHT_RATE",DAYNIGHT_SECONDS_PER_HOUR,.000001,1e9);
     double start = carbon_dn_number("NFS_TEST_DAYNIGHT_START",NAN,0,24);
-    carbon_dn_step(&carbon_dn_policy,&input,mode,hour,rate,start,&output);
+    if (prologue && !carbon_dn_in_prologue) {
+        /* Seed the roam hour as well as the held race hour, even if an
+         * earlier scene has already initialized the process clock. */
+        if (!isfinite(start)) start = 0;
+        carbon_dn_policy.ready = carbon_dn_policy.in_race = carbon_dn_policy.phase_valid = 0;
+    }
+    carbon_dn_in_prologue = prologue;
+    DaynightMode policy = prologue && mode == DAYNIGHT_GAME ? DAYNIGHT_CYCLE : mode;
+    carbon_dn_step(&carbon_dn_policy,&input,policy,hour,rate,start,&output);
     carbon_dn_clock.hour = output.hour;
     carbon_dn_clock.weight = output.weight;
     carbon_dn_clock.ready = 1;
+    if (diag_on && input.dt == 0 &&
+        (postfx_look_variant("wateroff") || postfx_look_variant("wateron") || postfx_look_variant("watermask") ||
+         postfx_look_variant("waterplanar") || postfx_look_variant("water18off") ||
+         postfx_look_variant("water18on") || postfx_look_variant("water00off") ||
+         postfx_look_variant("water00on"))) {
+        diag_event("water_capture: hour=%.3f sim=%.6f camera=%.6f,%.6f,%.6f",
+            output.hour,carbon_dn_float(0x00B4CFD8u),
+            carbon_dn_float(0x00B70720u),carbon_dn_float(0x00B70724u),carbon_dn_float(0x00B70728u));
+    }
     if (diag_on && !refresh) {
         static uint64_t last;
         static double sum_dt;
@@ -485,6 +738,7 @@ void carbon_daynight_advance(Cpu *c, void (*original)(Cpu *)) {
     if (!tod || M32(0x00A99BBCu) != 6) {
         DaynightClockInput input = {0};
         DaynightClockOutput output = {0};
+        carbon_dn_in_prologue = 0;
         carbon_dn_step(&carbon_dn_policy,&input,DAYNIGHT_GAME,12,DAYNIGHT_SECONDS_PER_HOUR,NAN,&output);
         carbon_dn_clock.ready = carbon_dn_clock.blended = 0;
         original(c);
@@ -676,6 +930,7 @@ static void carbon_dn_constants(Cpu *c) {
         constants[1][3] = carbon_dn_clock.sample.night;
         memcpy(constants[2],carbon_dn_clock.record.ambient,3*sizeof(float));
         constants[2][3] = carbon_dn_clock.weight;
+        carbon_daylight_ambient(constants[2]);
         if (d65) {
             neutral[0] = .2126f;
             neutral[1] = .7152f;

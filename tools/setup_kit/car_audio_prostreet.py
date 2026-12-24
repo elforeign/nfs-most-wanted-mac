@@ -22,8 +22,9 @@ NO_SHIFT_BANK = 0xffffffff
 NG = 0x6d483f8f
 FILENAME = 0x0eb1c9d2
 SWEET_BANKS = 0xa7468316
-# McLaren F1 keeps the approved Carrera GT engine and Diablo exhaust.
-MCLARENF1_NG = {0x9aed4ffe: 0xd7710154, 0xb3186761: 0xd2673aa2}
+# McLaren F1 uses its retail references (114/127) for both files: the repack points the
+# car at the Carrera GT engine and Diablo exhaust, but its NG table still holds these.
+MCLARENF1_NG = {0x9aed4ffe: 0xedc60124, 0xb3186761: 0x018a6658}
 # Reviewed additions; other source cars remain outside the import contract.
 CARS = frozenset('997GT2 997GT3 BMWM3E92 BMWMZ4 CIVICHB CIVICSI CORVETTE67 COSWORTH CTSV DBR9 FOCUSST GTO65 GTRPROTO INTEGRALS INTEGRATYPER IS350 LANCEREVOX LEONCUPRA MCLARENF1 MUSTANG03 NSX RS4 RSX S2000 S3 S4 SILVIA SKYLINER35 SOLSTICEGXP TTN VEYRON'.split())
 

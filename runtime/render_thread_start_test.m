@@ -30,6 +30,48 @@ void diag_event(const char *fmt, ...) { (void)fmt; }
 - (MTLTextureUsage)usage { return MTLTextureUsageRenderTarget; }
 @end
 
+@interface FilterSink : NSObject
+@property unsigned draws;
+@end
+@implementation FilterSink
+- (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)p { return self; }
+- (void)endEncoding {}
+- (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i {}
+- (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)k { ++_draws; }
+@end
+
+static int filter_checks(void) {
+    RTCmd *frame=render_list_cmd();
+    id<MTLCommandBuffer> cb=(id)frame;
+    MTLRenderPassDescriptor *p=[MTLRenderPassDescriptor renderPassDescriptor];
+    id<MTLTexture> taps[]={(id)[FakeResolveTexture new],(id)[FakeResolveTexture new],(id)[FakeResolveTexture new]};
+    id<MTLTexture> samples=(id)[FakeResolveTexture new];
+    p.colorAttachments[0].texture=samples;
+    frame->redirected_resolve=[p copy];
+    unsigned order[]={1,3,2,1,2,1};
+    for (unsigned i=0;i<6;++i) {
+        p.colorAttachments[0].texture=taps[order[i]-1];
+        id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:p];
+        rt_pc_filter(cb,order[i]);
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+    }
+    FilterSink *sink=[FilterSink new];
+    replay_commands(frame,(id)sink,1);
+    if (sink.draws!=6) return 6; // PC fallback still needs every pass
+    rt_discard_resolved_samples(cb,samples);
+    sink.draws=0;
+    replay_commands(frame,(id)sink,1);
+    if (sink.draws) return 7;
+    id<MTLRenderCommandEncoder> reader=[cb renderCommandEncoderWithDescriptor:[MTLRenderPassDescriptor renderPassDescriptor]];
+    [reader setFragmentTexture:taps[2] atIndex:0];
+    [reader endEncoding];
+    replay_commands(frame,(id)sink,1);
+    if (sink.draws!=6) return 8;
+    printf("PASS PC filters: fallback 6, full treatment 0, later consumer 6\n");
+    return 0;
+}
+
 static int world_resolve_checks(void) {
     id<MTLTexture> samples = (id)[FakeResolveTexture new];
     id<MTLTexture> original = (id)[FakeResolveTexture new];
@@ -62,7 +104,7 @@ static int world_resolve_checks(void) {
     rt_render_list_replay(list, encoder);
     if (rt_redirect_color_resolve(cb, samples, original, destination)) return 5;
     printf("PASS resolve redirected, dead samples discarded, later readers and aliased destinations preserved\n");
-    return 0;
+    return filter_checks();
 }
 
 int main(int argc, char **argv) {

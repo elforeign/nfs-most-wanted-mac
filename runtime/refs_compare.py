@@ -15,7 +15,7 @@ import sys
 import numpy as np
 from PIL import Image
 
-NAMES = ["chase", "hood", "rain", "title", "menu"]
+NAMES = ["chase", "hood", "rain", "title", "menu", "full"]
 BLOCK = 8
 BLOCK_TOL = 12.0
 # Percent of blocks allowed to change, per frame: at least twice the worst run-to-run noise measured on the single-launch
@@ -24,7 +24,10 @@ BLOCK_TOL = 12.0
 # against the reference in 6 solo captures, one of them with a 60 ms frame at sim 20.7 s (BOOT_DIAG_HITCH=20.7:60), which
 # without the lockstep clock gave 9.7 % (gate.KlTdlx's 6.4 % failure); the mirror with NFS_MIRROR_FOG=off changes 4.3 %
 # of the frame (73 % of the mirror's blocks), which passed the old 6 % limit and fails this one.
-MAX_BLOCKS = {"chase": 3.0, "hood": 5.0, "rain": 4.0, "title": 4.0, "menu": 4.0}
+# chase 3.0 -> 1.5 (2026-12-22): with loading on the locked clock it changes at most 0.10 %, and shadows off is 2.67 %.
+# full (2026-12-23): 0.01-0.12 % between 5 runs of two builds. Lowest detail 10.75 %, scenery detail Low 5.85 %, shadows off 2.65 %, road
+# reflection off 2.34 %, car reflection off 1.91 %: all fail. Not seen: texture filtering Bilinear, 0.02 %.
+MAX_BLOCKS = {"chase": 1.5, "hood": 5.0, "rain": 4.0, "title": 4.0, "menu": 4.0, "full": 1.0}
 # The rain frame looks at the road only (rows 340-470: the wet-road reflection and the X360 rain ripples, which the other
 # frames' 8 px / 12 level blocks barely see) through coarser, more sensitive blocks (16 px, 4 levels): the lens drops and
 # streaks that move from run to run are small and sparse, so they average out there, while a missing reflection or PC
@@ -38,6 +41,16 @@ MAX_BYTES = 200 * 1024
 
 def load(path):
     return np.asarray(Image.open(path).convert("RGB")).astype(np.float32)
+
+
+def clock_differs(a, b):
+    # At 60 Hz a one-tick offset changes the hundredths digit. Compare its
+    # bright strokes only, ignoring the scenery behind the translucent HUD.
+    def digit(im):
+        h, w = im.shape[:2]
+        red = im[54*h//720:72*h//720, 1244*w//1280:1258*w//1280, 0]
+        return np.maximum(red, 128)
+    return a.shape == b.shape and np.abs(digit(a) - digit(b)).mean() > 8
 
 
 def blocks(a, block=BLOCK):
@@ -93,6 +106,9 @@ def check(refdir, newdir, diffdir):
         except (OSError, ValueError) as e:
             bad.append("%s: cannot decode image: %s" % (name, e))
             continue
+        if name in ("chase", "rain", "hood", "full") and clock_differs(ref, new):
+            print("REFS FAIL: %s: race clocks differ" % name)
+            return 4
         m = measure(ref, new, name)
         if m is None:
             bad.append("%s: size %dx%d, reference %dx%d" % (name, new.shape[1], new.shape[0], ref.shape[1], ref.shape[0]))
@@ -130,6 +146,16 @@ def accept(newdir, refdir):
     return 0
 
 
+def shrink(src, dst):
+    """The 4K capture as a 1280x720 picture (3x3 box average)."""
+    im = Image.open(src).convert("RGB")
+    if im.size != (3840, 2160):
+        print("REFS: %s is %dx%d, expected 3840x2160" % (src, im.width, im.height))
+        return 1
+    im.reduce(3).save(dst)
+    return 0
+
+
 def noise(dirs):
     for name in NAMES:
         ims = [load(find(d, name)) for d in dirs if find(d, name)]
@@ -146,6 +172,8 @@ if __name__ == "__main__":
         sys.exit(check(*sys.argv[2:5]))
     if len(sys.argv) == 4 and sys.argv[1] == "accept":
         sys.exit(accept(*sys.argv[2:4]))
+    if len(sys.argv) == 4 and sys.argv[1] == "shrink":
+        sys.exit(shrink(*sys.argv[2:4]))
     if len(sys.argv) >= 4 and sys.argv[1] == "noise":
         sys.exit(noise(sys.argv[2:]))
     print(__doc__)

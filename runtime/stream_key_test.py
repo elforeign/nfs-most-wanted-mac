@@ -64,7 +64,7 @@ def function(text, signature):
 
 
 def quit_source(app):
-    return (function(app,'static void quit_now(')+'\n'
+    return ('static void stop_play_timer(void) {}\n' + function(app,'static void quit_now(')+'\n'
             '@interface KeyQuitDelegate : NSObject { int quitting; }\n@end\n'
             '@implementation KeyQuitDelegate\n'+
             function(app,'- (NSApplicationTerminateReply)applicationShouldTerminate:')+'\n'+

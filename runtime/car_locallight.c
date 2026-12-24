@@ -1,8 +1,4 @@
-// Nearby scenery lights add an independent diffuse term to cars at night.
-// The shipped three-light rig (including its specular light) is never modified.
-// Sum in-range lamps, using the scenery falloff or the street-flare radius fade,
-// then apply the existing 0.75 gain and 0.8 total luminance ceiling.
-// Lamp positions and mesh vertices share the rig's car-local space.
+// Street flares use car-local space and leave the shipped three-light rig intact.
 #include "host.h"
 #include "night_lamps.h"
 #include "car_locallight.h"
@@ -15,7 +11,7 @@
 #include <string.h>
 #include <strings.h>
 int car_locallight_on;
-int car_lamp_reflections_on;
+int car_lamp_reflections_on, car_light_sum_on;
 
 int postfx_look_variant(const char *);
 int car_lamp_reflections_active(void) {
@@ -74,10 +70,15 @@ static void gather(const float position[3], const float (*rows)[3], float pool_s
         if (pool_scale > 0) {
             lamp->pool.numerator = luma(l->rgb) * night_lamp_gain(l);
             lamp->pool.soft = night_lamp_soft(l);
+            // Low tunnel points can face the rear panel squarely while grazing
+            // the lane. Weight by upward road incidence at the car, using the
+            // lamp's soft core to keep the direction smooth through a point.
+            if (l->gain > 0)
+                lamp->pool.numerator *= fmaxf(d[2], 0) / fmaxf(distance, sqrtf(.5f * lamp->pool.soft));
             lamp->pool.radius2 = radius2;
             continue;
         }
-        float w = (l->gain > 0 ? l->gain / (2 * d2 + l->soft) : 1) * (1 - d2 / radius2);
+        float w = 1 - d2 / radius2;
         for (int k = 0; k < 3; ++k) lamp->rgb[k] = l->rgb[k] * w;
         total += luma(lamp->rgb);
     }
@@ -102,7 +103,7 @@ static float light_luma(const CarLocalLight *light) {
             float t = fminf(1, fmaxf(0, (d2 / lamp->pool.radius2 - .25f) / .75f));
             sum += lamp->pool.numerator * (1 - t*t*(3 - 2*t)) / (2*d2 + lamp->pool.soft);
         }
-        return light->pool_scale * NIGHT_LIGHT_KNEE * -expm1f(-sum / NIGHT_LIGHT_KNEE);
+        return light->pool_scale * NIGHT_LIMIT(sum, NIGHT_LIGHT_KNEE);
     }
     for (unsigned i = 0; i < light->lamps; ++i) sum += luma(light->lights[i].rgb);
     return sum;
@@ -263,6 +264,11 @@ void car_locallight_constants(float out[CAR_LOCAL_LIGHT_CONSTANTS][4]) {
         out[14][3] = selected.pool_scale;
         out[15][3] = !(diag_on && postfx_look_variant("lampreflnolobe"));
     }
+    // Pool records use only xy for emission. z holds exposure before lamp level.
+    if (car_light_sum_on && selected.pool_scale > 0 && !(diag_on && postfx_look_variant("carsumoff")))
+        out[13][2] = daynight_headlight_scale() / NIGHT_LIGHT_DIFFUSE;
+    else if (diag_on && selected.pool_scale > 0 && postfx_look_variant("rolloffold"))
+        out[13][2] = -1.f; // Held default-path comparison, distinct from positive summed exposure.
     for (unsigned i = 0; i < selected.lamps; ++i) {
         const CarLocalLamp *lamp = &selected.lights[i];
         if (selected.pool_scale > 0 ? !(lamp->pool.numerator > 0) : !(luma(lamp->rgb) > 0)) continue;
@@ -294,12 +300,9 @@ void car_locallight_apply(uint32_t context, uint32_t position, uint32_t local_wo
     if (local_world)
         for (int r = 0; r < 3; ++r) for (int k = 0; k < 3; ++k) rows[r][k] = MF32(local_world + 16 * r + 4 * k);
     CarLocalLight *g = &slot->light;
-    if (level > 1) level = 1;
-    float pool_scale = 0;
-    if (car_lamp_reflections_active() && daynight_lamps_active && headlights_night_enabled()) {
-        float unit = daynight_headlight_scale();
-        if (unit > 1) pool_scale = unit * level / NIGHT_LIGHT_DIFFUSE;
-    }
+    level = fminf(level, 1);
+    float pool_scale = car_lamp_reflections_active() && daynight_lamps_active && headlights_night_enabled()
+        ? night_light_scale(daynight_headlight_scale(), level).pool : 0;
     gather(p, local_world ? rows : NULL, pool_scale, g);
     if (!pool_scale)
         for (unsigned i = 0; i < g->lamps; ++i)
@@ -311,12 +314,15 @@ void car_locallight_apply(uint32_t context, uint32_t position, uint32_t local_wo
     if (diag_on && !postfx_look_variant("carlightzero")) count(g, p, level, light_luma(g));
 }
 
-__attribute__((constructor)) static void car_locallight_register(void) {
+void car_locallight_configure(void);
+__attribute__((constructor)) void car_locallight_configure(void) {
     const char *e = getenv("NFS_CAR_LOCALLIGHT");
     car_locallight_on = !(e && !strcmp(e, "0"));
     e = getenv("NFS_LAMP_REFLECTIONS");
 #if NFS_GAME == NFS_GAME_MW
     car_lamp_reflections_on = !(e && (!strcmp(e, "0") || !strcasecmp(e, "off")));
+    e = getenv("NFS_CAR_LIGHT_SUM");
+    car_light_sum_on = e && (!strcmp(e, "1") || !strcasecmp(e, "on"));
 #endif
     daynight_register_car_light(car_locallight_on ? car_locallight_apply : NULL);
 }

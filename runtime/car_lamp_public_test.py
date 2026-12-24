@@ -75,7 +75,7 @@ OLD_HELPER = '''static float4 carbon_lamp(float4 tex, float4 light, float shade,
 }'''
 PINS = {
     'mat_replace': '090cc8b487bfc4667782ada08b4f0757ce78ae0f3f053d538510d3e8ea50a45c',
-    'mat_replace_profile': '2934e2540fbb90d18704ceff64e1988564a5f46979869d9d42c0f60092b51670',
+    'mat_replace_profile': '43016d2fab7abbdb5257632ced5dc7a1806d069e4b144cf787ac32b94781461e',
     'car_vs_patch': '4b6bd0861f07ce6f90635f80c349de728b2d3e6a8b4b2aa41a8aeaac35afe29a',
     'car_t0_ps_patch': '2d3ebd34e24953de29673b1c094b5802c68ce8218262cc29f1f3c9ce29fbf316',
 }

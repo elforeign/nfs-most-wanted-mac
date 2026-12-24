@@ -31,7 +31,7 @@
   "bindings": {
     "carbon_envcube.m": {
       "source": "carbon_envcube.h",
-      "sha256": "63f02d4c1323272057102a4d1c284b01bbc4c9b7ebe27f5f55d10ba94e9fb699",
+      "sha256": "bcc0fd405860381547b992cbb31dad83edc871c9b9b88f6b7a1306d8b98215a4",
       "functions": {
         "carbon_envcube_allocate": {
           "write": [

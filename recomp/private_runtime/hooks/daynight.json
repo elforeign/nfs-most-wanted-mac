@@ -88,6 +88,28 @@
       },
       "provider": "carbon_daynight_set",
       "job": "J4"
+    },
+    {
+      "address": "0073E3B0",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "0073E3B0",
+        "length": 16,
+        "sha256": "d6fb0bbcad2e62c812a9afa85206e549148c6ddc7bc08bbdfb43916e67072824"
+      },
+      "provider": "carbon_water_setup",
+      "job": "PalmontWater"
+    },
+    {
+      "address": "007D1C90",
+      "image_sha256": "baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3",
+      "witness": {
+        "start": "007D1C90",
+        "length": 16,
+        "sha256": "827c49bc02fe753d17f160da224800efec625d72e605cb17e1399c03cdf345d0"
+      },
+      "provider": "carbon_water_weather",
+      "job": "PalmontWater"
     }
   ]
 }

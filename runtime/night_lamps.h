@@ -8,21 +8,20 @@ typedef struct {
 } NightLamp;
 
 #define NIGHT_LAMP_WARM_K 2700.f
-static inline float night_lamp_gain(const NightLamp *lamp) {
-    return lamp->gain > 0 ? lamp->gain : 2.f * 35.f;
-}
-static inline float night_lamp_soft(const NightLamp *lamp) {
-    return lamp->gain > 0 ? lamp->soft : 18.f;
-}
+// Inverse square with a 3 m core. Dense tunnel fixtures use a tenth of street gain.
+#define NIGHT_LAMP_SCENERY .1f
+static inline float night_lamp_gain(const NightLamp *lamp) { return 2.f * 35.f * (lamp->gain > 0 ? NIGHT_LAMP_SCENERY : 1.f); }
+static inline float night_lamp_soft(const NightLamp *lamp) { (void)lamp; return 18.f; }
 
-// Shared by the world receiver pass and the forward car material.
-#define NIGHT_LAMP_RADIANCE_MSL \
+// Sum incident lux before limiting. Use the same expression in C diagnostics and Metal.
+// Parentheses keep the host tgmath macro out of generated Metal.
+#define NIGHT_LIMIT(lux,knee) ((knee)*(1.f-(exp)(-(lux)/(knee))))
+#define NIGHT_STRING_(x) #x
+#define NIGHT_STRING(x) NIGHT_STRING_(x)
+#define NIGHT_LIMIT_MSL "\n#define night_lamp_shoulder(lux,knee) " NIGHT_STRING(NIGHT_LIMIT(lux,knee)) "\n"
+#define NIGHT_LAMP_RADIANCE_MSL NIGHT_LIMIT_MSL \
 "static float night_lamp_incident(float d2,float numerator,float soft,float inner2,float outer2,float incidence) {\n" \
-"    return numerator*(1.f-smoothstep(inner2,outer2,d2))*incidence/max(2.f*d2+soft,1e-6f);\n" \
-"}\n" \
-"static float night_lamp_shoulder(float lux,float knee) {\n" \
-"    return knee*(1.f-exp(-lux/knee));\n" \
-"}\n"
+"    return numerator*(1.f-smoothstep(inner2,outer2,d2))*incidence/max(2.f*d2+soft,1e-6f);\n}\n"
 
 // Owned by the streamed list. Reacquire after any load/unload or call that refreshes it.
 const NightLamp *night_lamps_current(unsigned *count);

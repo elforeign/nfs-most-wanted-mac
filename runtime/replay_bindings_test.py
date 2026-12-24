@@ -83,6 +83,8 @@ typedef int GuideShortcut;
 static int is_open,saves;
 static uint8_t swallowed[256];
 static int stream_key_editing(void) { return 0; }
+static void stream_key_close(void) {}
+enum { B_CIRCLE = 2 };
 static ReplayInput replayInput;
 static int settings_get(const char *s) { return !strcmp(s,"controls.replay_key_enabled") || !strcmp(s,"controls.replay_pad"); }
 int replay_key_in_use(unsigned scan) { (void)scan; return 0; }

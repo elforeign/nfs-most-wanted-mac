@@ -1,3 +1,4 @@
+// CreateFileA returns 3/3 audio memory handles, 0/3 with the overlay branch disabled.
 // Native translated archive proof, fake 4 GB guest memory; no speed entry/game.
 // server_loader_test.py injects the production boot helpers before this harness.
 // 2026-10-27: 829/829 checks pass; attach-failure unwind 21/21. 32 rehost
@@ -37,9 +38,15 @@ int x360_arrest_path(const char *g, char *h, size_t n) { (void)g; (void)h; (void
 int gamelang_path(const char *g, char *h, size_t n) { (void)g; (void)h; (void)n; return 0; }
 int car85_path(const char *g, char *h, size_t n) { (void)g; (void)h; (void)n; return 0; }
 int x360audio_open(const char *w, const char *h) { (void)w; (void)h; return -1; }
-int x360music_open(const char *w, X360MusicHandle *h) { (void)w; (void)h; return 0; }
-int x360copspeech_open(const char *w, X360MusicHandle *h) { (void)w; (void)h; return 0; }
-int x360nisaudio_open(const char *w, X360MusicHandle *h) { (void)w; (void)h; return 0; }
+static const char *audio_paths[] = {"SOUND/PFDATA/MW_Music.mus", "SOUND/SPEECH/CopSpeech.big", "SOUND/STREAMS/NISAudio.big"};
+static int audio_open(const char *w, X360MusicHandle *h, unsigned i) {
+    if (strcmp(w, audio_paths[i])) return 0;
+    *h = (X360MusicHandle){.data = (const uint8_t *)audio_paths[i], .size = strlen(w)};
+    return 1;
+}
+int x360music_open(const char *w, X360MusicHandle *h) { return audio_open(w, h, 0); }
+int x360copspeech_open(const char *w, X360MusicHandle *h) { return audio_open(w, h, 1); }
+int x360nisaudio_open(const char *w, X360MusicHandle *h) { return audio_open(w, h, 2); }
 size_t x360music_read(X360MusicHandle *h, void *p, size_t n) { (void)h; (void)p; (void)n; unexpected("x360music_read"); return 0; }
 int64_t x360music_seek(X360MusicHandle *h, int64_t d, unsigned m) { (void)h; (void)d; (void)m; unexpected("x360music_seek"); return 0; }
 static unsigned checks, failures;
@@ -115,6 +122,12 @@ static void shims(Cpu *c, const char *path) {
     struct timespec times[] = {{1700000000, 123456700}, {1700000100, 987654300}};
     CHECK(futimens(fd, times) == 0);
     close(fd);
+    for (unsigned i = 0; i < 3; ++i) {
+        uint32_t h = api(c, "CreateFileA", 7, (uint32_t[]){gstr(audio_paths[i]), 0x80000000, 3, 0, 3, 0, 0});
+        X360MusicHandle *music = handle_music(h);
+        CHECK(music && music->data == (const uint8_t *)audio_paths[i]);
+        if (music) CHECK(api(c, "CloseHandle", 1, (uint32_t[]){h}) == 1);
+    }
     uint32_t handle = api(c, "CreateFileA", 7, (uint32_t[]){gstr("SERVER.CFG"), 0x80000000, 3, 0, 3, 0, 0});
     CHECK(handle != 0xffffffff);
     fd = handle_fd(handle);

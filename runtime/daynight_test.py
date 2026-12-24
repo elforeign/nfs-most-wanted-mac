@@ -1,23 +1,25 @@
 """Full-orbit and actual-hook proof, no game or private inputs required.
+Midnight red is 0.030 private / 0.0375 public, 0 with the red channel dropped.
 
 Tolerance 1e-6: n=0 preserves the block byte for byte; n=1 equals the night
 record; 99 intermediate weights check every field independently. Broken ambient
 and retail swing-back variants must fail their numerical checks. Production and
-public fallback: 2,323 mix checks, max error 5.96e-8; 14,314 total numeric checks,
+public fallback: 2,331 mix checks, max error 5.96e-8; 14,287 total numeric checks,
 max error 1.20e-7. Missing ambient fails by 0.00178000331 at n=.01; retail
 swing-back gives midnight sunZ +0.137284 instead of -0.877583 (error 1.014867).
 Clock rate (150 s per game hour, 60 real minutes per day): from hour 3, dt 150 s must
 give hour 4 and 24 more steps (3600 s) hour 4 again. With the old 90 s constant the
 rate_broken variant fails: hour 4.66666651 instead of 4 (error 0.667); new constant: exact.
+At the horizon the rear receives .300000 of the two sky colours, versus
+0 on the original hook and in sky_broken. Up/down receive .600000/0.
 The harness compiles the production daynight.h interface as well as all three hooks.
 Private expansion: 4 public math definitions, 0 guest accesses/constructors;
-removing the MW fence gives 8 definitions, 61 guest tokens and 1 constructor.
+removing the MW fence gives 13 definitions, 70 guest tokens and 1 constructor.
 Registration has zero calls while Off; omitted sun weight fails by .300000012.
 Cars follow the hour (NFS_DAYNIGHT_CARS): the in-game rig's light 0 luminance at
-midnight over noon, as fed by the elSetupLights hook, is 0.070506 (expected
-Y(night sun)/Y(day sun) 0.070506; noon equals the shipped rig 0.744170 exactly).
-With the switch off or the scaling removed (cars_broken) it stays 1: fails by 0.929494.
-Default car/world night attenuation ratio: 1; old default 14.1832275, rejected.
+midnight over noon was 5.334957 under cloud and is now 0.423035 in both
+weathers. Noon remains exactly 1. With scaling removed the ratio stays 1
+(cars_broken, error 0.576965). Default car/world ratio 1, old default 2.363871.
 The expanded layer checker finds 0 MW reads with the fence, 2 without it.
 """
 from pathlib import Path
@@ -114,13 +116,30 @@ static float car_sun_y(uint32_t tod, double hour, uint32_t rig, int views) {
     float v[3]; for(int i=0;i<3;i++) v[i]=read_float(CONTEXT+0x10+4*i);
     return luma(v);
 }
+// NFS_DUSK_LOOK=off: the night factor is exactly the previous one, all day.
+static float previous_night(double h) {
+    float x=(float)(h<12 ? (h-5)/2 : (h-17)/2);
+    x=fmaxf(0,fminf(1,x)); x=x*x*(3-2*x);
+    return h<12 ? 1-x : x;
+}
 int main(void) {
+    const char *look=getenv("NFS_DUSK_LOOK");
+    int off=look && !strcmp(look,"off");
+    if(off) {
+        for(int i=0;i<=24000;i++) {
+            DaynightSample s; daynight_sample(i*.001,3.28f,.5f,&s);
+            if(s.night!=previous_night(i*.001)) { fprintf(stderr,"FAIL dusk off: night %.9g at %.3f h, previously %.9g\n",s.night,i*.001,previous_night(i*.001)); return 1; }
+        }
+    }
+    float half=off ? .5f : 304.f/729;
     DaynightRecord day=day_record(), night, got;
     daynight_night_record(&night);
     // MW night record: PC retail x6 (diffuse, specular, ambient), sky and haze x1.5; ambient power unchanged.
     close_value(night.diffuse[2],.055f*6,"night diffuse"); close_value(night.specular[2],.055f*6,"night specular");
     close_value(night.ambient[2],.035f*6,"night ambient"); close_value(night.ambient[3],4,"night ambient power");
-    close_value(night.sky[2],DN_SKY_B*1.5f,"night sky"); close_value(night.haze[2],.045f*1.5f,"night haze");
+    close_value(night.sky[0],DN_SKY_R*1.5f,"night sky red");
+    close_value(night.sky[1],DN_SKY_G*1.5f,"night sky green");
+    close_value(night.sky[2],DN_SKY_B*1.5f,"night sky blue"); close_value(night.haze[2],.045f*1.5f,"night haze");
     for(int i=0;i<=100;i++) {
         float n=i/100.0f;
         got=day;
@@ -139,9 +158,9 @@ int main(void) {
     close_value(noon.phase,.5f,"noon.phase");
     close_value(dawn.phase,.05f,"dawn.phase");
     close_value(dusk.phase,.95f,"dusk.phase");
-    close_value(noon.night,0,"noon.n"); close_value(dusk.night,.5f,"dusk.n");
+    close_value(noon.night,0,"noon.n"); close_value(dusk.night,half,"dusk.n");
     close_value(midnight.night,1,"midnight.n");
-    close_value(dawn.night,.5f,"dawn.n");
+    close_value(dawn.night,half,"dawn.n");
     close_value(midnight.sun[2],-cosf(.5f),"midnight sun below horizon");
     assert(midnight.moon && !noon.moon);
     for(int i=0;i<3;i++) {
@@ -157,7 +176,7 @@ int main(void) {
         close_value(norm,1,"unit orbit");
         assert(a.night>=0 && a.night<=1);
         if(h>7 && h<17) close_value(a.night,0,"day plateau");
-        if(h>19 || h<5) close_value(a.night,1,"night plateau");
+        if(h>=19.25 || h<=4.75) close_value(a.night,1,"night plateau");
     }
     G=calloc(1,0xA00000); assert(G);
     uint32_t tod=0x5000;
@@ -195,7 +214,12 @@ int main(void) {
         assert(M32(tod+4)==1);
         for(int view=0;view<3;view++) {
             c=cpu(tod); f_00769580(&c); abi(&c,0x4008);
-            record_io(tod,&got,0); check_record(&got,&day,&night,s.night);
+            DaynightRecord sky=day;
+            if(!off && (h==6 || h==18)) {
+                const float fill=1.4f*(304.f/729)*(2-304.f/729);
+                sky.ambient[0]+=.52f*fill; sky.ambient[1]+=.36f*fill; sky.ambient[2]+=.22f*fill;
+            }
+            record_io(tod,&got,0); check_record(&got,&sky,&night,s.night);
         }
     }
     assert(advances==1 && blends==16);
@@ -227,6 +251,49 @@ int main(void) {
     close_value(mid_y/noon_y,expect,"car sun follows the hour");
     float sky=read_float(CONTEXT+0x20)/(.55f*.40f);
     close_value(sky,luma(night.ambient)*night.ambient[3]/(luma(day.ambient)*day.ambient[3]),"car fills follow the sky");
+    // At the start grid the rear faces +X and both sky lights point away
+    // (elSetupLights X=-.41/-.57, Z=.64). Exercise the PC VS wrap term
+    // on the hook's actual context, normalized by its incident sky colour.
+    clock_weight=0;
+    for (int h=6;h<=18;h+=12) {
+        float sign=h==6 ? 1 : -1;
+        write_float(CONTEXT+0x54,-.41f*sign); write_float(CONTEXT+0x58,-.57f*sign);
+        write_float(CONTEXT+0x74,.64f); write_float(CONTEXT+0x78,.64f);
+        car_sun_y(tod,h,CAR_RIG,1);
+        float rear=0, top=0, bottom=0;
+        for(int l=1;l<=2;l++) {
+            float x=read_float(CONTEXT+0x50+4*l), z=read_float(CONTEXT+0x70+4*l);
+            float fill[3]; for(int i=0;i<3;i++) fill[i]=read_float(CONTEXT+0x10+16*l+4*i);
+            float scale=luma(fill)/car_light.sky;
+            // White paint must not turn lavender beside a neutral road: the shipped fills hold 1.5 to 1.8
+            // times as much blue as red, the road's light at this hour does not.
+            DaynightRecord road; record_io(tod,&road,0);
+            close_value(fill[2]/fill[0],road.ambient[2]/road.ambient[0],"horizon fill has the road light's blue");
+            close_value(fill[1]/fill[0],road.ambient[1]/road.ambient[0],"horizon fill has the road light's green");
+            rear+=scale*fmaxf(.1f+sign*x,0);
+            top+=scale*fmaxf(.1f+z,0);
+            bottom+=scale*fmaxf(.1f-z,0);
+        }
+        float fills=luma(RIG[1])*RIG[1][3]+luma(RIG[2])*RIG[2][3];
+        close_value(rear/fills,.3f,"horizon rear sky");
+        close_value(top/fills,.6f,"horizon upward sky");
+        close_value(bottom/fills,0,"horizon downward sky");
+    }
+    clock_weight=1;
+    // 00769580 selects the clear high-sun instance at +110 (selector zero).
+    M32(tod+0x118)=0x7000;
+    memcpy(G+0x7010,day.diffuse,sizeof day.diffuse);
+    memcpy(G+0x7020,day.ambient,sizeof day.ambient);
+    write_float(tod+0x160,1);
+    authored=(DaynightRecord){.diffuse={.03f,.04f,.05f},.ambient={.2f,.2f,.2f,4}};
+    car_sun_y(tod,12,CAR_RIG,1);
+    assert(car_light.sun==1 && car_light.sky==1);
+    float cloudy=car_sun_y(tod,0,CAR_RIG,1)/noon_y;
+    printf("cloudy midnight %.6f clear %.6f noon 1\n",cloudy,mid_y/noon_y);
+    close_value(cloudy,mid_y/noon_y,"cloudy midnight key");
+    close_value(read_float(CONTEXT+0x20)/(.55f*.40f),sky,"cloudy midnight fills");
+    authored=day;
+    write_float(tod+0x160,0);
     close_value(car_sun_y(tod,0,0x00900000u,1),luma(RIG_SUN),"other rigs untouched");
     cars_enabled=0;
     close_value(car_sun_y(tod,0,CAR_RIG,1),luma(RIG_SUN),"car switch off leaves the rig");
@@ -355,14 +422,18 @@ def main():
             'scale_old_broken': source.replace('#define DN_NIGHT_LIGHT_SCALE 6.0f', '#define DN_NIGHT_LIGHT_SCALE 3.0f'),
             'rate_broken': source.replace('#define SECONDS_PER_GAME_HOUR 150.0', '#define SECONDS_PER_GAME_HOUR 90.0'),
             'weight_broken': source.replace('after.diffuse[i] *= clock_weight;', '(void)clock_weight;'),
-            'cars_broken': source.replace('write_float(a + 4 * i, rgb[i] * f);', '(void)f;'),
+            'sky_broken': source.replace('clock_weight * clock_weight;', '1.0f;'),
+            'cars_broken': source.replace('write_float(a + 4 * i, mix(car_light.hue[i] * y, rgb[i], own) * f);', '(void)f, (void)y;'),
+            'blue_fill_broken': source.replace('postfx_look_variant("fillblue")) ? directional : 1;', 'postfx_look_variant("fillblue")) ? 1 : 1;'),
             'default_cars_broken': source.replace(
                 'cars_enabled = enabled && !(e && (!strcmp(e, "0") || !strcasecmp(e, "off")));',
                 ORIGINAL_CAR_DEFAULT),
+            'dusk_off': source,
+            'dusk_ignored': source.replace('getenv("NFS_DUSK_LOOK")', 'getenv("NFS_DUSK_IGNORED")'),
             'public': source,
         }
         for name, text in variants.items():
-            assert name in ('production', 'public') or text != source
+            assert name in ('production', 'public', 'dusk_off') or text != source
             candidate = scratch / (name + '.c')
             candidate.write_text(text)
             binary = scratch / name
@@ -375,14 +446,15 @@ def main():
                 variant_flags = flags[:-2]
             subprocess.run(variant_flags + [f'-DDAYNIGHT_SOURCE="{candidate}"', str(harness), '-o', str(binary)], check=True)
             result = subprocess.run([str(binary)], text=True, capture_output=True,
-                                    env=dict(os.environ, NFS_DAYNIGHT='off'))
+                                    env=dict(os.environ, NFS_DAYNIGHT='off',
+                                             **({'NFS_DUSK_LOOK': 'off'} if name.startswith('dusk_') else {})))
             if name == 'production':
                 env = dict(os.environ, NFS_WORLD_LIGHTING='neutral-d65',
                            NFS_DAYNIGHT='off', NFS_DAYNIGHT_CARS='on', NFS_TEST_DAYNIGHT_HOUR='0')
                 neutral = subprocess.run([str(binary)], text=True, capture_output=True, env=env)
                 assert neutral.returncode == 0, neutral.stderr
                 print(neutral.stdout.strip().splitlines()[-1])
-            if name.endswith('_broken'):
+            if name.endswith(('_broken', '_ignored')):
                 assert result.returncode != 0 and 'FAIL ' in result.stderr, result.stdout + result.stderr
                 print('PASS rejected ' + name + ': ' + result.stderr.strip().splitlines()[0])
             else:
@@ -390,5 +462,29 @@ def main():
                 print(name + ': ' + result.stdout.strip())
 
 
+def dusk(dusk_png, midnight_png):
+    """Race 15.1.1, sim 12. Open sky between the trees just below the HUD.
+    Before: mean 21.0/28.3, sky R-B -6.4/-6.1 at 18:18/00:00.
+    After: mean 34.7/27.7, sky R-B 48.3/-6.1 at the same hours.
+    """
+    from PIL import Image, ImageStat
+
+    def measure(path):
+        im = Image.open(path).convert('RGB')
+        w, h = im.size
+        sky = im.crop((int(.455*w), int(.14*h), int(.495*w), int(.19*h)))
+        red, _, blue = ImageStat.Stat(sky).mean
+        return sum(ImageStat.Stat(im).mean) / 3, red - blue
+
+    mean, warmth = measure(dusk_png)
+    night, cool = measure(midnight_png)
+    passed = mean >= night + 5 and warmth >= cool + 10
+    print(f'{"PASS" if passed else "FAIL"} 18:18/00:00 mean {mean:.1f}/{night:.1f} sky R-B {warmth:.1f}/{cool:.1f}')
+    raise SystemExit(not passed)
+
+
 if __name__ == '__main__':
+    import sys
+    if sys.argv[1:2] == ['--dusk']:
+        dusk(*sys.argv[2:])
     main()

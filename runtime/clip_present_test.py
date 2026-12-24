@@ -82,6 +82,9 @@ static id<MTLTexture> hdr_present_tex, present_tex;
 static id<MTLCommandBuffer> cmd;
 static dispatch_queue_t present_q;
 static int hdr_output_on, diag_on, hdr_output_requested, presenting;
+enum { HDR_DIRECT = 3 };
+static int cliprec_active(void) { return 1; }
+static id<MTLTexture> hdr_linear_frame(id<MTLCommandBuffer> cb,id<MTLTexture> src,id<MTLTexture> dst,int recording) { (void)cb;(void)src;(void)dst;(void)recording;abort(); }
 static uint64_t hdr_nil_drawables;
 typedef struct { double duration_ms; } RenderPresentation;
 static float render_hdr_headroom(void) { return expected_headroom; }

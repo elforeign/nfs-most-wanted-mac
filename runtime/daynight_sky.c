@@ -9,7 +9,11 @@
 #include <strings.h>
 
 static int enabled;
+static int dusk_look;
+static int dusk_zenith = 1; // NFS_DUSK_ZENITH: 0 off, 1 car reflections, 2 the visible sky too
 static int sun_context;
+int sun_screen;
+static int sun_hide;
 static unsigned sun_draws, sun_polys;
 static int moon_flare_context;
 static unsigned moon_flare_draws[32], moon_flare_polys[32];
@@ -20,6 +24,12 @@ __attribute__((constructor)) static void sky_configure(void) {
     // the moon's bearing and no night dome while the clock runs by default.
     const char *e = getenv("NFS_DAYNIGHT");
     enabled = lighting_env_d65() || !(e && (!strcmp(e, "0") || !strcasecmp(e, "off")));
+    e = getenv("NFS_SUN_HIDE");
+    sun_hide = !(e && (!strcmp(e, "0") || !strcasecmp(e, "off")));
+    e = getenv("NFS_DUSK_LOOK");
+    dusk_look = !(e && (!strcmp(e, "0") || !strcasecmp(e, "off")));
+    e = getenv("NFS_DUSK_ZENITH");
+    dusk_zenith = !(e && *e) ? 1 : !strcmp(e, "0") || !strcasecmp(e, "off") ? 0 : !strcasecmp(e, "sky") ? 2 : 1;
 }
 
 void daynight_sky_configure(void);
@@ -27,7 +37,7 @@ void daynight_sky_configure(void) { sky_configure(); }
 
 // J2 exposes the sampled orbit in the object, but no clock accessor. The phase
 // identifies daylight; at its endpoints the opposing light's positive Z gives
-// the distance below the horizon. Only the first hour matters to the blend.
+// the distance below the horizon. The blend ends 75 minutes past it (60 with NFS_DUSK_LOOK=off).
 float daynight_sky_factor(float phase, float light_z, float tilt) {
     if (!isfinite(phase) || !isfinite(light_z) || !isfinite(tilt)) return 0;
     double hour;
@@ -65,7 +75,20 @@ void f_00503830(Cpu *c) {
 void f_006D04E0_orig(Cpu *c);
 void f_006D04E0(Cpu *c) {
     if (sky_night() > .001f) { c->esp += 8; return; } // ret 4
+    if (c->ecx != 0x93e018u || !sun_hide) {
+        if (diag_on && c->ecx == 0x93e018u) sun_screen = -1;
+        f_006D04E0_orig(c);
+        sun_screen = 0;
+        return;
+    }
+    // Let the guest read the latest fraction unfiltered. render_draw applies
+    // the bounded two-sample average before SunInfo builds the glare layers.
+    float weight = MF32(0x93e020);
+    MF32(0x93e020) = 1;
+    sun_screen = 1;
     f_006D04E0_orig(c);
+    sun_screen = 0;
+    MF32(0x93e020) = weight;
 }
 
 // The skybox effect's three complete ps_1_1 bytecode programs, including CTAB.
@@ -162,6 +185,16 @@ static const char *const sky_night_msl =
     "        if (peak > 0.7f) night *= (0.7f + 0.25f * (1.0f - exp(-(peak - 0.7f) * 4.0f))) / peak;\n"
     "        r.c0.rgb = mix(r.c0.rgb, night, dn[0].x);\n"
     "    }\n";
+
+// Twilight grade over the night dome, amber at the horizon to blue overhead (NFS_DUSK_LOOK).
+// dn[2] = the overhead colour. The first one, (.10, .24, .56), has the ratios of real sky light, but the scene holds
+// display values: decoded it is 6.4 times as much blue as green, and paint that mirrors it turns violet. The second is
+// CIE daylight at 20 000 K (x .254, y .260: 1.8 times as much blue as green) at the first one's luminance.
+static const float dusk_overhead[2][3] = {{.10f, .24f, .56f}, {.221f, .262f, .343f}};
+static const char *const sky_dusk_msl =
+    "        float twilight = smoothstep(0.0f, 0.25f, dn[0].x) * (1.0f - dn[0].x);\n"
+    "        float3 dusk = mix(float3(1.25f, 0.48f, 0.15f), dn[2].xyz, smoothstep(0.18f, 0.78f, V.z));\n"
+    "        r.c0.rgb += dusk * (1.0f - a * 0.6f) * twilight;\n";
 
 static char *splice(const char *src, const char *at, size_t cut, const char *text) {
     char *out = malloc(strlen(src) + strlen(text) + 1);
@@ -289,6 +322,13 @@ char *daynight_sky_patch(const char *src, int pass) {
         free(a);
         a = neutral;
     }
+    if (a && pass == 1 && dusk_look && !lighting_mode_d65()) {
+        static const char blend[] = "        r.c0.rgb = mix(r.c0.rgb, night, dn[0].x);\n";
+        const char *at = strstr(a, blend);
+        char *dusk = at ? splice(a, at + sizeof blend - 1, 0, sky_dusk_msl) : NULL;
+        free(a);
+        a = dusk;
+    }
     char *b = a ? splice(a, a + (args - src), 0, ", constant float4 *dn [[buffer(6)]], texture2d<float> dn_tex [[texture(14)]], sampler dn_smp [[sampler(14)]]") : NULL;
     free(a);
     if (!b || pass != 1) return b;
@@ -319,20 +359,78 @@ void daynight_sky_moon(float phase, const float light[3], float azimuth, float o
 #include "daynight_sky_private.inc"
 #endif
 
+// The sky's helper picture, drawn by the port: no other game's data is needed, so a player's build has the dusk sky and
+// the moon too. Alpha = cloud density, red = cloud shading, green = the moon's face (1.0 bright land, 0.9 dark seas).
+// The noise wraps at the edges: the clouds repeat the picture.
+enum { OWN_SKY = 256 };
+static float sky_lattice(unsigned x, unsigned y, unsigned seed) {
+    unsigned h = x * 374761393u + y * 668265263u + seed * 2246822519u;
+    h = (h ^ h >> 13) * 1274126177u;
+    return ((h ^ h >> 16) & 0xffff) / 65535.f;
+}
+static float sky_noise(float u, float v, int cells, int octaves, unsigned seed) {
+    float sum = 0, weight = .5f, total = 0;
+    for (int o = 0; o < octaves; ++o, cells *= 2, weight *= .5f) {
+        float x = u * cells, y = v * cells, fx = x - floorf(x), fy = y - floorf(y);
+        int x0 = (int)floorf(x) % cells, y0 = (int)floorf(y) % cells, x1 = (x0 + 1) % cells, y1 = (y0 + 1) % cells;
+        fx *= fx * (3 - 2 * fx); fy *= fy * (3 - 2 * fy);
+        float a = sky_lattice(x0, y0, seed + o), b = sky_lattice(x1, y0, seed + o);
+        float c = sky_lattice(x0, y1, seed + o), d = sky_lattice(x1, y1, seed + o);
+        sum += weight * (a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy);
+        total += weight;
+    }
+    return sum / total;
+}
+static float sky_ramp(float x, float lo, float hi) {
+    x = fminf(1, fmaxf(0, (x - lo) / (hi - lo)));
+    return x * x * (3 - 2 * x);
+}
+// The Moon's near side, north up: latitude, east longitude and radius of its seas in degrees (diameter in km / 60.6;
+// the ocean, the northern sea and the irregular ones are chains of circles).
+static const float moon_seas[][3] = {
+    {34.7f, -14.9f, 19}, {27.3f, 18.4f, 11.5f}, {8.4f, 30.8f, 14.5f}, {16.2f, 59.1f, 8}, {-3, 51, 11}, {-13, 53, 8}, {-15.2f, 34.6f, 6},
+    {13.2f, 4.1f, 5}, {1.6f, 1, 5}, {-20.6f, -15, 12}, {-24.5f, -38.6f, 7}, {-10.5f, -23, 8}, {7.8f, -30.6f, 10},
+    {22, -55, 17}, {4, -49, 16}, {42, -56, 10}, {-9, -42, 11},
+    {57, -30, 5}, {59, -18, 5}, {58, -5, 5}, {56, 8, 5}, {55, 22, 5}, {53, 34, 5}};
+static float moon_sea(float x, float y, float rough) {
+    float z2 = 1 - x * x - y * y, z = z2 > 0 ? sqrtf(z2) : 0, bright = 1;
+    for (unsigned i = 0; i < sizeof moon_seas / sizeof *moon_seas; ++i) {
+        float lat = moon_seas[i][0] * .01745329f, lon = moon_seas[i][1] * .01745329f;
+        float d = x * cosf(lat) * sinf(lon) + y * sinf(lat) + z * cosf(lat) * cosf(lon);
+        float away = acosf(fminf(1, fmaxf(-1, d))) * 57.29578f / moon_seas[i][2] + (rough - .5f) * 2.4f;
+        bright *= sky_ramp(away, .55f, 1.3f);   // neighbours run into each other
+    }
+    return 1 - bright;
+}
+static void own_sky_pixels(unsigned char *out) {
+    for (int y = 0; y < OWN_SKY; ++y) for (int x = 0; x < OWN_SKY; ++x, out += 4) {
+        float u = (x + .5f) / OWN_SKY, v = (y + .5f) / OWN_SKY;
+        float cloud = sky_ramp(sky_noise(u, v, 4, 6, 1), .28f, .72f);
+        float shade = sky_noise(u, v, 6, 5, 21);
+        float px = 2 * u - 1, py = 1 - 2 * v, mx = .93f * px + .367f * py, my = .93f * py - .367f * px;   // tilted 21.5 degrees
+        float rough = sky_noise(u, v, 12, 5, 47), ground = sky_noise(u, v, 24, 4, 71);
+        float seas = mx * mx + my * my < 1 ? moon_sea(mx, my, rough) * (.45f + .7f * ground) + .12f * (1 - ground) : 0;
+        out[0] = (unsigned char)(255 * (.2f + .65f * shade));
+        out[1] = (unsigned char)(255 * (1 - .09f * seas) + .5f);
+        out[2] = 0;
+        out[3] = (unsigned char)(255 * .95f * cloud);
+    }
+}
+
 char *daynight_sky_shader(const uint32_t *tokens, uint32_t n, const SmResult *refl) {
+    if (!enabled) return NULL;
 #ifdef DN_SKY_PIXELS
-    if (!enabled || !daynight_sky_texture(DN_SKY_HASH)) return NULL;
+    if (!daynight_sky_texture(DN_SKY_HASH)) return NULL;
+#endif
     uint64_t hash = 1469598103934665603ull;
     for (size_t i = 0; i < 4 * (size_t)n; ++i) hash = (hash ^ ((const uint8_t *)tokens)[i]) * 1099511628211ull;
     // The base pass's complete vs_1_1 program (it pairs only with pass 1).
     if (refl->shader_type == SM_VERTEX) return hash == 0x43afa2430c786f3dull ? daynight_sky_patch_vertex(refl->msl) : NULL;
     return refl->shader_type == SM_PIXEL ? daynight_sky_patch(refl->msl, sky_pass(hash)) : NULL;
-#else
-    (void)tokens; (void)n; (void)refl;
-    return NULL;
-#endif
 }
 
+int render_target_is_cube(void); // render.m
+int postfx_look_variant(const char *variant);
 int daynight_sky_bind(id<MTLRenderCommandEncoder> encoder, id<MTLDevice> device, uint64_t hash, const char *source, uint64_t frame, id<MTLTexture> fallback, DaynightSkySampler fallback_sampler) {
     static uint64_t last;
     static unsigned sky_draws, night_draws;
@@ -355,44 +453,58 @@ int daynight_sky_bind(id<MTLRenderCommandEncoder> encoder, id<MTLDevice> device,
         if (moon_flare_context) ++moon_flare_draws[moon_flare_context - 1];
         if (sky_pass(hash)) ++sky_draws;
     }
+    if (!enabled || !sky_pass(hash)) return 0;
 #ifdef DN_SKY_PIXELS
-    if (!enabled || !daynight_sky_texture(DN_SKY_HASH) || !sky_pass(hash)) return 0;
+    if (!daynight_sky_texture(DN_SKY_HASH)) return 0;
+#endif
     // A replacement compile failure falls back to the translation. Count and
     // bind only when the selected, successfully compiled source has our inputs.
     if (!source || !strstr(source, "dn_tex [[texture(14)]]")) return 0;
-    static id<MTLTexture> texture;
+    static id<MTLTexture> own, authored;
     static id<MTLSamplerState> sampler;
     static int attempted;
     if (!attempted) {
         attempted = 1;
-        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:DN_SKY_WIDTH height:DN_SKY_HEIGHT mipmapped:NO];
-        texture = [device newTextureWithDescriptor:desc];
-        if (texture) [texture replaceRegion:MTLRegionMake2D(0, 0, DN_SKY_WIDTH, DN_SKY_HEIGHT) mipmapLevel:0 withBytes:dn_sky_pixels bytesPerRow:DN_SKY_WIDTH * 4];
+        unsigned char *pixels = malloc(OWN_SKY * OWN_SKY * 4);
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:OWN_SKY height:OWN_SKY mipmapped:NO];
+        if (pixels) own = [device newTextureWithDescriptor:desc];
+        if (own) {
+            own_sky_pixels(pixels);
+            [own replaceRegion:MTLRegionMake2D(0, 0, OWN_SKY, OWN_SKY) mipmapLevel:0 withBytes:pixels bytesPerRow:OWN_SKY * 4];
+        }
+        free(pixels);
+#ifdef DN_SKY_PIXELS
+        desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:DN_SKY_WIDTH height:DN_SKY_HEIGHT mipmapped:NO];
+        authored = [device newTextureWithDescriptor:desc];
+        if (authored) [authored replaceRegion:MTLRegionMake2D(0, 0, DN_SKY_WIDTH, DN_SKY_HEIGHT) mipmapLevel:0 withBytes:dn_sky_pixels bytesPerRow:DN_SKY_WIDTH * 4];
+#endif
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
         sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
         sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeRepeat;
         sampler = [device newSamplerStateWithDescriptor:sd];
     }
+    // `ownsky`: what a player's build shows, held against this one.
+    id<MTLTexture> texture = authored && !(diag_on && postfx_look_variant("ownsky")) ? authored : own;
     // The decoded dome colour is 0.5 x (0.02, 0.04, 0.07) at the horizon; the
     // night sky colour takes its place. Cloud emission stays at half level in
     // the shader; amplify the low-contrast face independently, with a shoulder
     // above 0.7 that approaches 0.95 without clipping the scene target.
     DaynightRecord night;
     daynight_night_record(&night);
-    float k[8] = {texture && sampler ? sky_night() : 0, night.sky[0], night.sky[1], night.sky[2], -50000, 60000, 30000, 3.2f * night.sky[1] / 0.04f};
+    float k[12] = {texture && sampler ? sky_night() : 0, night.sky[0], night.sky[1], night.sky[2], -50000, 60000, 30000, 3.2f * night.sky[1] / 0.04f};
     uint32_t tod = M32(0x009B392Cu);
     if (k[0] > 0 && tod) {
         float light[3] = {MF32(tod + 0x180), MF32(tod + 0x184), MF32(tod + 0x188)};
         daynight_sky_moon(MF32(tod + 8), light, MF32(tod + 0xc), k + 4);
     }
+    int neutral = dusk_zenith == 2 || (dusk_zenith == 1 && render_target_is_cube());
+    if (diag_on && postfx_look_variant("zenithold")) neutral = 0;
+    if (diag_on && postfx_look_variant("zenithsky")) neutral = 1;
+    memcpy(k + 8, dusk_overhead[neutral], sizeof dusk_overhead[0]);
     [encoder setFragmentBytes:k length:sizeof k atIndex:6];
     [encoder setFragmentTexture:texture ?: fallback atIndex:14];
     [encoder setFragmentSamplerState:sampler ?: fallback_sampler(0, 0) atIndex:14];
     if (diag_on && k[0] > 0 && sky_pass(hash) == 1) ++night_draws;
     return 1;
-#else
-    (void)encoder; (void)device; (void)hash; (void)source; (void)fallback; (void)fallback_sampler;
-    return 0;
-#endif
 }
 #endif

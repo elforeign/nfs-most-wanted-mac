@@ -1,6 +1,7 @@
 """Production ripple patch + height texture: roof/open/gap/above/transformed/authored.
 
-Fixed: 0/24 channel failures; deliberately reversed GPU comparison: 15/24 FAIL.
+Rain and dry each pass 24/24 channels. Original camera mask and gain failed 12/24
+in rain. Reversing the GPU height comparison fails 18/24.
 Film dry/wet: fixed 0/48; omitted film patch 18/48 FAIL.
 No installed assets needed for the six synthetic positions, sampled dry/wet. Installed shader
 fixtures additionally compile all translated worldreflect vertex/pixel paths.
@@ -109,12 +110,16 @@ static const char ripple_ps_helpers[] =''' + helpers
         outvs, outps = tmp / 'cover.vs', tmp / 'cover.ps'
         run([binary, '--emit', vs, outvs, 0])
         run([binary, '--emit', ps, outps, 1])
-        print('fixed: ' + run([binary, '--gpu', outvs, outps]))
+        fixed = run([binary, '--gpu', outvs, outps])
+        assert 'dry: 0 failures / 24 channels' in fixed
+        print('fixed: ' + fixed)
         broken = outps.read_text().replace(' > pi.rain_world.z+0.35f', ' < pi.rain_world.z-0.35f')
         assert broken != outps.read_text()
         wrong = tmp / 'inverted.ps'
         wrong.write_text(broken)
-        print('inverted: ' + run([binary, '--gpu', outvs, wrong], expected=1))
+        inverted = run([binary, '--gpu', outvs, wrong], expected=1)
+        assert '18 failures / 24 channels' in inverted, inverted
+        print('inverted: ' + inverted)
         filmed = tmp / 'cover-film.ps'
         run([binary, '--emit-film', ps, filmed, 1])
         film_result = run([binary, '--gpu-film', outvs, filmed])

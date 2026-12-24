@@ -1,5 +1,27 @@
 # Changelog
 
+## 4.16.0
+
+This update is about light, rain and shadows. Most of it needs no setting.
+
+- **Dawn and dusk:** with the day and night clock on, the colours are warmer, with an orange horizon, and the back of your car and its plate no longer go black. F10 > Lighting > Dawn and dusk colours turns the new colours off.
+- **Night sky:** clear nights show the moon with its face, and rain clouds are soft instead of grey cut-outs on black.
+- **Night driving:** your headlights no longer cut out under crossings or beside a kerb, and fade into the distance more like real ones. Other cars' headlights follow the road, and walls block them. Street lamps you knock down go dark. Car paint no longer glows too brightly near lamps.
+- **Other cars' lights:** their headlights glow at night, and the rear mirror shows the light of street lamps and traffic. Each has its own switch: F10 > Lighting > Headlight glow and F10 > Mirror > Lamp light in mirror.
+- **Tunnels:** the lamps no longer burn out what is near them, and they light the walls.
+- **Rain:** rain, wet road and spray were missing on some open stretches and under trees; most of those have them now. The road keeps its wet shine after a bridge.
+- **Tyre spray:** it grows with your speed and takes its light from the sky, the sun and the lamps. In rain in the city it costs some graphics time; choose F10 > World > Tyre spray > Original to get that back. Natural is the default, and Bright is there too.
+- **Sea and scenery:** the sea fades into the haze and shimmers less. Some walls that were pure black show their concrete.
+- **Shadows and sun:** daytime shadows are darker. Cars keep a soft shadow under them when the sun is low. Signs and fences no longer cast shadows on themselves. The sun no longer shines through concrete.
+- **F10 menu:** larger text on big screens, clearer groups, and pad button hints from the start. On a DualSense, Triangle goes back. Street-lamp light on cars and Nearby lights colour cars now really switch off.
+- **Sound after a slow TV wake:** surround on Automatic tries again when the TV takes long to wake up.
+- **Added cars:** the McLaren F1 has its own ProStreet engine sound, and Undercover cars use their own collision shape and ride height. Run Setup's car import again to get them.
+- **Fewer stutters:** more of the picture is prepared while a race loads.
+- **Sooner into the first race:** about 7 seconds less waiting before your first race, and motion blur at 4K is lighter on the graphics card with the same image.
+- **Combined world (Setup's World choice):** a new career's name box comes filled in, and the name pad can be reopened after closing it. The opening chase now plays at night. Palmont has new water, On by default; switch it off in F10 > Picture > Palmont water.
+
+Known: some stretches of road still stay dry in rain.
+
 ## 4.15.2
 
 - **Ray-traced shadows (macOS 26 or later):** on some Macs, ray-traced lamp and headlight shadows could switch off in the first night race after an install or update and stay off until the game was restarted. Fixed.

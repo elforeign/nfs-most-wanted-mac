@@ -1,5 +1,6 @@
 """Sun glare with an unfinished previous-frame Metal occlusion query.
 
+Clear sky with no fragment shader: 15,360 samples, dropping one plane gives 14,336.
 Production GetData and query reader, real depth test and sun-box RGB readback.
 Sun-box mean absolute RGB difference: original pending-to-zero 33.042968750/255,
 last-completed fallback 0 (exact-byte limit 0); pixels 0 -> 1024; waits 0.
@@ -65,7 +66,11 @@ def main():
     assert query.count(history) == 1
     with tempfile.TemporaryDirectory(prefix="sun-query-") as tmp:
         tmp = Path(tmp)
-        cases = [("last-completed fallback", query, (1, 2), 0),
+        scale = next(line for line in query.splitlines(True) if "if (q->q_sun_area)" in line)
+        cases = [("missing depth layer", query, (1,), 6),
+                 ("far plane only", query, (1,), 5),
+                 ("unscaled retail count", query.replace(scale, ""), (1,), 4),
+                 ("last-completed fallback", query, (1, 2), 0),
                  ("original pending-to-zero", query.replace(SUN, ""), (1, 2), 1),
                  ("single pending query", query.replace(history, history.replace("= 0", "= 1")), (1,), 2)]
         for label, body, games, expected in cases:
@@ -73,7 +78,7 @@ def main():
             for game in games:
                 exe = tmp / "check"
                 build = subprocess.run([
-                    "clang", "-fobjc-arc", "-O1", f"-DNFS_GAME={game}", "-I", str(tmp),
+                    "clang", *(["-DTEST_FAR_PLANE_ONLY"] if expected == 5 else ["-DTEST_DROP_LAYER"] if expected == 6 else []), "-fobjc-arc", "-O1", f"-DNFS_GAME={game}", "-I", str(tmp),
                     "-I", str(RT), "-I", str(ROOT / "recomp"), str(RT / "sun_glare_query_test.m"),
                     "-framework", "Foundation", "-framework", "Metal", "-o", str(exe),
                 ], capture_output=True, text=True)

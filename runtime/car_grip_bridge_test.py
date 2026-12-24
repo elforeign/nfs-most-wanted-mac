@@ -391,8 +391,8 @@ int main(int argc,char **argv) {
         settings_init(); car_grip_init();
         Setting *row=settings_find("cars.added_grip");
         CHECK(row && settings_count()==1);
-        CHECK(row->category==SET_CARS && row->type==SET_TOGGLE && row->def==0);
-        CHECK(!strcmp(row->label,"Added cars' own grip"));
+        CHECK(row->category==SET_GAMEPLAY && row->type==SET_TOGGLE && row->def==0);
+        CHECK(!strcmp(row->label,"Use added cars' original handling"));
         CHECK(!strcmp(row->help,"Added cars use the grip and steering help they were built with. Off keeps the borrowed grip of the car they replace. Takes effect from the next race or car change."));
         CHECK(!strcmp(row->env,"NFS_ADDCAR_GRIP") && !strcmp(row->values[0],"off") && !strcmp(row->values[1],"on"));
         CHECK(row->apply && !row->restart && !row->get);
@@ -748,7 +748,7 @@ def main():
         assert all(p.returncode==1 for p in broken),[(p.returncode,p.stdout,p.stderr[-1000:]) for p in broken]
         for p in settings_good+broken: print(p.stdout.strip())
         setting_mutants=[
-            ('category','.category=SET_CARS','.category=SET_WORLD',50),
+            ('category','.category=SET_GAMEPLAY','.category=SET_WORLD',50),
             ('default','.def=0','.def=1',50),
             ('values','{"off","on"}','{"on","off"}',50),
             ('release','if (!--grip_depth) grip_on=grip_requested;','--grip_depth;',50),

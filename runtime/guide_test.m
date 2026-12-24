@@ -1,3 +1,5 @@
+// F10 B1-B4: original 4 failures, fixed 0. At 1080/2160, label size 15/15
+// becomes 24.75/50.06. First pad hint, both layouts and local restart each fail once before.
 // Real document/layout/shortcut/menu tests; only game, sound and host services are fixtures.
 static int replaySaves, replayKeyUsed;
 void replay_save_action(int unused) { (void)unused; ++replaySaves; }
@@ -45,7 +47,9 @@ void feedback_poll_pause(void) {}
 void feedback_suppress(unsigned why,int on) { (void)why; feedback_hold=on; }
 int user32_pad_layout_xbox(void) { return xbox; }
 int user32_pad_battery(void) { return -1; }
-void overlay_notice(const char *s) { (void)s; }
+static int notices;
+static char notice[64];
+void overlay_notice(const char *s) { ++notices; snprintf(notice,sizeof notice,"%s",s); }
 uint32_t gstr(const char *s) { (void)s; return 0x1234; }
 uint32_t call_guest(Cpu *c,uint32_t fn,int n,const uint32_t *args) {
     (void)c; CHECK(fn==0x004B9080u && n==3 && args[1]==1);
@@ -204,10 +208,46 @@ static uint32_t pad(uint32_t buttons,int down) {
     uint32_t inject; ticks+=100000000;
     return portmenu_pad(buttons,0,down,0,0,0,0,0,0,1,&inject);
 }
+static void f10_input_tests(Setting *button) {
+    M32(GAMEFLOW_STATE)=3;
+    button->value=2;
+    device=0;
+    pad(0,0); pad(0,0);
+    int once=notices==1 && !strcmp(saved_key,"controls.menu_hint_seen") && strstr(notice,"L3") && strstr(notice,"R3") && strstr(notice,"settings");
+    pad(B_L3|B_R3,0); ticks+=500000000; pad(B_L3|B_R3,0);
+    char hints[256]; help_line(hints,sizeof hints);
+    CHECK(once && is_open && device==2 && strstr(hints,"D-pad") && notices==1); // B2
+    pad(0,0);
+    int mapped=0;
+    for (xbox=0;xbox<=1;++xbox) {
+        button->value=2;
+        set_open(1); set_tab(SET_CONTROLS);
+        status[0]=0;
+        pad(xbox ? B_TRIANGLE : B_CIRCLE,0); pad(0,0);
+        int reset=is_open && button->value==0 && !strcmp(status,"Reset to Touch");
+        pad(xbox ? B_CIRCLE : B_TRIANGLE,0); pad(0,0);
+        mapped+=reset && !is_open;
+        set_open(0);
+    }
+    CHECK(mapped==2); // B3
+    xbox=0; button->value=0; status_until=0;
+    static Setting restart={.id="diag.restart_game",.category=SET_DISPLAY,.type=SET_ACTION,.label="Restart game"};
+    static Setting option={.id="fixture.option",.category=SET_PICTURE,.type=SET_TOGGLE,.label="World lighting",.restart=1};
+    settings_add(&restart); settings_add(&option);
+    Setting *list[128];
+    set_open(1); set_tab(SET_PICTURE);
+    change(current(),1);
+    int local=current()==&option && rows(tab,list,128)==2 && list[1]==&restart &&
+              rows(SET_DISPLAY,list,128)==1 && list[0]==&restart;
+    change(&option,-1);
+    CHECK(local && rows(tab,list,128)==1 && current()==&option); // B4
+    set_open(0);
+}
 static void menu_tests(NSString *resources) {
     static const char *const choices[]={"Touch", "Home", "Sticks", "View"};
     static Setting menubtn={.id="controls.menu_button",.category=SET_CONTROLS,.type=SET_CHOICE,.choices=choices,.nchoices=4};
     settings_add(&menubtn); settings_init();
+    f10_input_tests(&menubtn);
     CHECK(!strcmp(settings_category_names[SET_DIAGNOSTICS],"Help"));
     Setting *rs[128];
     guide_refresh(); int n=rows(SET_DIAGNOSTICS,rs,128);
@@ -243,12 +283,13 @@ static void menu_tests(NSString *resources) {
         portmenu_key(0x23,1,0); CHECK(offset==content_height-viewport_height);
         portmenu_key(0x1B,1,0); CHECK(!guide_active() && portmenu_is_open());
         CHECK(portmenu_hold()==(flow==6));
-        pad(2,0); CHECK(!portmenu_is_open()); CHECK((pad(2,0)&2)!=0); pad(0,0);
+        uint32_t back=xbox ? B_CIRCLE : B_TRIANGLE;
+        pad(back,0); CHECK(!portmenu_is_open()); CHECK((pad(back,0)&back)!=0); pad(0,0);
         portmenu_pass(&c); CHECK(!feedback_hold);
         portmenu_key(0x79,1,0); CHECK(portmenu_is_open());
         set_tab(SET_DIAGNOSTICS); sel=1; portmenu_key(0x0D,1,0); CHECK(guide_active() && [title isEqualToString:@"What to test"]);
         layout(500,28); portmenu_key(0x23,1,0); CHECK(offset>0);
-        pad(0,0); pad(2,0); CHECK(portmenu_is_open() && !guide_active()); pad(0,0);
+        pad(0,0); pad(back,0); CHECK(portmenu_is_open() && !guide_active()); pad(0,0);
         sel=1; portmenu_key(0x0D,1,0); portmenu_key(0x79,1,0);
         CHECK(!portmenu_is_open() && !guide_active());
     }
@@ -266,10 +307,10 @@ static void menu_tests(NSString *resources) {
     M32(GAMEFLOW_STATE)=6; M32(SND_CTL_STATES)=2; set_open(1);
     Cpu c={0}; int before=pause_on; portmenu_pass(&c); CHECK(pause_on==before);
     set_open(0); portmenu_pass(&c); CHECK(pause_on==before);
-    CHECK(guide_scale_cap()==1); guide_open(0); CHECK(guide_scale_cap()==2);
+    guide_open(0); CHECK(guide_scale_cap()==2);
     CHECK(fit_scale(CGSizeMake(3840,2160))==2);
     CHECK(fit_scale(CGSizeMake(1280,720))<=1.1);
-    guide_close(); CHECK(fit_scale(CGSizeMake(3840,2160))==1);
+    guide_close();
     // Real mouse dispatch uses the guide's larger panel geometry, including its Back control.
     layer=(CAMetalLayer *)[CALayer layer]; layer.bounds=CGRectMake(0,0,1280,720);
     set_open(1); set_tab(SET_DIAGNOSTICS); guide_open(0); layout(916,398);
@@ -395,6 +436,29 @@ static void guide_raster_tests(void) {
     layer.delegate=view;
     set_open(1);
     layers(1);
+    set_tab(SET_DIAGNOSTICS);
+    int fits=0;
+    for (int h=1080;h<=2160;h*=2) {
+        view.backingScaleFactor=1;
+        layer.bounds=CGRectMake(0,0,h*16/9,h);
+        CHECK(render());
+        CGRect frame=panel_layer.frame;
+        double scale=frame.size.height/PH;
+        fits+=CGRectContainsRect(layer.bounds,frame) && 15*scale>=0.02*h &&
+              LIST_Y+visible_rows()*ROW<=PH-108;
+        printf("F10 %d row %.2f label %.2f\n",h,ROW*scale,15*scale);
+        const char *prefix=getenv("F10_SHOTS");
+        if (prefix) {
+            CGContextRef shot=bitmap(h*16/9,h,1,1);
+            [layer renderInContext:shot];
+            CGImageRef img=CGBitmapContextCreateImage(shot);
+            NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithCGImage:img];
+            NSData *jpg=[rep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor:@0.85}];
+            CHECK(([jpg writeToFile:[NSString stringWithFormat:@"%s-%d.jpg",prefix,h] atomically:YES]));
+            CGImageRelease(img); CGContextRelease(shot);
+        }
+    }
+    CHECK(fits==2); // B1
     for (int backing=1;backing<=2;++backing) {
         @autoreleasepool {
             view.backingScaleFactor=backing;
@@ -457,7 +521,9 @@ static void stream_menu_tests(void) {
     pad(0,0); for(int i=0;i<100;++i) pad(B_CROSS,0); CHECK(streamActions==3);
     pad(0,0); streamEditing=1; device=0;
     portmenu_key(0x0D,1,0); pad(B_CROSS,0); CHECK(streamActions==3); CHECK(device==0);
-    streamEditing=0; pad(B_CROSS,0); CHECK(streamActions==3); // sheet-closing hold
+    CHECK(streamEditing);
+    pad(B_CROSS|B_CIRCLE,0); CHECK(!streamEditing); CHECK(is_open);
+    pad(B_CROSS|B_CIRCLE,0); CHECK(is_open); CHECK(streamActions==3); // sheet-closing hold
     pad(0,0); pad(B_CROSS,0); CHECK(streamActions==4);
     streamEditing=1; set_open(0); CHECK(!streamEditing); pad(0,0);
     printf("stream menu: 100 held keys + 100 held pad samples, actions=4, editor actions=0\n");

@@ -1,3 +1,5 @@
+// Unlit wall green with daylight 14 before, 0 without additive sky. Protected car stays 0.
+// Dusk split 0.922896 separately, 0.631205 summed. Traffic bypass gives zero.
 // Lamp receivers, legacy control and enabled. Raster car 207/32, above
 // bulb 44/32, below bulb 44/44. Ray-resolved car 52/32.
 // At 1x and 2x, compact matches all 4,806 covered normals and classes.
@@ -7,6 +9,7 @@
 #include "render_gbuffer.m"
 #include "gbuffer_contact.inc"
 #include "lamp_pools.h"
+#include "daynight.h"
 
 #if NFS_GAME != NFS_GAME_MW
 #error Test the MW lamp shader
@@ -302,43 +305,64 @@ static id<MTLBuffer> colour_output(Fixture f,id<MTLCommandBuffer> cb) {
     return out;
 }
 
-static void lamp_receivers(Fixture f,id<MTLLibrary> library) {
+static id<MTLRenderPipelineState> lamp_pipeline(id<MTLLibrary> lib, NSString *fragment, MTLPixelFormat format) {
     MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
-    d.vertexFunction=[library newFunctionWithName:@"vs_full"];
-    d.fragmentFunction=[library newFunctionWithName:@"fs_lamplight"];
-    d.colorAttachments[0].pixelFormat=f.colour.pixelFormat;
-    id<MTLRenderPipelineState> p=[device newRenderPipelineStateWithDescriptor:d error:nil];
+    d.vertexFunction=[lib newFunctionWithName:@"vs_full"];
+    d.fragmentFunction=[lib newFunctionWithName:fragment];
+    d.colorAttachments[0].pixelFormat=format;
+    NSError *error=nil;
+    id<MTLRenderPipelineState> p=[device newRenderPipelineStateWithDescriptor:d error:&error];
+    if (!p) fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);
     CHECK(p);
+    return p;
+}
+static void lamp_receivers(Fixture f,id<MTLLibrary> library) {
+    id<MTLRenderPipelineState> p=lamp_pipeline(library,@"fs_lamplight",f.colour.pixelFormat);
     id<MTLTexture> mask=texture(MTLPixelFormatR8Unorm,1,1,1);
     LampPoolParams k={.proj={1.f/1.2f,1.f/1.4f,1,100},.size={1.f/f.w,1.f/f.h},
         .rect={0,0,1,1},.tune={1,8,.73,0},.receiver_up={0,1,0,0}};
     k.lamps[0]=(LampPoolLight){.position={0,0,3,2500},.rgb={1,1,1,1},.range={70,18,625,1}};
     k.bounds[0]=.5f/f.w;k.bounds[1]=.5f/f.h;k.bounds[2]=1-k.bounds[0];k.bounds[3]=1-k.bounds[1];
-    unsigned car[2], upper[2], lower[2];
-    for(unsigned on=0;on<2;++on) {
-        k.receiver_up[3]=on;
+    unsigned car[2], upper[2], lower[2], mouth[2];
+    for(unsigned on=0;on<4;++on) {
+        k.receiver_up[3]=on!=0;
+        // Repeat on a black wall with no local lights, first legacy then bounce enabled.
+        if(on>=2) {
+            k.tune[0]=k.tune[1]=0;
+            k.size[3]=1;
+            k.tunnel[3]=on==3;
+        }
         id<MTLCommandBuffer> cb=[proof_queue commandBuffer];
         MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
         MTLRenderPassColorAttachmentDescriptor *c=pass.colorAttachments[0];
         c.texture=mask;c.loadAction=MTLLoadActionClear;c.storeAction=MTLStoreActionStore;
         c.clearColor=MTLClearColorMake(1,1,1,1);
         [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
-        c.texture=f.colour;c.clearColor=MTLClearColorMake(.125,.125,.125,1);
+        c.texture=f.colour;
+        c.clearColor=on<2 ? MTLClearColorMake(.125,.125,.125,1) : MTLClearColorMake(0,0,0,1);
         id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:pass];
         [e setRenderPipelineState:p];
         [e setFragmentBytes:&k length:sizeof k atIndex:0];
         [e setFragmentTexture:f.depth atIndex:1];
         [e setFragmentTexture:mask atIndex:3];
+        [e setFragmentTexture:mask atIndex:7];[e setFragmentTexture:mask atIndex:8];
         [e setFragmentTexture:f.side atIndex:4];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [e endEncoding];
         id<MTLBuffer> result=colour_output(f,cb);wait_cmd(cb);
         NSUInteger pitch=(f.w*4+255)&~255u;
         const uint8_t *bytes=result.contents;
+        if(on>=2) {
+            mouth[on-2]=bytes[12*pitch+84*4+1];
+            CHECK(bytes[25*pitch+60*4+1]==0);
+            continue;
+        }
         car[on]=bytes[25*pitch+60*4+1];
         upper[on]=bytes[12*pitch+84*4+1];
         lower[on]=bytes[51*pitch+84*4+1];
     }
+    printf("tunnel wall legacy/bounce green %u/%u\n",mouth[0],mouth[1]);
+    CHECK(mouth[0]==0 && mouth[1]==0);
     printf("lamp receivers Off/On: car %u/%u above bulb %u/%u below bulb %u/%u\n",
            car[0],car[1],upper[0],upper[1],lower[0],lower[1]);
     CHECK(car[0]>40 && car[1]==32);
@@ -375,6 +399,7 @@ static unsigned lamp_edge(Fixture f,id<MTLRenderPipelineState> p,unsigned x,unsi
     [e setFragmentTexture:mask atIndex:3];
     [e setFragmentTexture:f.side atIndex:4];
     [e setFragmentTexture:mask atIndex:6];
+    [e setFragmentTexture:mask atIndex:7];[e setFragmentTexture:mask atIndex:8];
     [e setFragmentBytes:&k length:sizeof k atIndex:0];
     [e setFragmentBytes:&grid length:sizeof grid atIndex:2];
     [e setFragmentBytes:&tiles length:sizeof tiles atIndex:3];
@@ -401,14 +426,7 @@ static void lamp_filter(id<MTLLibrary> library) {
     }
     MTLRegion region=MTLRegionMake2D(0,0,side,side);
     [raw replaceRegion:region mipmapLevel:0 withBytes:samples bytesPerRow:sizeof samples[0]];
-    MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
-    pd.vertexFunction=[library newFunctionWithName:@"vs_full"];
-    pd.fragmentFunction=[library newFunctionWithName:@"fs_lamp_filter"];
-    pd.colorAttachments[0].pixelFormat=LAMP_SHADOW_FORMAT;
-    NSError *error=nil;
-    id<MTLRenderPipelineState> pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
-    if (!pipeline) fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);
-    CHECK(pipeline);
+    id<MTLRenderPipelineState> pipeline=lamp_pipeline(library,@"fs_lamp_filter",LAMP_SHADOW_FORMAT);
     id<MTLCommandBuffer> cb=[proof_queue commandBuffer];
     MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture=filtered;
@@ -450,14 +468,7 @@ static void correctness(id<MTLLibrary> lamp_forward,id<MTLLibrary> lamp_shadow) 
     CHECK(wx && roughness(wall)==1);
     lamp_receivers(f,lamp_forward);
     if (lamp_shadow) {
-        MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
-        d.vertexFunction=[lamp_shadow newFunctionWithName:@"vs_full"];
-        d.fragmentFunction=[lamp_shadow newFunctionWithName:@"fs_lamplight"];
-        d.colorAttachments[0].pixelFormat=f.colour.pixelFormat;
-        NSError *error=nil;
-        id<MTLRenderPipelineState> p=[device newRenderPipelineStateWithDescriptor:d error:&error];
-        if (!p) fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);
-        CHECK(p);
+        id<MTLRenderPipelineState> p=lamp_pipeline(lamp_shadow,@"fs_lamplight",f.colour.pixelFormat);
         unsigned deep=lamp_edge(f,p,wx,wy,20,1,0),turned=lamp_edge(f,p,wx,wy,6,0,0),same=lamp_edge(f,p,wx,wy,6,1,0);
         printf("shadow mask edge: depth mismatch=%u, normal mismatch=%u, matching surface=%u\n",deep,turned,same);
         CHECK(deep==32 && turned==32 && same>40);
@@ -571,11 +582,79 @@ static void retail(NSString *root) {
     }
 }
 
+// Round 2 R-B +.02963, wall at 5 m .03050. Coast R-B -.00498, wall .14393.
+// Saturated bounce / modelled road 1.082769 before, .299992 after.
+// Same synthetic view and lamp in both passes. Build the same cell mask and road hit as the renderer.
+static void portal_proof(id<MTLComputePipelineState> state,id<MTLTexture> wall) {
+    id<MTLBuffer> result=[device newBufferWithLength:32 options:MTLResourceStorageModeShared];
+    LampPoolParams k={.tune={1,13,NIGHT_LIGHT_KNEE},.receiver_up={0,1,0},
+                      .tunnel={1.8f,.85f,.3f,1},.size={0,0,0,.5f}};
+    // A straight tunnel along Z, from the origin to 400 m.
+    k.west[2]=1;
+    k.east[2]=-1;
+    k.east[3]=400;
+    k.crossroad[0]=1;
+    k.lamps[0]=(LampPoolLight){.position={0,4,0,225},.rgb={1,1,1,1},.range={7,18,56.25,0}};
+    for(int pass=0;pass<4;++pass) {
+        int coast=pass&1;
+        k.coast[0]=coast;
+        if(pass>=2) {
+            k.size[3]=0;
+            k.lamps[0].rgb[3]=100;
+        }
+        tunnel_bounce(&k,1);
+        CHECK(k.bounce_mask[8]==1 && k.bounce_mask[15*16+8]==0);
+        CHECK(fabsf(k.bounce[0][1]-7.f*k.lamps[0].rgb[3]/(2*5.7f*5.7f+18))<1e-5f);
+        id<MTLCommandBuffer> cb=[proof_queue commandBuffer];
+        id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+        [e setComputePipelineState:state];[e setBytes:&k length:sizeof k atIndex:0];
+        [e setBuffer:result offset:0 atIndex:1];[e setTexture:wall atIndex:0];
+        [e dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [e endEncoding];wait_cmd(cb);
+        float *v=result.contents;
+        if(pass>=2) {
+            printf("coast %d saturated bounce/road %.6f midnight wall %.5f\n",coast,v[4],v[5]);
+            CHECK(v[5]==0 && v[6]==0 && v[7]==0);
+            CHECK(coast ? v[4]>.29f && v[4]<=.3001f : v[4]>.3f);
+            continue;
+        }
+        printf("coast %d R-B %.5f wall 5/30/out %.5f %.5f %.5f\n",coast,v[4],v[5],v[6],v[7]);
+        CHECK(coast ? v[4]<0 : v[4]>0);
+        CHECK(v[5]==0 && v[6]==0 && v[7]==0);
+    }
+}
+
+// Quarter contact passes .5625 -> .9776 of the beam. Core transmission stays below .01.
+// Six metres down the beam behind a wall at two metres, 0.401099 before, 0 after.
 static void lamp_proof(void) {
+    id<MTLTexture> wall=[device newTextureWithDescriptor:[MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:1 height:1 mipmapped:NO]];
+    float depth=2;
+    [wall replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&depth bytesPerRow:4];
+    NSString *light_test_source=
+        @"kernel void light_test(texture2d<float> wall[[texture(0)]],constant LK &c[[buffer(0)]],device float *out[[buffer(1)]]){"
+        "float a=c.beams[0].w*c.k.tune.y;"
+        "out[0]=night_lamp_shoulder(1.46f,c.k.tune.z);"
+        "out[1]=night_lamp_shoulder(a+a,c.k.tune.z);"
+        "out[2]=traffic_colour(float4(0),float3(0,-.33f,6),c,0.f,wall).r;"
+        "out[3]=traffic_colour(float4(0),float3(0,-.33f,6),c,.94f,wall).r;"
+        "out[4]=traffic_colour(float4(0),float3(0,-.33f,6),c,.25f,wall).r;" // the tunnel cases below overwrite it
+        "if(c.tunnel.w>0){float3 t=c.tunnel.rgb;"
+        "float3 b=tunnel_light(float3(.2f),float3(0,5,0),float3(0,-1,0),c,t);"
+        "out[4]=b.r-b.b;"
+        "if(c.k.size.w==0){"
+        "float3 f=tunnel_light(float3(0),float3(0,5,0),float3(0,-1,0),c,t);"
+        "float h=5.7f,lux=night_lamp_incident(h*h,700,18,56.25,225,1);"
+        "float road=.06f*1.12f/1.25f*c.k.tune.y*night_lamp_shoulder(lux,c.k.tune.z);"
+        "out[4]=dot(f,float3(.2126f,.7152f,.0722f))/road;}"
+        "out[5]=tunnel_light(float3(0),float3(0,0,5),float3(1,0,0),c,t).r;"
+        "out[6]=tunnel_light(float3(0),float3(0,0,30),float3(1,0,0),c,t).r;"
+        "out[7]=tunnel_light(float3(0),float3(0,0,-5),float3(1,0,0),c,t).r;}}\n";
     id<MTLLibrary> lamp_forward=nil, lamp_shadow=nil;
     for(unsigned mode=0;mode<3;++mode) {
         NSString *src=[NSString stringWithFormat:@"#define GB_MODE %u\n#define GB_COMPACT %d\n%s%s%s",
             mode,render_gbuffer_compact,lamp_pool_vertex,ssao_legacy_src,lamp_pool_shader];
+        if(mode==1) src=[src stringByAppendingString:light_test_source];
         id<MTLLibrary> forward=library(src);
         CHECK([forward newFunctionWithName:@"fs_lamplight"]);
         if (mode==1) lamp_forward=forward;
@@ -596,6 +675,35 @@ static void lamp_proof(void) {
             CHECK(p);
         }
     }
+    id<MTLComputePipelineState> state=[device newComputePipelineStateWithFunction:
+        [lamp_forward newFunctionWithName:@"light_test"] error:nil];
+    CHECK(state);
+    id<MTLBuffer> result=[device newBufferWithLength:20 options:MTLResourceStorageModeShared];
+    for(int pass=0;pass<3;++pass) {
+        float level=pass ? 1.f : .5f;
+        NightLightScale scale=night_light_scale(level==1 ? NIGHT_LIGHT_UNIT : 2048.75f, level);
+        LampPoolParams k={.tune={0,scale.strength/scale.unit,NIGHT_LIGHT_KNEE},.traffic={0,1,0,1},.beams={{0,0,0,.73f/level,0,0,1}}};
+        if(pass==2) k.beams[0][7]=1;
+        id<MTLCommandBuffer> cb=[proof_queue commandBuffer];
+        id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+        [e setComputePipelineState:state];[e setBytes:&k length:sizeof k atIndex:0];
+        [e setBuffer:result offset:0 atIndex:1];[e setTexture:wall atIndex:0];
+        [e dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [e endEncoding];wait_cmd(cb);
+        float *v=result.contents;
+        if(pass==2) {
+            fprintf(stderr,"road behind blocker %.6f\n",v[2]);
+            CHECK(v[2]==0);
+            continue;
+        }
+        printf("level %.1f single %.6f split %.6f traffic %.6f\n",level,v[0],v[1],v[2]);
+        printf("following beam open %.6f core %.6f\n",v[2],v[3]);
+        printf("beam at skirt %.6f\n",v[4]/v[2]);
+        CHECK(v[4]>.9f*v[2]);
+        CHECK(v[3]>0 && v[3]<.01f*v[2]);
+        CHECK(fabsf(scale.pool-scale.unit*level/314.159265359f)<.001f && v[2]>.39f && fabsf(v[0]-.6312f)<.001f && fabsf(v[1]-v[0])<.001f);
+    }
+    portal_proof(state,wall);
     correctness(lamp_forward,lamp_shadow);
 }
 

@@ -1,9 +1,105 @@
-// Actual menu fixture: 4 sparse / 9 full; forced-true helper draws 9 sparse.
+// Actual menu fixture: 4 sparse / 14 full; forced-true helper draws 14 sparse.
 // The broken helper must fail both rendering and navigation checks.
 #define main guide_fixture_main
 #include "guide_test.m"
 #undef main
 
+#ifdef LAYOUT_CHECK
+static void long_value(char *b, int n) {
+    snprintf(b,n,"%s","Save the last 30 seconds of driving to Movies/NFSMW with the keyboard or controller shortcut once the replay buffer is ready");
+}
+static int layout_check(void) {
+    Setting items[]={
+#include "items.inc"
+    };
+    const char *expected[][2]={
+#include "expected.inc"
+    };
+    G=calloc(1,0x1000000); ticks=1000000000;
+    layer=(CAMetalLayer *)[CALayer layer]; layers(1); is_open=1;
+    for (unsigned i=0;i<sizeof items/sizeof *items;i++) {
+        Setting *s=&items[i];
+        if (!strcmp(s->id,"display.replay_save")) s->value_text=long_value;
+        settings_add(s);
+    }
+    // Match the published comparisons, including measurements of shared passes.
+    static const char *const costs[][2]={
+        {"graphics.grass","4 ms at 4K"}, {"graphics.antialiasing","2.1 ms"},
+        {"graphics.hdr_output","108 to 89 fps"}, {"graphics.car_paint","no measurable"},
+        {"graphics.particles","0.107 ms"}, {"graphics.tyre_spray","1.8 ms"}, {"graphics.rain_cover","112.3 fps"},
+        {"graphics.raindrops","120 fps"}, {"graphics.mirror_size","no measurable"},
+        {"graphics.mirror_detail","0.3 ms"}, {"graphics.mirror_msaa","9.2 ms"},
+        {"graphics.hd_textures","no measurable"}, {"graphics.shadow_fit","0.2 ms"},
+        {"graphics.world_streaming","150 MB"}, {"graphics.postfx","0.99 ms"},
+        {"graphics.speed_blur","0.99 ms"}
+    };
+    int wrong=0, inaccessible=0, cost=0;
+    for (unsigned j=0;j<sizeof expected/sizeof *expected;j++) {
+        int count=0;
+        for (int t=0;t<SET_NCATEGORIES;t++) {
+            Setting *list[128]; int n=rows(t,list,128);
+            for (int i=0;i<n;i++) if (!strcmp(list[i]->id,expected[j][0])) {
+                Setting *s=list[i];
+                count++;
+                if (strcmp(settings_category_names[t],expected[j][1])) { fprintf(stderr,"misplaced %s\n",s->id); wrong++; }
+                if (s->type==SET_INFO) {
+                    if (!selectable(s)) inaccessible++;
+                    else {
+                        s->value_text=long_value;
+                        activate(s);
+                        CHECK(strstr(status,"once the replay buffer is ready")!=NULL);
+                        status_until=0;
+                        s->value_text=NULL;
+                    }
+                }
+                for (size_t k=0;k<sizeof costs/sizeof *costs;k++)
+                    if (!strcmp(s->id,costs[k][0]) && s->help && strstr(s->help,costs[k][1])) cost++;
+            }
+        }
+        if (count != !!strcmp(expected[j][1],"-")) { fprintf(stderr,"count %s %d\n",expected[j][0],count); wrong++; }
+    }
+    for (int h=1080;h<=2160;h*=2) {
+        layer.bounds=CGRectMake(0,0,h*16/9,h);
+        for (int t=0;t<SET_NCATEGORIES;t++) {
+            set_tab(t);
+            device=2; xbox=1;
+            CHECK(render());
+            CHECK(tab_x[SET_NCATEGORIES]+48 < PW);
+            device=2; xbox=0;
+            CHECK(render());
+            CHECK(tab_x[SET_NCATEGORIES]+48 < PW);
+            device=0;
+            CHECK(render());
+            CHECK(CGRectContainsRect(layer.bounds,panel_layer.frame));
+            const char *prefix=getenv("F10_TAB_SHOTS");
+            if (h==1080 && prefix) {
+                CGImageRef img=CGBitmapContextCreateImage(last_ctx);
+                NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithCGImage:img];
+                NSData *jpg=[rep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor:@0.78}];
+                CHECK(jpg.length<500000);
+                CHECK(([jpg writeToFile:[NSString stringWithFormat:@"%s-%02d.jpg",prefix,t+1] atomically:YES]));
+                CGImageRelease(img);
+            }
+            Setting *list[128]; int n=rows(t,list,128);
+            for (int i=0;i<n;i++) {
+                Setting *s=list[i];
+                if (h==1080 && prefix) printf("%s\t%s\t%s\n",settings_category_names[t],s->id,s->label);
+                if (s->type==SET_HEADING) {
+                    CHECK(!s->help || measure_line(s->label,(void *)fnt(1,11))+measure_line(s->help,(void *)fnt(0,12))<PW-80);
+                    continue;
+                }
+                CHECK(measure_line(s->label,(void *)fnt(0,15))<VX-32);
+                if (!s->help) continue;
+                wrapped(last_ctx,s->help,32,PH-78,PW-64,34,fnt(0,13),c_dim);
+            }
+        }
+    }
+    printf("24 inaccessible=%d clipped=%d edge=%d\n25 costs=%d\n32 misplaced=%d\n",inaccessible,clipped,spill,cost,wrong);
+    return inaccessible || clipped || spill || cost!=sizeof costs/sizeof *costs || wrong || failures;
+}
+
+int main(void) { @autoreleasepool { return layout_check(); } }
+#else
 static Setting fixtures[SET_NCATEGORIES];
 static const int shown[] = {SET_PICTURE, SET_DISPLAY, SET_CONTROLS, SET_DIAGNOSTICS};
 
@@ -55,10 +151,10 @@ int main(void) {
         }
         registry(1);
         int full = drawn_tabs();
-        printf("full shown=%d expected=9\n", full); CHECK(full == 9);
-        double old_audio = (tab_x[SET_AUDIO] + tab_x[SET_AUDIO + 1]) / 2;
-        for (int i = 0; i < 9; ++i) { key(0x09); CHECK(tab == (i + 1) % 9); }
-        for (int i = 0; i < 9; ++i) { key('Q'); CHECK(tab == (17 - i) % 9); }
+        printf("full shown=%d expected=14\n", full); CHECK(full == 14);
+        double old_mirror = (tab_x[SET_MIRROR] + tab_x[SET_MIRROR + 1]) / 2;
+        for (int i = 0; i < SET_NCATEGORIES; ++i) { key(0x09); CHECK(tab == (i + 1) % SET_NCATEGORIES); }
+        for (int i = 0; i < SET_NCATEGORIES; ++i) { key('Q'); CHECK(tab == (2 * SET_NCATEGORIES - 1 - i) % SET_NCATEGORIES); }
         registry(0);
         int sparse = drawn_tabs();
         printf("sparse shown=%d expected=4\n", sparse); CHECK(sparse == 4);
@@ -71,9 +167,9 @@ int main(void) {
         pad_tab(B_L1); CHECK(tab == SET_PICTURE);
         pad_tab(B_L1); CHECK(tab == SET_DIAGNOSTICS);
         pad_tab(B_R1); CHECK(tab == SET_PICTURE);
-        CHECK(old_audio > tab_x[SET_NCATEGORIES] && old_audio < PW);
-        mouse(0, old_audio); CHECK(hover_tab == -1);
-        mouse(1, old_audio); CHECK(tab == SET_PICTURE);
+        CHECK(old_mirror > tab_x[SET_NCATEGORIES] && old_mirror < PW);
+        mouse(0, old_mirror); CHECK(hover_tab == -1);
+        mouse(1, old_mirror); CHECK(tab == SET_PICTURE);
         // Shown labels remain clickable after compaction.
         for (int i = 0; i < 4; ++i) {
             int t = shown[i];
@@ -109,3 +205,4 @@ int main(void) {
         return failures != 0;
     }
 }
+#endif

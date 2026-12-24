@@ -8,6 +8,8 @@ extern float carbon_dn_lamps_level(void);
 extern float carbon_daynight_night(void);
 extern uint64_t diag_current_frame(void);
 static int carbon_lamplight_on,carbon_lamplight_shift,carbon_lamplight_warm;
+enum { CARBON_LAMP_TILES, CARBON_LAMP_REFERENCE, CARBON_LAMP_ABBA, CARBON_LAMP_BAAB };
+static int carbon_lamplight_tile_mode;
 static void carbon_lamplight_init(void) {
     const char *e=getenv("NFS_CARBON_LAMPLIGHT");
     carbon_lamplight_on=!(e && !strcmp(e,"off"));
@@ -15,6 +17,11 @@ static void carbon_lamplight_init(void) {
     carbon_lamplight_warm=!(e && !strcmp(e,"off")) && lighting_mode_d65();
     e=diag_on?getenv("BOOT_DIAG_LAMPLIGHT_SHIFT"):NULL;
     carbon_lamplight_shift=e && !strcmp(e,"1");
+    e=diag_on?getenv("BOOT_DIAG_LAMPLIGHT_TILES"):NULL;
+    carbon_lamplight_tile_mode=CARBON_LAMP_TILES;
+    if(e && !strcmp(e,"reference"))carbon_lamplight_tile_mode=CARBON_LAMP_REFERENCE;
+    if(e && !strcmp(e,"abba"))carbon_lamplight_tile_mode=CARBON_LAMP_ABBA;
+    if(e && !strcmp(e,"baab"))carbon_lamplight_tile_mode=CARBON_LAMP_BAAB;
 }
 /* LMP2 uses inner < 0 to store the imported tunnel's negative intensity. */
 typedef struct {float position[3],inner,outer,rgb[3];uint32_t hash;} CarbonLamp;
@@ -135,6 +142,56 @@ void carbon_bounce_lamps(void (*offer)(void *, const RTBounceEmitter *), void *c
 void render_carbon_lamplight_prewarm(void) {
     if(carbon_lamplight_on)lamp_pool_prewarm();
 }
+
+enum { CARBON_LAMP_MAX_TILES = 1024 };
+static unsigned carbon_lamplight_tiles(LampPoolParams *k,const uint32_t viewport[4],
+                                       unsigned count,uint32_t masks[CARBON_LAMP_MAX_TILES]) {
+    unsigned w=viewport[2],h=viewport[3],shift=6,nx,ny;
+    do {
+        nx=((w-1)>>shift)+1;
+        ny=((h-1)>>shift)+1;
+        if((uint64_t)nx*ny<=CARBON_LAMP_MAX_TILES)break;
+        ++shift;
+    } while(1);
+    unsigned step=1u<<shift;
+    k->tile_grid[0]=viewport[0];k->tile_grid[1]=viewport[1];
+    k->tile_grid[2]=nx;k->tile_grid[3]=shift;
+    memset(masks,0,nx*ny*sizeof *masks);
+    for(unsigned j=0;j<count;++j) {
+        const float *p=k->lamps[j].position;
+        unsigned left=0,right=nx,top=0,bottom=ny;
+        if(isfinite(p[0])&&isfinite(p[1])&&isfinite(p[2])) {
+            // Account for float reconstruction and sample positions at tile edges.
+            float radius=sqrtf(p[3])*1.001f+.001f;
+            if(p[2]+radius<=0)continue;
+            if(!lamp_axis_tiles(p[0],p[2],radius,1/k->proj[0],w,step,2,&left,&right) ||
+               !lamp_axis_tiles(p[1],p[2],radius,-1/k->proj[1],h,step,2,&top,&bottom))continue;
+        }
+        for(unsigned y=top;y<bottom;++y)
+            for(unsigned x=left;x<right;++x)masks[y*nx+x]|=1u<<j;
+    }
+    return nx*ny;
+}
+
+static int carbon_lamplight_use_tiles(void) {
+    if(diag_on) {
+        if(postfx_look_variant("lamptileref"))return 0;
+        if(postfx_look_variant("lamptileon"))return 1;
+    }
+    int mode=carbon_lamplight_tile_mode;
+    if(mode==CARBON_LAMP_ABBA || mode==CARBON_LAMP_BAAB) {
+        float sim=MF32(0x00B4CFD8u);
+        unsigned window=sim>=0 && sim<1e7f?(unsigned)(sim/10.0f):0;
+        static unsigned last_window=~0u;
+        if(window!=last_window) {
+            last_window=window;
+            diag_event("renderwins window: frame=%llu index=%u",(unsigned long long)diag_current_frame()+1,window);
+        }
+        unsigned phase=window%4;
+        return (phase==1 || phase==2) ^ (mode==CARBON_LAMP_BAAB);
+    }
+    return mode==CARBON_LAMP_TILES;
+}
 /* Matched-shot sidecar: actual receiver depth/mask plus every cached street
  * position, so patch distances need no assumed road plane or selected subset.
  * LMP2 header: width,height,count,sim; view[16],proj[4]; then count CarbonLamp,
@@ -193,13 +250,26 @@ static void carbon_lamplight_view(uint32_t view, const uint32_t requested[4]) {
     uint32_t viewport[4]; memcpy(viewport,requested,sizeof viewport);
     if(!viewport[2]){viewport[2]=(uint32_t)target.width;viewport[3]=(uint32_t)target.height;}
     id<MTLTexture> receivers=carbon_ao_receiver(z);if(!receivers)return;
-    id<MTLRenderPipelineState> pipeline=lamp_pool_pipeline(target.pixelFormat,target.sampleCount);if(!pipeline)return;
+    int tiled=carbon_lamplight_use_tiles();
+    id<MTLRenderPipelineState> pipeline=tiled?lamp_pool_pipeline_mode(target.pixelFormat,target.sampleCount,LAMP_POOL_TILES_MODE):nil;
+    if(!pipeline) {
+        tiled=0;
+        pipeline=lamp_pool_pipeline(target.pixelFormat,target.sampleCount);
+        if(!pipeline)return;
+    }
     NSUInteger w=viewport[2],h=viewport[3];
+    if(!w||!h)return;
     float proj[]={1/px,1/py,zn,zf},size[]={1.0f/w,1.0f/h,0,0},rect[]={0,0,1,1},bounds[]={0.5f/w,0.5f/h,1-0.5f/w,1-0.5f/h};
     memcpy(k.proj,proj,sizeof proj);memcpy(k.size,size,sizeof size);memcpy(k.rect,rect,sizeof rect);memcpy(k.bounds,bounds,sizeof bounds);
     carbon_effect_bounds(viewport,target.width,target.height,k.rect,k.bounds);
     if(diag_on)carbon_lamplight_proof(z,receivers,platform,&k);
-    lamp_pool_draw(pipeline,target,z,receivers,viewport,&k);
+    int benchmark=carbon_lamplight_tile_mode==CARBON_LAMP_ABBA || carbon_lamplight_tile_mode==CARBON_LAMP_BAAB;
+    const char *label=benchmark?(tiled?"lamplight tiled":"lamplight reference"):"lamplight";
+    uint32_t tiles[CARBON_LAMP_MAX_TILES];
+    unsigned tile_count=tiled?carbon_lamplight_tiles(&k,viewport,count,tiles):0;
+    id<MTLRenderCommandEncoder> encoder=lamp_pool_encoder(pipeline,target,z,receivers,viewport,&k,nil,nil,label);
+    if(tiled)[encoder setFragmentBytes:tiles length:tile_count*sizeof *tiles atIndex:1];
+    lamp_pool_finish(encoder);
     world->stale=world->ms!=nil;
     if (diag_on && render_gbuffer_on && rt_bounce_enabled() && postfx_look_listed("rtbounceproof") &&
         !postfx_look_variant("rtbounceoff") && diag_shot_due(diag_current_frame()+1)==2) {

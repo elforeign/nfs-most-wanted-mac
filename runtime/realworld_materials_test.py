@@ -153,7 +153,7 @@ def run(args, **kw):
 
 
 # Frozen at the reviewed base, never read a moving branch during the check.
-PINNED = {'car_paint_msl': '012cf917a754eea8d7f64ffeea7b22122882e9707eddd47cf1f8e24f20c187f8', 'mat_replace': '090cc8b487bfc4667782ada08b4f0757ce78ae0f3f053d538510d3e8ea50a45c', 'mat_replace_profile': '2934e2540fbb90d18704ceff64e1988564a5f46979869d9d42c0f60092b51670', 'car_vs_patch': '4b6bd0861f07ce6f90635f80c349de728b2d3e6a8b4b2aa41a8aeaac35afe29a', 'car_vs_nm_patch': 'ba2988f2476c9136c4302a933848f19df256849532596a21bdd14d4194491883', 'car_vs_cover_patch': '18783835712d837f8fa6b008e3163ce023a4fc7eca75b01fa22d0db140ae466f', 'car_t0_ps_patch': '2d3ebd34e24953de29673b1c094b5802c68ce8218262cc29f1f3c9ce29fbf316'}
+PINNED = {'car_paint_msl': '012cf917a754eea8d7f64ffeea7b22122882e9707eddd47cf1f8e24f20c187f8', 'mat_replace': '090cc8b487bfc4667782ada08b4f0757ce78ae0f3f053d538510d3e8ea50a45c', 'mat_replace_profile': '43016d2fab7abbdb5257632ced5dc7a1806d069e4b144cf787ac32b94781461e', 'car_vs_patch': '4b6bd0861f07ce6f90635f80c349de728b2d3e6a8b4b2aa41a8aeaac35afe29a', 'car_vs_nm_patch': 'ba2988f2476c9136c4302a933848f19df256849532596a21bdd14d4194491883', 'car_vs_cover_patch': '18783835712d837f8fa6b008e3163ce023a4fc7eca75b01fa22d0db140ae466f', 'car_t0_ps_patch': '2d3ebd34e24953de29673b1c094b5802c68ce8218262cc29f1f3c9ce29fbf316'}
 
 CPU = r'''
 #include <simd/simd.h>

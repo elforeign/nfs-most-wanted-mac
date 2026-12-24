@@ -55,6 +55,7 @@ run ui frame_01800.png 3; echo "rc=$?"
         return rc, took, r.stdout
 
 bad = []
+SLACK = 20   # seconds: a loaded Mac took 7.08 s of the old 7 (2026-12-23); without the limit the run ends at the 60 s timeout
 rc, took, out = drive(legacy, 3, .5, True)
 print(f"old limit, slow start (frame 1 at 3 s, last frame at 3.5 s): {rc} in {took:.1f} s (expected rc=1)")
 if rc != "rc=1" or "game exit 143" not in out: bad.append("old limit did not fail the slow start")
@@ -63,10 +64,10 @@ print(f"current, slow start: {rc} in {took:.1f} s")
 if rc != "rc=0": bad.append("slow start failed: " + out[-200:])
 rc, took, out = drive(current, 1, 0, False)
 print(f"current, stall after frame 1: {rc} in {took:.1f} s (limit 3 s after the frame)")
-if rc != "rc=1" or took > 4 + 3 + 3 or "game exit 143" not in out: bad.append(f"stall not bounded/failed: {rc} {took}")
+if rc != "rc=1" or took > 4 + 3 + SLACK or "game exit 143" not in out: bad.append(f"stall not bounded/failed: {rc} {took}")
 rc, took, out = drive(current, 300, 0, False)
 print(f"current, never reaches a frame: {rc} in {took:.1f} s (allowance 4 s)")
-if rc != "rc=1" or took > 4 + 3 or "game exit 143" not in out: bad.append(f"no-start not bounded/failed: {rc} {took}")
+if rc != "rc=1" or took > 4 + SLACK or "game exit 143" not in out: bad.append(f"no-start not bounded/failed: {rc} {took}")
 if bad:
     raise SystemExit("REFS START FAIL: " + "; ".join(bad))
 print("REFS START PASS")

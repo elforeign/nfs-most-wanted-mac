@@ -14,8 +14,18 @@ and rasterizes opaque LOD-A triangles using the resident vertex/index streams
 and the decoded instance transform. Alpha-tested roofs use their original
 texture alpha (including DXT cutouts), declared UVs and vertex alpha, with the
 game's 95/255 rejection threshold. Glass, foliage, blended textures and vehicles
-do not cast. Gaps remain open at texel
+do not cast. Neither do distant scenery and reflection meshes (`PAN_`,
+`Panorama_`, `RFL_`), which can hang unseen over a road: `PAN_CT_TERRAINA_01`
+is 140 m above the start of race 15.1.1. Nor do trees (`XT_`). Gaps remain open at texel
 resolution. Heights more than 35 cm above a receiver count as shelter.
+
+Both player views set mask bits `0x02` and `0x10` in `004FAE40`.
+`DrawAScenery` at `00729120` rejects either bit on an instance. The caster
+walk checks those bits on the live instance, so a visible copy of the same
+solid can still shelter the road. An instance flag change alone does not
+schedule a rebuild. It takes effect on the next walk. Six specific Highway 1
+terrain pieces and one stadium distance model also fail the caster check.
+Other pieces from those sets keep their original behaviour.
 
 A completed front map keeps its own origin while a second map builds on the
 game thread. There is no periodic refresh. Scheduling reserves 20 m for the
@@ -86,12 +96,25 @@ The existing `Rain::Render` wrapper temporarily masks sheltered active streaks
 only during submission, then restores their states and count. Curtain streaks
 are sampled individually at their world-space centre and lowest corner when
 their immediate ePoly draw reaches the renderer. Lens drops are omitted while
-the camera is sheltered, including authored cover. Road ripples use the same
-height comparison at each surface pixel, plus the game's authored-cover flag.
+the camera is sheltered, including authored cover.
+
+Road ripples use the roof height at the pavement pixel. The authored flag
+(`Rain+0x234`) describes the camera and does not locate a roof edge on the
+road. Under a mapped roof the shader suppresses drop displacement and glint.
+In the open it keeps both, including the original glint gain. In either
+place the reflected scene has the same gain before the material, fog and
+persistent wetness terms. This avoids applying the console ripple factor
+`1 - 0.6 * rain` to the entire reflected scene when the camera leaves a zone.
+The PC ripple setting keeps the unmodified reflection lookup.
+
 Both PC and X360 lens-drop choices follow shelter. Their simulated state and
 the rain intensity remain intact. Road wetness persistence (`Rain+0x36A0`,
 the smoothing at PC `speed_0074d050.c:9246–9255`) is untouched. Off submits no
 map work, allocates no map or texture, and selects the original ripple shaders.
+
+Tyre spray samples the map at each wheel. `spray_shelter` in
+`tyre_spray.h` fades its contribution over 0.4 s of continuous sampling.
+The camera's shelter state alone does not dry the tyres.
 
 `rain_cover_test` is discovered by `runtime/offline_tests.sh`. Its synthetic
 resident roof box, open sky, roof gap, receiver above the roof and moving-map
@@ -115,13 +138,209 @@ margin, produces 32/1310/3008 uncovered straight-path frames and
 slice-budget, height, streaming-signature and world-detail controls must fail.
 A stopped-camera fixture resumes at 60 m/s across a map led in another
 direction: zero uncovered frames, versus 11 with the turn bypass disabled.
-GPU numeric checks retain 0/24 channel
-failures versus 15/24 for a reversed comparison; film dry/wet retains 0/48
-versus 18/48 with the film patch omitted. The upload fixture also checks that
+The GPU fixture samples identical open pavement with both camera flag values.
+Rain has 0/24 channel failures, versus 12/24 on the original shader and
+18/24 with the height comparison inverted. All 24 dry channels match the
+unperturbed sample within 0.00001. Water film has 0/48 failures across both
+wetness settings, versus 18/48 with its patch omitted. The upload fixture also checks that
 the front texture stays stable during a build, a swap uploads once, old
 textures remain unchanged, and invalid maps fail open.
 
                 
+                           
+
+                                                                   
+                                                                   
+                                                                   
+                                                                       
+                                                                      
+                                                                      
+                                                               
+                                                                     
+                                                                     
+                                                                       
+                                                      
+                                                        
+
+                                                                          
+                                                                         
+                                                                           
+                                                                         
+                                                                         
+                                                                         
+                                                                        
+                                                                              
+                                                                    
+
+                                                                       
+                                                                       
+                                                                  
+                                                                        
+                                                                 
+                                                             
+                                                                         
+                                                                    
+                                                         
+
+                                                                       
+                                                                      
+                                                                
+                                                                       
+                                                                      
+                                                                 
+                                                                    
+                                                                     
+
+                                                                      
+                                                
+                                                                
+                                                   
+                                                                       
+                                                                    
+                                                                    
+                                                                  
+                                                                  
+
+                                                               
+                                                                     
+                                                                   
+                                                                             
+                                                                      
+                                                                       
+                                                                            
+
+                                                                     
+                                                                    
+                                                                     
+                                                                
+                                                                       
+                                                                   
+
+                                                            
+                       
+                                                           
+                                                            
+                                                          
+                                                         
+                                                             
+                                                                  
+                                                                
+                                                        
+                                                     
+                                                         
+
+                                                                    
+                                                                        
+                                                              
+                                                                    
+                                                                       
+                                                                         
+                                                                      
+                                                           
+
+                                                                    
+                                                                    
+                                                                        
+                                                                       
+                                                             
+                                                                     
+
+                                                                    
+                                                                      
+                                                                     
+                                                                   
+                                                                     
+                                                                      
+                                                                  
+
+                       
+
+                                                                         
+                                                                    
+                                                                         
+                                                                      
+                                                                     
+                                                                           
+
+                                                                                                     
+                                        
+                                                               
+                                                                      
+
+                                                                             
+                                                                        
+                                                                          
+                                                                    
+                                                                        
+                                                                          
+                            
+
+                                                                           
+                                                                           
+                                                                        
+                                                                           
+                                                                         
+                                                                
+
+                                                                                                                   
+                         
+                                                                                                       
+                                                                                                       
+
+                                                                       
+                                                                           
+                                                                          
+                                                                          
+                                                                           
+                                                                              
+
+                         
+
+                                                                            
+                                                                             
+                                                                      
+                                                                       
+                                                                      
+                                                                        
+                                                                     
+                                                                        
+                                          
+
+                    
+
+                                                                       
+                                                                       
+                                                                     
+                                                                          
+                                                                       
+                                                                         
+                                                                       
+                                                                           
+                                                                           
+                                                                
+                                                      
+
+                                                                      
+                                                                      
+                                                                    
+                                                                     
+                                                                       
+                                                                     
+                                                                        
+                                                                      
+                                                                         
+                                               
+
+                                                                         
+                                                                         
+                                                                       
+                                                                        
+                                                                          
+                                                                        
+                                                                   
+                                                                         
+                                       
+
                                   
 
                                                                         

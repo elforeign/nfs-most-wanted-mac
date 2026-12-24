@@ -108,7 +108,7 @@ static Setting opts[] = {
     {.id = "gameplay.skip_prologue", .category = SET_GAMEPLAY, .order = 60, .label = "Skip Career Prologue",
      .help = "A new career starts in the safe house with the career cars, without the prologue races.",
      .type = SET_TOGGLE, .def = 0, .env = "BOOT_SKIPINTRO", .apply = apply_skip_prologue},
-    {.id = "gameplay.no_catchup", .category = SET_GAMEPLAY, .order = 30, .label = "No Catch-up (no rubber banding)",
+    {.id = "gameplay.no_catchup", .category = SET_GAMEPLAY, .order = 30, .label = "Disable rival catch-up",
      .help = "On makes rivals race at their own pace, in career races too, while Off keeps the original catch-up that speeds them up when behind.",
      .type = SET_TOGGLE, .def = 1, .env = "NFS_NO_CATCHUP"},
 };

@@ -198,17 +198,38 @@ static int inverse(const float *m, double out[4][4]) {
     return 1;
 }
 static int world_matrix(const RTSceneView *view, float world[16]) {
+    // At kilometre ranges float clip z and w lose precision when subtracted.
+    // Solve with x,y,w and the known affine column (x,y,z for parallel views).
+    const float *vp = view->vp;
+    int omitted = (vp[3] || vp[7] || vp[11]) ? 2 : 3;
+    float basis[16];
+    memcpy(basis, vp, sizeof basis);
+    for (int i = 0; i < 4; ++i) basis[4*i+omitted] = i == 3;
     double inv[4][4];
-    if (!inverse(view->vp, inv)) return 0;
+    if (!inverse(basis, inv)) return 0;
+    // Express the omitted clip column in this basis. Its affine coefficient
+    // converts the clip residual back to the original fourth-column tolerance.
+    double coeff[4] = {0};
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j)
+        coeff[i] += inv[i][j] * vp[4*j+omitted];
+    if (!isfinite(coeff[omitted]) || fabs(coeff[omitted]) < 1e-12) return 0;
     // Both pinned programs dot v0 with the four uploaded columns, before the
     // translator's half-pixel/Y clip fixup. Never invert that raster fixup.
-    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) {
-        double x = 0;
-        for (int k = 0; k < 4; ++k) x += dev.vsc[k][i] * inv[k][j];
-        if (!isfinite(x) || fabs(x) > FLT_MAX) return 0;
-        world[i*4+j] = (float)x;
+    for (int i = 0; i < 4; ++i) {
+        double row[4], residual = dev.vsc[omitted][i];
+        for (int k = 0; k < 4; ++k) {
+            row[k] = k == omitted ? i == 3 : dev.vsc[k][i];
+            residual -= row[k] * coeff[k];
+        }
+        if (!isfinite(residual) || fabs(residual) > 0.002 * fabs(coeff[omitted])) return 0;
+        for (int j = 0; j < 3; ++j) {
+            double x = 0;
+            for (int k = 0; k < 4; ++k) x += row[k] * inv[k][j];
+            if (!isfinite(x) || fabs(x) > FLT_MAX) return 0;
+            world[i*4+j] = (float)x;
+        }
+        world[i*4+3] = i == 3;
     }
-    for (int i = 0; i < 4; ++i) if (fabsf(world[i*4+3] - (i == 3)) > 0.002f) return 0;
     double check[4][4];
     return inverse(world, check);          // reject singular scale/invalid placements
 }

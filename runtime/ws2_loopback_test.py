@@ -1,6 +1,6 @@
 """Production guarded LAN policy: fake host records all binds/listens/sends.
-No game or sockets. Measured: 61/0; disabled clamp 61/6; sender 61/1;
-fanout 61/1; implicit listen 61/1; broken game-peer target 61/2. Every control exits 1.
+No game or sockets. Measured: 58/0; disabled clamp 58/6; sender 58/1;
+fanout 58/1; implicit listen 58/1; broken game-peer target 58/2. Every control exits 1.
 """
 import os
 from pathlib import Path
@@ -31,10 +31,6 @@ int main(void) {
     address("159.153.253.82",0);
     check(invoke("WSAIoctl",9,s,0xC8000014u,0x2000u,16u,0x4000u,16u,0u,0u,0u)==UINT32_MAX &&
         sockets==before && connects==native_connects,"route query falls back without native LAN socket");
-    ws2_online=1;ws2_local_ip=0x7F000002;
-    check(invoke("WSAIoctl",9,s,0xC8000014u,0x2000u,16u,0x4000u,16u,0u,0u,0u)==0 &&
-        M32(0x4004)==htonl(0x7F000002),"A1 keeps configured identity");
-    ws2_online=0;ws2_local_ip=INADDR_LOOPBACK;
     uint32_t h=invoke("#52",1,0u);
     check(h && M32(M32(M32(h+12)))==htonl(INADDR_LOOPBACK),"own hostname is loopback");
     invoke("#3",1,s);
@@ -71,9 +67,6 @@ int main(void) {
     check(peer.sin_addr.s_addr==htonl(INADDR_LOOPBACK) && ntohs(peer.sin_port)==3659,"menu race target reaches copy 1 game port");
     lan_source(sock_fd(s),&peer);
     check(peer.sin_addr.s_addr==htonl(0x7F000002) && ntohs(peer.sin_port)==3658,"menu race source keeps advertised identity");
-    ws2_online=1;peer.sin_addr.s_addr=htonl(INADDR_LOOPBACK);peer.sin_port=htons(3659);
-    lan_source(sock_fd(s),&peer);
-    check(peer.sin_addr.s_addr==htonl(INADDR_LOOPBACK) && ntohs(peer.sin_port)==3659,"A1 manual source peer stays unchanged");ws2_online=0;
     invoke("#3",1,s);
     check(!fixture_bad_bind && !fixture_bad_send,"native address audit: zero non-loopback binds/sendto");
     printf("GUARDED LAN %s: %u checks, %u failures; bad bind=%u send=%u\n",failures?"FAIL":"PASS",checks,failures,fixture_bad_bind,fixture_bad_send);

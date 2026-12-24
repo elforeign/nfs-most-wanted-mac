@@ -9,6 +9,8 @@ from .car_convert import FitAttributes, hash32, read_vpak, require, span, u32, w
 
 
 TUNING = 'car_tuning'
+INCH, GRAVITY = 0.0254, 9.81
+BODY_HEIGHT, BODY_PITCH = 0x5B85FACC, 0xE95257C2  # ecar: drawn body offset, inches and degrees
 STOCK_ALIASES = {'LAM_GAL_SUP_08': 'LAM_GAL_560_09'}
 DONOR_FIELDS = frozenset(('HandlingRating', 'TORQUE_CONVERTER', 'VACUUM', 0xCF11AF87,
                           'PSI', 'AERO_COEFFICIENT', 'BRAKE_LOCK'))
@@ -84,8 +86,78 @@ def evaluate(spline, value, *, torque=False):
     return result if torque else min(y_max, max(y_min, result))
 
 
-def performance(attributes, donor_data, car, donor):
-    sibling = car_performance.sibling_record(donor_data, car, donor)
+def compression(load, stiffness, progression, travel):
+    """Resting spring compression in metres; both games solve k*c*(1 + p*c) = load (stiffness lb/in, travel in)."""
+    k = stiffness * 175.1268
+    return min((math.sqrt(1 + 4 * progression * load / k) - 1) / (2 * progression), travel * INCH)
+
+
+def mass(source, native, car):
+    """The weight this car has in MW: its performance record's own rule."""
+    if car in car_performance.SIBLINGS:
+        sibling, _, weight = car_performance.SIBLINGS[car][:3]
+        return native.floats('pvehicle', hash32(sibling.lower()), ('MASS',))[0] * weight
+    return source.floats(TUNING, stock_key(source, car), ('MASS',))[0]
+
+
+def stance(source, native, car, donor, box_lift):
+    """MW RIDE_HEIGHT (front, rear) that rests the body where Undercover draws it.
+
+    RIDE_HEIGHT is the unloaded height in inches in both games, but Undercover's springs are about ten times
+    softer (with ten times the progression) and its renderer moves the body by a per-car ecar height and pitch
+    before drawing. The sum is the visible stance; MW then needs its own springs' compression added back.
+    box_lift: Undercover's collision box half height minus the converted one's (MW hangs the wheels on it).
+    """
+    own = stock_key(source, car)
+
+    def axles(attrib, cls, key, load):
+        rows = [attrib.floats(cls, key, (name,)) for name in
+                ('RIDE_HEIGHT', 'SPRING_STIFFNESS', 'SPRING_PROGRESSION', 'TRAVEL')]
+        return [(row[0], compression(load, *row[1:])) for row in zip(*rows)]
+
+    def get(name):
+        return source.floats(TUNING, own, (name,))[0]
+
+    ecar = hash32(car.lower())
+    height, = source.floats('ecar', ecar, (BODY_HEIGHT,))
+    pitch, = source.floats('ecar', ecar, (BODY_PITCH,))
+    front = get('FRONT_AXLE')
+    uc = axles(source, TUNING, own, get('MASS') * GRAVITY / 4)
+    mw = axles(native, 'chassis', native.linked_key('pvehicle', hash32(donor.lower()), 'chassis'),
+               mass(source, native, car) * GRAVITY / 4)
+    out = []
+    for x, (ride, sag), (_, native_sag) in zip((front, front - get('WHEEL_BASE')), uc, mw):
+        body = (ride + height) * INCH - sag - x * math.sin(math.radians(pitch))  # positive pitch is nose down
+        out.append((body + box_lift + native_sag) / INCH)
+    return tuple(out)
+
+
+def wheel_fit(attributes, donor_data, car, donor, *, box_lift):
+    from . import car_convert as mw
+    base = mw.wheel_sidecar(attributes, car, donor, vaults=vaults(attributes))
+    # No stock pvehicle for the Superleggera. Its own ecar differs from the
+    # LP560-4, so the performance alias cannot establish its tyre dimensions.
+    if car in STOCK_ALIASES:
+        return base
+    source, native = FitAttributes(attributes, vaults=vaults(attributes)), FitAttributes(donor_data)
+    ride = stance(source, native, car, donor, box_lift)
+    # Travel stays with the MW springs it was authored for.
+    travel = native.floats('chassis', native.linked_key('pvehicle', hash32(donor.lower()), 'chassis'), ('TRAVEL',))
+    dimensions = ride + travel + source.floats(
+        TUNING, stock_key(source, car), ('TRACK_WIDTH', 'WHEEL_BASE', 'FRONT_AXLE') + mw.TIRE_FIELDS)
+    require(len(dimensions) == 14 and all(math.isfinite(v) and v > 0 for v in dimensions),
+            'UC chassis and tyre dimensions')
+    # Keep the MW body motion and cameras either side of the physical fit. The
+    # donor's drawn height offset corrects the donor's model, not this one.
+    tail = mw.render_fit(donor_data, donor)
+    return (base[:4] + struct.pack('<I', 2) + base[8:] + bytes(4) + tail[4:48] +
+            struct.pack('<14f', *dimensions) + tail[104:])
+
+
+def performance(attributes, donor_data, car, donor, *, wheels=None):
+    if wheels is None and car in car_performance.SIBLINGS:
+        wheels = wheel_fit(attributes, donor_data, car, donor, box_lift=0)  # gearing reads its tyres only
+    sibling = car_performance.sibling_record(donor_data, car, donor, wheels=wheels)
     if sibling is not None:
         return sibling
     return source_performance(attributes, donor_data, car, donor)

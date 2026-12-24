@@ -383,8 +383,51 @@ static int exe_digests(const uint8_t *d, size_t len, char parts[4][65], char fp[
     return 1;
 }
 
+#if NFS_GAME == NFS_GAME_MW
+// The track index contains 92-byte StreamerSection records. Check the ranges
+// this installation actually requests, without reading the half-gigabyte stream.
+static int check_tracks(const char *dir, char *why, size_t n) {
+    const char *file = "TRACKS/L2RA.BUN";
+    char path[1400];
+    snprintf(path, sizeof path, "%s/%s", dir, file);
+    FILE *f = fopen(path, "rb");
+    struct stat st;
+    uint64_t required = 0;
+    if (!f || fstat(fileno(f), &st) || !S_ISREG(st.st_mode)) goto bad;
+    for (off_t pos = 0; pos < st.st_size;) {
+        uint8_t header[8];
+        if (fread(header, 1, sizeof header, f) != sizeof header) goto bad;
+        uint32_t size = rd32(header + 4);
+        pos += 8 + (off_t)size;
+        if (pos > st.st_size) goto bad;
+        if (rd32(header) == 0x34110) {
+            uint8_t section[92];
+            if (size % sizeof section) goto bad;
+            for (; size; size -= sizeof section) {
+                if (fread(section, 1, sizeof section, f) != sizeof section) goto bad;
+                uint64_t end = (uint64_t)rd32(section + 20) + rd32(section + 24);
+                if (end > required) required = end;
+            }
+        } else if (fseeko(f, pos, SEEK_SET)) goto bad;
+    }
+    if (!required) goto bad;
+    fclose(f);
+    file = "TRACKS/STREAML2RA.BUN";
+    snprintf(path, sizeof path, "%s/%s", dir, file);
+    f = fopen(path, "rb");
+    if (f && !fstat(fileno(f), &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size >= required) {
+        fclose(f);
+        return 0;
+    }
+bad:
+    if (f) fclose(f);
+    snprintf(why, n, "%s is missing, unreadable or incomplete. Restore it from your game installation.", file);
+    return 1;
+}
+#endif
+
 // 0 when `dir` has an executable with the code the game was translated from; otherwise why not, for the alert.
-static int check_game_dir(const char *dir, char *why, size_t n) {
+static int check_game_exe(const char *dir, char *why, size_t n) {
     char path[1100];
 #if NFS_GAME == NFS_GAME_MW
     snprintf(path, sizeof path, "%s/speed.exe", dir);
@@ -436,6 +479,15 @@ static int check_game_dir(const char *dir, char *why, size_t n) {
         return 1;
     }
     return 0;
+}
+
+static int check_game_dir(const char *dir, char *why, size_t n) {
+    if (check_game_exe(dir, why, n)) return 1;
+#if NFS_GAME == NFS_GAME_MW
+    return check_tracks(dir, why, n);
+#else
+    return 0;
+#endif
 }
 
 static NSString *ns(const char *s) { return [NSString stringWithUTF8String:s]; }
@@ -531,22 +583,71 @@ void app_restart_game(int unused) {
 
 @interface AppDelegate : NSObject <NSApplicationDelegate>
 @end
+#if NFS_GAME == NFS_GAME_MW
+static id display_hold;
+static NSTimer *play_timer;
+static void end_display_hold(void) {
+    if (display_hold) [NSProcessInfo.processInfo endActivity:display_hold];
+    display_hold = nil;
+}
+static void stop_play_timer(void) {
+    [play_timer invalidate];
+    play_timer = nil;
+    end_display_hold();
+}
+// Race results can take control while the simulation is still running.
+static int game_menu_active(void) {
+    uint32_t fe = M32(0x0091CADCu) ? M32(M32(0x0091CADCu)) : 0;
+    if (!fe || fe == 0xFFFFFF28u) return 0;
+    for (uint32_t p = M32(fe + 0xE4); p; p = M32(p + 8)) if (M32(p + 0x20)) {
+        const char *name = gptr(M32(p + 0xC));
+        return name && strncasecmp(name, "HUD_", 4);
+    }
+    return 0;
+}
+static void update_display_hold(void) {
+    int portmenu_is_open(void);
+    uint32_t sim = G ? M32(0x009885E0u) : 0;
+    uint32_t io = G ? M32(0x00920DE8u) : 0;
+    if (!sim || M32(0x00925E90u) != 6 || M32(sim + 0x2C) != 3 ||
+        (io && M8(io + 0x183C)) || portmenu_is_open() || game_menu_active()) {
+        end_display_hold();
+    } else if (!display_hold) {
+        display_hold = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityIdleDisplaySleepDisabled
+                                                                    reason:@"Driving"];
+    }
+}
+#endif
 @implementation AppDelegate {
     int quitting;
 }
 - (void)applicationWillResignActive:(NSNotification *)n {
     (void)n;
+#if NFS_GAME == NFS_GAME_MW
+    stop_play_timer();
+#endif
     feedback_suppress(FEEDBACK_APP, 1);
 }
 - (void)applicationDidBecomeActive:(NSNotification *)n {
     (void)n;
     feedback_poll_pause();
     feedback_suppress(FEEDBACK_APP, 0);
+#if NFS_GAME == NFS_GAME_MW
+    if (!quitting && !play_timer && !getenv("BOOT_BACKGROUND") && !getenv("BOOT_DEADLINE")) {
+        play_timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            update_display_hold();
+        }];
+    }
+#endif
 }
 // Quit goes through the game: WM_CLOSE sets ExitTheGameFlag and the game shuts down itself (ExitProcess). Before the
 // game window exists, or when Quit is chosen again while the game is shutting down, quit at once.
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
     (void)app;
+#if NFS_GAME == NFS_GAME_MW
+    stop_play_timer();
+#endif
     // The game exits through ExitProcess after WM_CLOSE, before AppKit can
     // deliver applicationWillTerminate. Scrub the in-memory key and editor, then finish
     // the transport within its shared bound before handing WM_CLOSE to the game.
@@ -651,6 +752,9 @@ void app_cocoa_init(void) {
             if (!(hold && !strcmp(hold, "nap"))) opts |= NSActivityLatencyCritical;
             activity = [NSProcessInfo.processInfo beginActivityWithOptions:opts reason:@"unattended test run"];
         }
+#if NFS_GAME == NFS_GAME_MW
+        atexit(end_display_hold);
+#endif
         static AppDelegate *delegate;
         delegate = [AppDelegate new];
         NSApp.delegate = delegate;
@@ -774,7 +878,8 @@ const char *app_start(int argc, char **argv) {
                 app_cocoa_init();
                 NSAlert *a = [NSAlert new];
                 a.messageText = @"The exported game files are missing or damaged";
-                a.informativeText = @"Re-export this app from Setup using your complete installation.";
+                a.informativeText = [NSString stringWithFormat:@"%@Re-export this app from Setup using your complete installation.",
+                                     pc ? [ns(reason) stringByAppendingString:@"\n\n"] : @""];
                 [a runModal];
                 exit(1);
             }

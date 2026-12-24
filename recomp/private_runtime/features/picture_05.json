@@ -74,7 +74,7 @@
     },
     "game_shader_catalogue.h": {
       "source": "game_shader_catalogue.h",
-      "sha256": "3ef94d3fe59c44209c46af56ffd5aa34d38912b2389da021ca6524046c422e34",
+      "sha256": "cc1e13b8394c5b413872085687c837f24baecc699d690c35581ee9ae7022fb68",
       "functions": {}
     },
     "game_shader_cache_policy.h": {

@@ -1,6 +1,7 @@
 """Offline test: every graphics switch the port added is reachable in the F10 menu (MW and Carbon), with help text.
 
 The quality-bounce startup cases had 6 failed assertions before the fix and 0 after.
+MW rain ripples has 1 registration, 0 when its REG call is removed.
 
 Checks (all against production sources):
   1. switches.tsv: every opt/user/private graphics switch either has F10 row = yes with a row whose `.env` names it,
@@ -29,14 +30,25 @@ CARBON_H = ROOT / "recomp/private_runtime/carbon_port_settings.h"
 
 # Graphics switches the menu does not carry, each with its reason (kept in step with the graphics audit).
 ENV_ONLY = {
+    "NFS_SUN_HIDE": "Startup rollback for the MW screen sun depth and coverage correction",
+    "NFS_LOCAL_PRELIGHT": "Startup rollback for three Rockport scenery repairs applied during loading",
     "NFS_RT_QUALITY": "bundle switch: the per-feature ray-tracing rows replace it",
     "NFS_GBUFFER": "plumbing that follows the ray-tracing rows; no look change",
     "NFS_GBUFFER_COMPACT": "plumbing that follows the ray-tracing rows; no look change",
     "NFS_GBUFFER_DETACH_AFTER_POST": "plumbing that follows the ray-tracing rows; no look change",
     "NFS_FLARE_SOFT_HEAD": "waiting on a pending look review",
+    "NFS_CAR_LIGHT_SUM": "Experimental paint comparison pending visual review",
+    "NFS_CAR_UNDERBODY": "Default MW daylight fill with a launch-time opt-out",
     "NFS_NIGHT_BEAM": "Off brings back an older beam judged worse; not a useful choice",
+    "NFS_REALISTIC_REACH": "the default road reach; Off is the way back to the earlier road floor",
+    "NFS_BEAM_NEAR": "Optional headlight foreground fade pending visual review",
+    "NFS_DUSK_GROUND": "rollback for low-sun sky contact under the vehicle contact setting",
+    "NFS_CAR_GROUND_SHADOW": "rollback for the whole ground shadow; follows the vehicle contact setting",
+    "NFS_ROAD_GLINT": "original brings back a known bug (the road flashes at speed); not a useful choice",
     "NFS_DAYNIGHT_SHADOWS": "needed for correct clock shadows; Off brings back a known bug",
     "NFS_DAYNIGHT_CARS": "needed for correct clock lighting of cars",
+    "NFS_TUNNEL_LIGHT": "restores unbounced tunnel lamps for comparison",
+    "NFS_DUSK_ZENITH": "off brings back violet car paint at dusk; sky, for the visible dome, waits on the look judgement",
     "NFS_DAYNIGHT_BAKE": "data path for a lamp bake folder",
     "NFS_SHADOW_X360_FADE": "part of Shadow fit = X360; follows that row",
     "NFS_CUBE_ONE_FACE": "the retail update schedule; Off only costs time",
@@ -60,14 +72,18 @@ NEW = {
     "NFS_RT_GI": ("graphics.rt_bounce", "mw", "off"), "NFS_RT_PAINT_REFLECTIONS": ("graphics.rt_paint", "mw", "off"),
     "NFS_PATH_TRACE": ("graphics.path_trace", "mw", "off"), "NFS_DAYNIGHT_LAMPS": ("graphics.daynight_lamps", "mw", "off"),
     "NFS_FLARE_STREAKS": ("graphics.flare_streaks", "mw", "off"), "NFS_TRAFFIC_HEADLIGHTS": ("graphics.traffic_headlights", "mw", "off"),
+    "NFS_HEAD_GLOW": ("graphics.headlight_glow", "mw", "off"), "NFS_DUSK_LOOK": ("graphics.dusk_colours", "mw", "off"),
+    "NFS_MIRROR_LAMPS": ("graphics.mirror_lamps", "mw", "off"),
     "NFS_ROAD_REFLECTION_CAR_GROUND": ("graphics.car_ground_mirror", "mw", "0"),
     "NFS_HEADLIGHT_PROJECTION": ("graphics.headlight_projection", "mw", "off"), "NFS_AUTO_BEAM": ("graphics.auto_beam", "mw", "off"),
     "NFS_BLUR_SHUTTER": ("graphics.blur_shutter", "mw", "0"),
     "NFS_LAMP_REFLECTIONS": ("graphics.lamp_reflections", "mw", "off"), "NFS_CAR_LOCALLIGHT": ("graphics.car_locallight", "mw", "off"),
     "NFS_CARBON_LAMPLIGHT": ("graphics.carbon_lamplight", "carbon", "off"),
+    "NFS_CARBON_DAYLIGHT": ("graphics.carbon_daylight", "carbon", "off"),
 }
 CARBON_NEW = {"graphics.carbon_rt_sun": "NFS_RT_SUN_SHADOWS", "graphics.carbon_rt_bounce": "NFS_RT_BOUNCE",
-              "graphics.carbon_path_trace": "NFS_PATH_TRACE", "graphics.carbon_lamplight": "NFS_CARBON_LAMPLIGHT"}
+              "graphics.carbon_path_trace": "NFS_PATH_TRACE", "graphics.carbon_lamplight": "NFS_CARBON_LAMPLIGHT",
+              "graphics.carbon_daylight": "NFS_CARBON_DAYLIGHT"}
 
 failures = 0
 
@@ -143,9 +159,29 @@ def static_checks(allow):
             check(ok, f"{m.group(1)} ({p.name}): no help text")
     # Contact shadows is listed
     port = (RUNTIME / "settings_port.c").read_text()
+    registrations = re.findall(r'\bREG\(s_ripples\);', re.sub(r'//.*', '', port))
+    check(len(registrations) == 1, f"graphics.rain_ripples registrations: {len(registrations)}")
     m = re.search(r'static Setting s_look_contact = \{[^;]*;', port)
     check(m and ".hidden" not in m.group(0) and ".label = \"Contact shadows\"" in m.group(0) and ".help" in m.group(0),
           "graphics.look_contact_shadows must be a listed row with label and help")
+    # A constructor runs before settings_init exports the saved choices, so a row's switch read only there ignores the
+    # menu (2026-12-24: Dawn and dusk colours, Street-lamp light on cars, Nearby lights colour cars). boot.c must call
+    # the reader again after settings_init.
+    boot = (RUNTIME / "boot.c").read_text()
+    after = boot[boot.index("    settings_init();"):]
+    envs = {l.split("\t")[0] for l in (RUNTIME / "switches.tsv").read_text().split("\n") if l.split("\t")[5:6] == ["yes"]}
+    early = 0
+    for p in sorted(RUNTIME.glob("*.[cm]")):
+        if p.stem.endswith("_test"):
+            continue
+        for m in re.finditer(r"__attribute__\(\(constructor\)\)[^;{]*?(\w+)\(void\) \{(.*?)\n\}", p.read_text(errors="ignore"), re.S):
+            for env in re.findall(r'getenv\("(NFS_\w+)"\)', m.group(2)):
+                if env in envs:
+                    early += 1
+                    names = {m.group(1), "daynight_" + m.group(1)}
+                    check(any(f"    {n}();" in after for n in names),
+                          f"{env}: {p.name} reads it in a constructor only, so the saved F10 choice does nothing")
+    check(early >= 4, f"constructor scan found only {early} switches")
     # new MW row blocks name their help with the restart note
     for name, (rid, game, _) in NEW.items():
         t = port if game == "mw" else CARBON_H.read_text()
@@ -255,7 +291,8 @@ MW_NEEDS = r'''
     CHECK(!need_of("graphics.rt_bounce"));
     setenv("NFS_DAYNIGHT", "off", 1);
     CHECK(need_of("graphics.daynight_lamps") && strstr(need_of("graphics.daynight_lamps"), "Day-night"));
-    CHECK(need_of("graphics.flare_streaks") && need_of("graphics.traffic_headlights") && need_of("graphics.car_locallight"));
+    CHECK(need_of("graphics.flare_streaks") && need_of("graphics.traffic_headlights") && need_of("graphics.headlight_glow") &&
+          need_of("graphics.dusk_colours") && need_of("graphics.mirror_lamps") && need_of("graphics.car_locallight"));
     CHECK(need_of("graphics.rt_bounce") && strstr(need_of("graphics.rt_bounce"), "Day-night"));
     unsetenv("NFS_DAYNIGHT");
     CHECK(!need_of("graphics.car_shadows") && !need_of("graphics.rt_road") && !need_of("graphics.rt_paint"));
@@ -323,8 +360,8 @@ def build_run(tag, d, game, mutate=None, hw=(1, 1), quality=False):
         block = mw_block(port)
         ids = [v[0] for v in NEW.values() if v[1] == "mw"]
         reg = "register_gfx_rows();"
-        sub = dict(RTCAT="SET_WORLD", RT0="graphics.rt_shadows", RT1="graphics.rt_bounce", PATH="graphics.path_trace",
-                   INFO="world.rt_info", HEAD="world.h_rt", EXPHEAD='!listed(SET_WORLD, "world.h_experimental")', NOX360="0",
+        sub = dict(RTCAT="SET_RAYS", RT0="graphics.rt_shadows", RT1="graphics.rt_bounce", PATH="graphics.path_trace",
+                   INFO="world.rt_info", HEAD="world.h_rt", EXPHEAD='!listed(SET_RAYS, "world.h_experimental")', NOX360="0",
                    NEEDS=MW_NEEDS)
         defs = ""
     else:
@@ -404,7 +441,7 @@ def main():
             check(n == 0, f"{game} quality: {n} harness failures")
         if "--mutants" in sys.argv:
             def no_klook(src, st):
-                return src, re.sub(r'    \{"graphics\.(rt_|path_trace|daynight_lamps|flare_streaks|traffic_headlights|car_ground|headlight_projection|auto_beam|lamp_reflections|car_locallight)[^\n]*\n', "", st)
+                return src, re.sub(r'    \{"graphics\.(rt_|path_trace|daynight_lamps|flare_streaks|traffic_headlights|headlight_glow|dusk_colours|mirror_lamps|car_ground|headlight_projection|auto_beam|lamp_reflections|car_locallight)[^\n]*\n', "", st)
             def no_needs(src, st):
                 return re.sub(r"\.needs = need_\w+\}", ".needs = NULL}", re.sub(r", need_(clock|replaced|lamp_shadows|any_shadows|path|beam|lamp_cars)\);", ", NULL);", src)), st
             def info_shown(src, st):

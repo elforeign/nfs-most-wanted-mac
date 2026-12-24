@@ -1,13 +1,7 @@
 /* Optional generic low beams; photometry and limitations: headlight_profile.h.
- * Two independent 1024-square D32 maps, current-frame ownership only. Occluders
- * are lamp-frustum reculls of resident scenery and current vehicle meshes,
- * independent of the sun shadow setting and the camera's visible list.
- * Delta L = linear diffuse reflectance * lux / (pi * 100 cd/m2 per unit).
- * The clock's authored-night unit conversion is packed in lamp strength W.
- * Neutral source RGB; no assertion about the installed bulb's spectrum.
- * Camera fog attenuates this term once; exposure/bloom/output encoding follow
- * the existing path. SDR targets can clip. No volumetric light is added.
- */
+ * Two current-frame D32 maps recull scenery and cars independently of the sun.
+ * Lamp W includes exposure and level. Fog precedes bloom and output encoding. */
+#include "night_lamps.h"
 #include "headlights.h"
 #include "rt_shadow.h"
 #include "autobeam.h"
@@ -97,7 +91,7 @@ void headlights_pack_lamp(const HLLamp *l, HLGpuLamp *o) {
 /* Generated from the public profile at shader construction, never duplicated
  * as a second optical table. The nonuniform angular axes require manual
  * bilinear interpolation; hardware texture filtering would change the units. */
-static const char hl_math[] =
+static const char hl_math[] = NIGHT_LIMIT_MSL
 "struct HLLampGPU { float4 position,right,up,forward; float4 vp[4]; };\n"
 "struct HLConstants { HLLampGPU lamps[2]; float4 world[4],normal[3]; float4 fog,local_eye,light,optics; uint4 frame; };\n"
 "#ifdef HL_PROFILE\n"
@@ -140,9 +134,14 @@ static const char hl_math[] =
  * bias leaks metres at long range and still self-shadows grazing roads. Each
  * tap compares against the receiver plane at THAT texel's centre. A 2e-7
  * depth tolerance covers round-off (3 cm at 120 m, 12.5 cm at 250 m). */
-"static bool hl_shadow_coords(float3 p,constant HLLampGPU &l,thread float3 &s) {\n"
+"static bool hl_shadow_coords(float3 p,constant HLLampGPU &l,thread float3 &s,bool fill=false) {\n"
 " float4 q=hl_project(p,l);if(q.w<=0)return false;s=q.xyz/q.w;\n"
 " s.xy=s.xy*float2(.5f,-.5f)+.5f;\n"
+/* Estimate visibility below the map from its bottom row. Widening the
+ * projection would coarsen the shadows on the far road. */
+"#ifdef HL_NEAR_FILL\n"
+" if(fill)s.y=min(s.y,.999999f);\n"
+"#endif\n"
 " return !(any(s.xy<=0)||any(s.xy>=1)||s.z<0||s.z>1);\n"
 "}\n"
 "static float hl_filter_visibility(float3 p,float3 gn,constant HLLampGPU &l,depth2d<float> map,float3 s,float tolerance,bool ray_map,uint probe) {\n"
@@ -178,9 +177,12 @@ static const char hl_math[] =
 "  float4 xs=float4(lo.x,hi.x,lo.x,hi.x),ys=float4(lo.y,lo.y,hi.y,hi.y);\n"
 "  float4 cosine=(forward+slope.x*(xs+.5f)+slope.y*(ys+.5f))*normal_sign;\n"
 "  float4 distance=max(.1f*cosine,plane_offset-.012f*cosine);\n"
-"  bool4 parallel=abs(cosine)<=1e-12f;\n"
-"  bool4 clear=select(((a-depths)*distance<=b*cosine) & (cosine>0.f) & (plane_offset>0.f),\n"
-"                     s.z<=depths,parallel);\n"
+/* If the receiver bias reaches the emitter, the shifted plane no longer
+ * gives a forward intersection. Compare the actual receiver depth, as
+ * for a parallel ray. A nearer crest or solid still wins the depth test. */
+"  bool4 direct=(abs(cosine)<=1e-12f) | (plane_offset<=0.f);\n"
+"  bool4 clear=select(((a-depths)*distance<=b*cosine) & (cosine>0.f),\n"
+"                     s.z<=depths,direct);\n"
 "  float4 weights=float4(1-f.x,f.x,1-f.x,f.x)*float4(1-f.y,1-f.y,f.y,f.y);\n"
 "  return dot(weights,float4(clear));\n"
 " }\n"
@@ -236,7 +238,12 @@ static const char hl_math[] =
 " float reach=1900.0f*(1-smoothstep(.25f,5.0f,abs(v+.5f)));\n"
 " float foreground=50.0f*(1-smoothstep(2.0f,5.0f,abs(v+6.0f)));\n"
 " float spill=HL_PROBE(spill)?0:side*(reach+foreground);\n"
-" return (spot+spill)*(1-smoothstep(36.0f,44.0f,abs(h)));\n"
+" float beam=(spot+spill)*(1-smoothstep(36.0f,44.0f,abs(h)));\n"
+/* Feather above the 1% aim with the reference 15 degree right kick.
+ * The first .21 degrees keep a .65 m lamp at full output through 100 m.
+ * Leave diffuse stray light above the edge, bounded by B50L. */
+" float edge=min(0.0f,-.57f+.267949f*max(h,0.0f));\n"
+" return mix(beam,min(.18f*beam,350.0f),smoothstep(.21f,.95f,v-edge));\n"
 "}\n"
 "static float hl_range_fade(float r,bool soft) {\n"
 " return soft?1-smoothstep(85.0f,120.0f,r):(r<=100?1:max(0.0f,(120-r)/20));\n"
@@ -264,23 +271,47 @@ static const char hl_math[] =
 " uint probe=(k.frame.z&(HL_FRAME_ORIGINAL-1u))>>1;\n"
 " if(any((as_type<uint3>(p)&0x7f800000u)==0x7f800000u)||any((as_type<uint3>(n)&0x7f800000u)==0x7f800000u)||abs(dot(n,n)-1.0f)>.01f)return float3(0);\n"
 " float3 gn=cross(dfdx(p),dfdy(p));\n"
-" float e=hl_lux_legacy(p,n,gn,k.lamps[0],a,probe)+hl_lux_legacy(p,n,gn,k.lamps[1],b,probe);return hl_linear(saturate(albedo))*e*(1.0f/314.159265359f)*fog;\n"
+" float e=hl_lux_legacy(p,n,gn,k.lamps[0],a,probe)+hl_lux_legacy(p,n,gn,k.lamps[1],b,probe);return hl_linear(saturate(albedo))*e*(1.0f/" NIGHT_STRING(NIGHT_LIGHT_DIFFUSE) ")*fog;\n"
 "}\n"
-"static float hl_lux(float3 p,float3 n,float3 gn,constant HLLampGPU &l,depth2d<float> map,texture2d<float> cookie,float texel,float floor,float pitch,bool soft,bool ray,uint probe,bool fast_path) {\n"
+"static float hl_paint_weight(float3 diffuse,constant HLConstants &k) {\n"
+" return k.optics.w>0?saturate(dot(diffuse,float3(.2126f,.7152f,.0722f))):1.0f;\n"
+"}\n"
+"static float hl_lux(float3 p,float3 n,float3 gn,constant HLLampGPU &l,depth2d<float> map,texture2d<float> cookie,float texel,float floor,float pitch,bool soft,bool ray,uint probe,bool fast_path,bool realistic,bool fill) {\n"
 " if(l.position.w==0)return 0;float3 d=p-l.position.xyz;float r=length(d);if(r<.1f||r>=l.right.w)return 0;d/=r;\n"
 " float x=dot(d,l.right.xyz),y=dot(d,l.up.xyz),z=dot(d,l.forward.xyz);if(z<=0)return 0;\n"
 " float cosine=HL_PROBE(normal)?.07f:max(-dot(n,d),floor);\n"
+/* Approximate the extra return toward a driver near the lamp axis.
+ * At grazing incidence add up to half the incident term, never light
+ * a back face. Keep the asphalt shadow bias independent of reach. */
+" if(realistic&&floor>0&&!HL_PROBE(normal)){\n"
+"  float incidence=max(-dot(n,d),0.0f);\n"
+"  cosine=incidence*(1+.5f*(floor/.07f)*(1-smoothstep(0.0f,.07f,incidence)));\n"
+" }\n"
 " float3 s;\n"
-" if(fast_path&&(cosine<=0||!hl_shadow_coords(p,l,s)))return 0;\n"
+" if((fast_path||fill)&&(cosine<=0||!hl_shadow_coords(p,l,s,fill&&r<8.0f)))return 0;\n"
 " float h=atan2(x,z)*57.2957795131f,v=atan2(y,length(float2(x,z)))*57.2957795131f;\n"
 " float intensity=soft?hl_spread(h,v,pitch,cookie,texel,probe):(HL_PROBE(cookie)?1000.0f:hl_retail_cookie(h,v+pitch,cookie));\n"
 " float projected=intensity*cosine*hl_range_fade(r,soft);\n"
 " if(l.forward.w>0)projected+=cosine*hl_high_extra(h,v,r,intensity,HL_HIGH_NIGHT_CD,l);\n"
+/* Continue the dipped lobe below five degrees. At depression v a
+ * level .65 m lamp is t metres from the road along the ray. Convert
+ * the estimated horizontal lux there to cd with t^2/sin(-v), then
+ * use the usual incidence, inverse square law, visibility and knee. */
+"#ifdef HL_NEAR_FILL\n"
+" if(fill&&r<8.0f&&y<-.086f){\n"
+"  float t=.65f/-y;\n"
+"  float lux=.345f+.77f*smoothstep(2.0f,6.7f,t);\n"
+"  float side=(1-smoothstep(4.0f,44.0f,abs(h)))*(1-smoothstep(36.0f,44.0f,abs(h)));\n"
+"  float cd=lux*t*t/-y*side*(1-smoothstep(6.15f,7.5f,t));\n"
+"  cd*=smoothstep(1.0f,2.0f,r)*(1-smoothstep(7.0f,8.0f,r));\n"
+"  projected=max(projected,cd*cosine);\n"
+" }\n"
+"#endif\n"
 " if(projected<=0)return 0;\n"
 /* A slightly larger tolerance on grazing asphalt covers plane error at
  * triangle joins (under 2 mm at 15 m). Other receivers keep the tight bias. */
 " float tolerance=soft&&floor>.05f&&r<=120?.0000008f:.0000002f;\n"
-" float visibility=fast_path?hl_filter_visibility(p,gn,l,map,s,tolerance,ray,probe):hl_visibility(p,gn,l,map,tolerance,ray,probe);\n"
+" float visibility=(fast_path||fill)?hl_filter_visibility(p,gn,l,map,s,tolerance,ray,probe):hl_visibility(p,gn,l,map,tolerance,ray,probe);\n"
 " return projected/(r*r)*visibility*l.position.w;\n"
 "}\n"
 "static float3 hl_light(float3 p,float3 n,float3 albedo,float3 fog,constant HLConstants &k,HL_SHADOW_PARAMS,texture2d<float> cookie,float road=0,bool car=false) {\n"
@@ -289,13 +320,13 @@ static const char hl_math[] =
 " uint probe=(k.frame.z&(HL_FRAME_ORIGINAL-1u))>>1;\n"
 " if(any((as_type<uint3>(p)&0x7f800000u)==0x7f800000u)||any((as_type<uint3>(n)&0x7f800000u)==0x7f800000u)||abs(dot(n,n)-1.0f)>.01f)return float3(0);\n"
 " float3 gn=cross(dfdx(p),dfdy(p));\n"
-" bool soft=k.optics.w>0&&!car;\n"
-" float ground=soft?road*smoothstep(.55f,.85f,abs(n.z)):road;\n"
+" bool soft=k.optics.w>0;\n"
+" float ground=car?0.0f:(soft?road*smoothstep(.55f,.85f,abs(n.z)):road);\n"
 " bool ray=k.frame.w!=0;\n"
 " bool fast_path=hl_fast_path(k);\n"
-" float e=hl_lux(p,n,gn,k.lamps[0],a,cookie,k.light.x,ground*.07f,k.optics.x,soft,ray,probe,fast_path)+hl_lux(p,n,gn,k.lamps[1],b,cookie,k.light.x,ground*.07f,k.optics.x,soft,ray,probe,fast_path);\n"
+" float e=hl_lux(p,n,gn,k.lamps[0],a,cookie,k.light.x,ground*.07f,k.optics.x,soft,ray,probe,fast_path,k.optics.y<0,k.optics.w==.5f)+hl_lux(p,n,gn,k.lamps[1],b,cookie,k.light.x,ground*.07f,k.optics.x,soft,ray,probe,fast_path,k.optics.y<0,k.optics.w==.5f);\n"
 " if(fast_path&&e==0)return float3(0);\n"
-" if(!HL_PROBE(shoulder)){float lux=e/k.light.y;e=k.light.y*k.light.z*(1-exp(-lux/k.light.z));}\n"
+" if(!HL_PROBE(shoulder)){float lux=e/k.light.y;e=k.light.y*night_lamp_shoulder(lux,k.light.z);}\n"
 " float3 code=saturate(albedo),reflectance=hl_linear(code);\n"
 " float y=max(dot(reflectance,float3(.2126f,.7152f,.0722f)),1e-6f);\n"
 " if(HL_PROBE(reflectance))reflectance=float3(.039f);\n"
@@ -315,7 +346,7 @@ static const char hl_math[] =
 "  float wall=.048f*(1-exp(-.8f*sqrt(y/.18f)));\n"
 "  reflectance=code*mix(wall/yc,k.optics.z,ground);\n"
 " } else if(road&&k.optics.y>0)reflectance*=pow(k.optics.z/y,k.optics.y);\n"
-" return reflectance*e*(1.0f/314.159265359f)*fog;\n"
+" return reflectance*e*(1.0f/" NIGHT_STRING(NIGHT_LIGHT_DIFFUSE) ")*fog;\n"
 "}\n"
 /* Blend the retail road highlight back toward a shoulder as the projected
  * diffuse light takes over. Dark asphalt still carries its fine variation. */
@@ -336,6 +367,15 @@ static const char hl_math[] =
 " if(length(t)<1e-8f)return n;t=normalize(t);float3 bn=cross(n,t);bn*=dot(bn,bt)<0?-1:1;\n"
 " return normalize(t*tex.x+bn*tex.y+n*tex.z);\n"
 "}\n";
+static int hl_near_fill(void) {
+    static int enabled=-1;
+    if(enabled<0){
+        const char *s=getenv("NFS_BEAM_NEAR");
+        enabled=s&&(!strcmp(s,"1")||!strcasecmp(s,"on"));
+    }
+    return enabled;
+}
+
 const char *headlights_msl(void) {
     /* Only shader construction calls this, serialized by render.m. */
     static char *source;
@@ -366,7 +406,7 @@ const char *headlights_msl(void) {
     }
     int mode=hl_diagnostic_mode();
     int cookie_original=mode==HL_DIAG_PROFILE||mode==HL_DIAG_ORIGINAL;
-    int cookie_compare=0;
+    int cookie_compare=0,held_terms=0,fill=hl_near_fill();
     const char *path=mode==HL_DIAG_PROFILE||mode==HL_DIAG_ORIGINAL?"#define HL_ORIGINAL\n":"";
 #ifndef HEADLIGHTS_CORE_ONLY
     extern int diag_on;int postfx_look_listed(const char *);
@@ -374,16 +414,18 @@ const char *headlights_msl(void) {
     if(diag_on) {
         const char *option=getenv("BOOT_DIAG_BEAM_PROFILE");
         cookie_original|=option&&!strcmp(option,"cookie-original");
+        fill|=postfx_look_listed("beamnear");
+        held_terms=postfx_look_listed("beamdepth")||postfx_look_listed("beamnormal")||postfx_look_listed("beamspill");
         cookie_compare=postfx_look_listed("cookieorig")||postfx_look_listed("cookiezero");
     }
 #endif
 #define HL_ARM_MSL(name) "HL_PROFILE_" #name ","
-    const char *arms=mode==HL_DIAG_PROFILE||cookie_compare?"enum {" HL_PROFILE_ARMS(HL_ARM_MSL) "};\n":"";
+    const char *arms=mode==HL_DIAG_PROFILE||held_terms||cookie_compare?"enum {" HL_PROFILE_ARMS(HL_ARM_MSL) "};\n":"";
 #undef HL_ARM_MSL
-    const char *profile=mode==HL_DIAG_PROFILE?"#define HL_PROFILE\n":"";
+    const char *profile=mode==HL_DIAG_PROFILE||held_terms?"#define HL_PROFILE\n":"";
     const char *cookie_path=cookie_original?
         "#define HL_COOKIE_ORIGINAL\n":cookie_compare?"#define HL_COOKIE_COMPARE\n":"";
-    if(asprintf(&source,"#include <metal_stdlib>\nusing namespace metal;\n%s%s%s%s%s%s",
+    if(asprintf(&source,"#include <metal_stdlib>\nusing namespace metal;\n%s%s%s%s%s%s%s",fill?"#define HL_NEAR_FILL\n":"",
                 profile,arms,path,cookie_path,grid,hl_math)<0)return NULL;
     return source;
 }
@@ -492,15 +534,38 @@ char *headlights_shader(const char *source,const SmResult *r,int caster,int mate
         strcpy(normal,material==6?"normalize(cross(dfdx(pi.hl_world),dfdy(pi.hl_world)))":"normalize(pi.hl_normal)");
         if(material==2||material==3)snprintf(normal,sizeof normal,"hl.light.x>0?normalize(pi.hl_normal):hl_normalmap(pi.hl_world,normalize(pi.hl_normal),pi.hl_uv,tex1.sample(smp1,pi.hl_uv).xyz*2.0f-1.0f)");
         if(custom&&material==4&&!strstr(source,"RW_CHROME"))snprintf(normal,sizeof normal,"m.k[3].w>.5f?hl_normalmap(pi.hl_world,normalize(pi.hl_normal),pi.hl_uv,(nmap.sample(smp0,pi.hl_uv).xyz*2.0f-1.0f)*float3(1.0f,m.k[7].y,1.0f)):normalize(pi.hl_normal)");
-        char *term=NULL;asprintf(&term,"hl_light(pi.hl_world,(%s),%s,pi.hl_fog,hl,HL_CALL_ARGS,hl_c,%d,%s)",normal,diffuse,material==2||material==3,
-            material==4||material==5?"true":"false");
+        char *term=NULL;asprintf(&term,"hl_light(pi.hl_world,(%s),%s,pi.hl_fog,hl,HL_CALL_ARGS,hl_c,%d,%s)%s",normal,diffuse,material==2||material==3,
+            material==4||material==5?"true":"false",material==5&&!custom?" * hl_paint_weight(si.col[0].rgb,hl)":"");
+        if((material==4||material==5)&&strstr(source,"float3 carBeam = float3(0);")) {
+            // In pool mode feed incident beam lux to paint before either diffuse limit.
+            const char *k=custom?"m":"mk";
+            char *capture=NULL;
+            asprintf(&capture,
+                "bool sumPaint = %s.k[14].w > 0.f && %s.k[13].z > 0.f && hl.light.x > 0.f;\n"
+                "    float3 paintBeam = hl_light(pi.hl_world,(%s),%s,pi.hl_fog,hl,HL_CALL_ARGS,hl_c,0,true,sumPaint);\n"
+                "    float3 carBeam = sumPaint ? paintBeam : float3(0);",k,k,normal,diffuse);
+            ok=ok&&hl_edit(&s,"bool car=false) {","bool car=false,bool incident=false) {")&&
+                hl_edit(&s," if(!HL_PROBE(shoulder)){float lux=e/k.light.y;",
+                    " if(incident)return fog*(e/k.light.y);\n if(!HL_PROBE(shoulder)){float lux=e/k.light.y;")&&
+                hl_edit(&s,"float3 carBeam = float3(0);",capture);
+            free(capture);free(term);
+            asprintf(&term,"(sumPaint ? float3(0) : paintBeam)%s",custom?"":" * hl_paint_weight(si.col[0].rgb,hl)");
+        }
         char *code=NULL;
         if(custom) {
             /* Car paint has a local shoulder; add before it. */
             const char *anchor=strstr(source,"RW_CHROME")?
                 "    if (m.k[1].w>0.5f) {":
                 "    if (m.k[1].w > 0.5f) {                       // NFS_HIGHLIGHTS=rolloff";
-            asprintf(&code,"    o.c0.rgb += %s;\n%s",term,anchor);
+            /* Carry the active paint diffuse weight out of the normal-map
+             * branch. Its luminance shades the beam without tinting it with
+             * the sky or adding the specular and environment terms again. */
+            if(!strstr(source,"RW_CHROME")) {
+                ok=ok&&hl_edit(&s,"    Out o;\n","    Out o;\n    float3 hl_diffuse=v0.rgb;\n");
+                ok=ok&&hl_edit(&s,"        o.c0 = float4((D * dif * tex.rgb",
+                    "        hl_diffuse=D*dif;\n        o.c0 = float4((D * dif * tex.rgb");
+                asprintf(&code,"    o.c0.rgb += %s * hl_paint_weight(hl_diffuse*shade,hl);\n%s",term,anchor);
+            } else asprintf(&code,"    o.c0.rgb += %s;\n%s",term,anchor);
             ok=ok&&hl_edit(&s,anchor,code);
         } else if(material==5&&strstr(s,"NFS_CAR_LIGHT=hdr")) {
             /* The t0 shoulder lives in sm_body. Pass its extra light explicitly. */
@@ -539,7 +604,8 @@ int headlights_enabled(void) {
     extern int diag_on;int postfx_look_variant(const char *),postfx_look_listed(const char *);
     /* Each held variant is one pass, too short for first-use shader compiles
      * and lamp maps: a list naming `headlighton` runs the feature all along. */
-    if(diag_on&&(postfx_look_variant("headlightoff")||postfx_look_variant("nightold")||
+    if(diag_on&&(postfx_look_variant("beamnone")||postfx_look_variant("beamproxy")||
+                 postfx_look_variant("headlightoff")||postfx_look_variant("nightold")||
                  postfx_look_variant("rtlampnocar")||postfx_look_variant("rtlampnowall")))return 0;
     if(diag_on&&(postfx_look_variant("headlighton")||postfx_look_listed("headlighton")))return 1;
 #endif
@@ -549,7 +615,6 @@ int headlights_enabled(void) {
 }
 #ifndef HEADLIGHTS_CORE_ONLY
 #include "render_internal.h"
-#include "daynight.h"
 
 static HLConstants prepared;
 static uint64_t prepared_frame;
@@ -564,7 +629,8 @@ static int receiver_family;
 typedef struct { id<MTLTexture> depth[2], colour; } HLRasterMaps;
 static HLRasterMaps raster_maps, half_maps, *active_maps=&raster_maps;
 static id<MTLTexture> cookie;
-static double inverse_vp[4][4];
+static double view_inverse[4][4],view_origin[3];
+static int clip_xyw[3]={0,1,3};
 static uint32_t storage;
 enum { low_rows=5000, high_rows=24000, scratch_bytes=1024*1024 };
 static unsigned storage_rows;
@@ -640,6 +706,24 @@ static int hl_inverse(const double m[4][4],double out[4][4]) {
     }
     for(int i=0;i<4;++i)for(int j=0;j<4;++j){out[i][j]=a[i][j+4];if(!isfinite(out[i][j]))return 0;}
     return 1;
+}
+/* Clip x, y and w fix a point. Depth (z) differs from w by about the near distance, so an inverse that uses it turns the
+ * rounding of a float WorldViewProj at kilometre coordinates into 0.2-2 m of placement error, new every frame: signs,
+ * fences and barriers then shadowed themselves on and off. World-space roads cancel exactly and stayed steady. */
+static int hl_set_view(const double vp[4][4]) {
+    double m[4][4]={{0}};m[3][3]=1;
+    clip_xyw[2]=vp[0][3]==0&&vp[1][3]==0&&vp[2][3]==0?2:3;   // a parallel camera has no w; its depth is exact
+    for(int k=0;k<3;++k){view_origin[k]=vp[3][clip_xyw[k]];for(int i=0;i<3;++i)m[i][k]=vp[i][clip_xyw[k]];}
+    return hl_inverse(m,view_inverse);
+}
+static void hl_object_world(const float (*wvp)[4],double world[4][4]) {
+    for(int i=0;i<4;++i) {
+        for(int j=0;j<3;++j) {
+            world[i][j]=0;
+            for(int k=0;k<3;++k)world[i][j]+=((double)wvp[clip_xyw[k]][i]-(i==3)*view_origin[k])*view_inverse[k][j];
+        }
+        world[i][3]=i==3;
+    }
 }
 static int hl_reg(const SmResult *s,const char *name,int count) {
     for(int i=0;i<s->n_constants;++i) {
@@ -738,10 +822,8 @@ int headlights_draw(const SmResult *vs,uint64_t pixel_hash,int main_target,HLCon
     if(wvp<0){headlights_missed();return 0;}
     *out=prepared;
     double world[4][4],inverse[4][4];
-    for(int i=0;i<4;++i)for(int j=0;j<4;++j) {
-        world[i][j]=0;for(int k=0;k<4;++k)world[i][j]+=dev.vsc[wvp+k][i]*inverse_vp[k][j];
-        out->world[j][i]=world[i][j];
-    }
+    hl_object_world(&dev.vsc[wvp],world);
+    for(int i=0;i<4;++i)for(int j=0;j<4;++j)out->world[j][i]=world[i][j];
     /* Subtract an enabled lamp origin in double precision BEFORE packing the
      * vertex transform. Interpolating kilometre-sized world coordinates loses
      * millimetres per fragment and corrupts the receiver-plane derivatives.
@@ -994,15 +1076,17 @@ static void hl_cull_diagnostic(float blend,unsigned used,int complete) {
 }
 
 void headlights_prepare(Cpu *c,uint32_t view,uint32_t flags) {
-    /* Cached dispatch precedes guest reads, allocations, culls and pass splits. */
-    if(!headlights_enabled()||casting||view!=0x00919650u||flags!=0x20)return;
+    /* The direct bulbs also run with road projection disabled. */
+    if(casting||view!=0x00919650u||flags!=0x20)return;
+    extern int daynight_grid_lamps(int);
+    int grid=daynight_grid_lamps(1);
+    if(!headlights_enabled())return;
     if(prepared_before_sky && M32(c->esp)==0x006DED37u) {
         prepared_before_sky=0;
         return;
     }
     valid=0;ray_receiver=0;profile_arm=0;original_path=original_projection=0;receiver_mesh=0;memset(&prepared,0,sizeof prepared);
     int automatic=autobeam_enabled();
-    /* Lamp level from the time-of-day clock (1 when it is off): no maps by day. */
     float level=daynight_lamp_level();
     if(!(level>0)){if(automatic)autobeam_reset();return;}
     uint32_t cull=c->ecx,platform=M32(view),camera=M32(view+0x40);
@@ -1012,8 +1096,11 @@ void headlights_prepare(Cpu *c,uint32_t view,uint32_t flags) {
     uint32_t player=hl_player(c,lamps,hl_scratch());
     *c=saved;
     if(!player){if(automatic)autobeam_reset();return;}
-    float blend=automatic?autobeam_frame(player,frame_serial):0;
+    // Preserve the race camera's original automatic beam history.
+    if(automatic && grid)autobeam_reset();
+    float blend=automatic&&!grid?autobeam_frame(player,frame_serial):0;
     double vp[4][4];for(int i=0;i<4;++i)for(int j=0;j<4;++j)vp[i][j]=MF32(platform+0x80+16*i+4*j);
+    NightLightScale scale=night_light_scale(daynight_headlight_scale(), level);
     if(diag_on && diag_shot_due(frame_serial)) {
         char line[1024];
         int at=snprintf(line,sizeof line,"headlights_view: frame=%llu geometry=",
@@ -1034,16 +1121,15 @@ void headlights_prepare(Cpu *c,uint32_t view,uint32_t flags) {
             for(int i=0;i<4;++i)for(int j=0;j<4;++j)q[i]+=pos[j]*vp[j][i];
             if(q[3]>0)diag_event("headlights_range: frame=%llu metres=%d screen=%.6f,%.6f lux=%.6f scale=%.3f",
                 (unsigned long long)frame_serial,distance,.5+.5*q[0]/q[3],.5-.5*q[1]/q[3],
-                hl_pair_lux(lamps,p,u),daynight_headlight_scale());
+                hl_pair_lux(lamps,p,u),scale.unit);
         }
     }
-    if(!hl_inverse(vp,inverse_vp))return;
+    if(!hl_set_view(vp))return;
     prepared_frame=frame_serial;prepared_view=view;
     int mode=hl_diagnostic_mode();
     original_path=mode==HL_DIAG_PROFILE||mode==HL_DIAG_ORIGINAL||(diag_on&&postfx_look_variant("beamorig"));
     original_projection=original_path||mode==HL_DIAG_PROJECTION_ORIGINAL||(diag_on&&postfx_look_variant("projectionorig"));
-    float radiance_scale=daynight_headlight_scale();
-    if(headlights_night_enabled()&&radiance_scale>1) {
+    if(headlights_night_enabled()&&scale.unit>1) {
         if(!cookie) {
             uint32_t args[3]={0x28EEFA9Cu,0,0};
             Cpu lookup=*c;uint32_t ti=call_guest(c,0x00503400u,3,args);*c=lookup;
@@ -1053,18 +1139,30 @@ void headlights_prepare(Cpu *c,uint32_t view,uint32_t flags) {
             if(t)cookie=t->tex;
             if(diag_on)diag_event("headlights_cookie: HEADLIGHTS hash=28EEFA9C loaded=%d",cookie!=nil);
         }
-        prepared.light[0]=cookie?1.0f/(float)cookie.height:0.0f;prepared.light[1]=radiance_scale;
+        prepared.light[0]=cookie?1.0f/(float)cookie.height:0.0f;prepared.light[1]=scale.unit;
         prepared.light[2]=NIGHT_LIGHT_KNEE;
         prepared.optics[0]=1.05f;
         prepared.optics[1]=.85f;
         prepared.optics[2]=HL_ROAD_CODE_GAIN;
-        prepared.optics[3]=1;
+        prepared.optics[3]=hl_near_fill()?.5f:1;
+        /* Soft optics do not use the earlier road exponent. */
+        static int realistic=-1;
+        if(realistic<0){
+            const char *s=getenv("NFS_REALISTIC_REACH");
+            realistic=!(s&&(!strcmp(s,"0")||!strcasecmp(s,"off")));
+        }
+        if(realistic)prepared.optics[1]=-1;
         if(diag_on) {
             int postfx_look_variant(const char *);
+            if(postfx_look_variant("beamnear"))prepared.optics[3]=.5f;
+            if(postfx_look_variant("beamoldnear"))prepared.optics[3]=1;
             if(postfx_look_variant("poolold")||postfx_look_variant("nightlookold"))prepared.optics[3]=2;
-            if(postfx_look_variant("beam3")||postfx_look_variant("beam3raw")){prepared.optics[2]=.039f;prepared.optics[3]=0;}
+            if(postfx_look_variant("beam3")||postfx_look_variant("beam3raw")){prepared.optics[1]=.85f;prepared.optics[2]=.039f;prepared.optics[3]=0;}
             if(postfx_look_variant("beamstep1")){prepared.light[2]=.38f;prepared.optics[0]=prepared.optics[1]=prepared.optics[3]=0;}
             prepared.light[3]=postfx_look_variant("beammask");
+            if(postfx_look_variant("beamdepth"))profile_arm=HL_PROFILE_depth;
+            if(postfx_look_variant("beamnormal"))profile_arm=HL_PROFILE_normal;
+            if(postfx_look_variant("beamspill"))profile_arm=HL_PROFILE_spill;
             if(postfx_look_variant("cookieorig"))profile_arm=HL_PROFILE_cookie_original;
             if(postfx_look_variant("cookiezero"))profile_arm=HL_PROFILE_cookie_zero;
         }
@@ -1083,7 +1181,7 @@ void headlights_prepare(Cpu *c,uint32_t view,uint32_t flags) {
         }
     }
     if(prepared.light[0] && rt_shadow_requested()) {
-        hl_set_lamps(lamps,blend,level*radiance_scale);
+        hl_set_lamps(lamps,blend,scale.strength);
         if(rt_shadow_beams(prepared.lamps)) {
             valid=ray_receiver=1;
             if(diag_on && (diag_shot_due(frame_serial) || (gpt_on && frame_serial%120==0))) {
@@ -1111,14 +1209,14 @@ void headlights_prepare(Cpu *c,uint32_t view,uint32_t flags) {
     }
     unsigned peak=0;
     unsigned *count_rows=diag_on&&automatic?&peak:NULL;
-    valid=hl_cast_maps(c,cull,entry,view,platform,camera,lamps,blend,level*radiance_scale,count_rows);
+    valid=hl_cast_maps(c,cull,entry,view,platform,camera,lamps,blend,scale.strength,count_rows);
     if(count_rows)hl_cull_diagnostic(blend,peak,valid);
     if(blend>0&&!valid) {
         // Replace both maps, even if only one high map failed. Receivers
         // must see exactly the projection and orientation that rendered them.
         autobeam_cast_failed();
         peak=0;
-        valid=hl_cast_maps(c,cull,entry,view,platform,camera,lamps,0,level*radiance_scale,count_rows);
+        valid=hl_cast_maps(c,cull,entry,view,platform,camera,lamps,0,scale.strength,count_rows);
         if(count_rows) {
             hl_cull_diagnostic(0,peak,valid);
             diag_event("autobeam_fallback: frame=%llu valid=%d",(unsigned long long)frame_serial,valid);

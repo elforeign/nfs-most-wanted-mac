@@ -4,7 +4,11 @@ Exercise original/resolved/late fragments, production lamp/depth/constant binds,
 sun, headlight, shadow, opaque contact and partial contact. No game or artwork.
 Production must pass; zero-lamp and clear-depth binding controls must fail the
 same pixel oracle. The Metal runner supplies GPU access under the test sandbox.
-Proof: 60 RGBA checks, 0 failures; zero lamps 9, clear depth 9 (exit 1).
+Proof: 80 RGBA checks, 0 failures. Zero lamps fails 9 and clear depth 29.
+Before the glow fade, the late pass failed 5/36 checks. Contact alpha was
+0.5 instead of 0 and halfway alpha was 0.5 instead of 0.25.
+Additive sky drop: alpha .010 vs .500 with the original material.
+Restoring that material fails all four channels of the drop pixel.
 """
 from pathlib import Path
 import os
@@ -31,7 +35,7 @@ NATIVE = r'''
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
-typedef struct {float k[12][4];} MatConsts;
+typedef struct {float k[14][4];} MatConsts;
 typedef struct {float k[17][4];} ParticleLamps;
 typedef struct {unsigned func;float ref;unsigned coverage,pad;float bump[8][4],lum[8][4];} Aux;
 enum {MAT_PS_BUF=4};
@@ -58,18 +62,30 @@ int main(int argc,char **argv){@autoreleasepool{
  id<MTLTexture> target=[d newTextureWithDescriptor:td],tex0=[d newTextureWithDescriptor:td];
  float texel[4]={.5,.5,.5,.5};[tex0 replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:texel bytesPerRow:16];
  int variant=atoi(argv[2]),control=atoi(argv[3]),checks=0,failures=0;
- for(int test=0;test<5;++test){
+ for(int test=0;test<(variant==2?10:5);++test){
   MatConsts mk={0};ParticleLamps lamps={0},zero_lamps={0};Aux aux={0};float dummy[4]={0},z=.9f;
   unsigned mk_length=sizeof mk;int late_draw=variant==2;
   mk.k[0][0]=1;mk.k[1][0]=.5;mk.k[1][1]=100;mk.k[1][2]=.6;
   mk.k[2][0]=4;mk.k[2][1]=1;mk.k[3][0]=2;mk.k[3][1]=-2;mk.k[3][3]=1;
   for(int i=0;i<4;++i)mk.k[4+i][i]=1;
   for(int i=0;i<3;++i){mk.k[8][i]=test==1?0:.2;mk.k[9][i]=test==1?0:.5;}
-  mk.k[8][3]=.682;mk.k[9][3]=.93;mk.k[10][2]=1;mk.k[11][0]=-1;mk.k[11][1]=1;
+  mk.k[8][3]=.682;mk.k[9][3]=.93;mk.k[10][2]=1;mk.k[10][3]=1;mk.k[11][0]=-1;mk.k[11][1]=1;
   if(test==1){lamps.k[0][0]=1;lamps.k[1][2]=1;lamps.k[1][3]=1;lamps.k[2][2]=-1;lamps.k[2][3]=60;}
   float pz=.5f*100/(100-z*99.5f),scene=1;
   if(test==2)scene=z-.01f;
   if(test==3)scene=(100-.5f*100/(pz+.3f))/99.5f;
+  if(test>=5){
+   // Additive glow at contact, halfway and clear, then a non-glow spark at contact.
+   mk.k[2][1]=0;mk.k[2][2]=test!=8;
+   scene=test==6?(100-.5f*100/(pz+.3f))/99.5f:test==7?1:z;
+  }
+  if(test==9){
+   // The native drop batch uses SrcAlpha/One. Old additive sprites
+   // bypass the water light and have no reflection weight.
+   mk.k[2][2]=0;mk.k[11][3]=control==3?1:2;mk.k[12][3]=1;
+   mk.k[9][3]=1;mk.k[8][3]=.85;scene=1;
+   for(int i=0;i<3;++i)mk.k[9][i]=0;
+  }
   id<MTLTexture> tex1=scalar(d,test==4?.25:1),clear_depth=scalar(d,1),soft_depth=scalar(d,scene);
   struct {id<MTLTexture> tex;} ad_rt;
   id<MTLCommandBuffer> command=[queue commandBuffer];
@@ -97,11 +113,19 @@ int main(int argc,char **argv){@autoreleasepool{
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[enc endEncoding];
   [command commit];[command waitUntilCompleted];if(command.status!=MTLCommandBufferStatusCompleted)return 2;
   float pixel[4];[target getBytes:pixel bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
-  float g=.682f,phase=(1-g*g)/powf(1+g*g-2*g,1.5f);
-  float expected=.5f*.93f*(.2f+(test==4?0:.5f*phase));
-  if(test==1)expected=.5f*.93f*powf(1-.1f/60,2)/(1+.01f/64)*phase;
+  float sky=.2f*(test==4?.34f:1.f), card=sqrtf(sky*sky+(test==4?0:.25f));
+  float a=test==2?0:test==3||test==4?.25f:.5f;
+  float tr=powf(1-a,32),gain=1+(1-tr)*(1/fmaxf(.5f,1-powf(1-a,8))-1);
+  float direct=1;
+  float expected=sqrtf(.95f*.93f*fminf(card*card,gain*((.8f-.24f*tr)*sky*sky+direct*(card*card-sky*sky))));
+  if(test==1)expected=sqrtf(.95f*.93f*gain*.5f)*powf(1-.1f/60,2)/(1+.01f/64);
   float alpha=test==2?0:test==3?.25f:test==4?.25f:.5f;
   if(late_draw && test==2)expected=0;
+  if(test>=5){expected=test==5?0:.5f;alpha=test==5?0:test==6?.25f:.5f;}
+  if(test==9){
+   expected=.2f*sqrtf(.95f*.88f*(1+fmaxf(2,4.3f-10*.2f)));alpha=.01f; // lit like the mist
+   printf("drop rgb %.5f alpha %.5f\n",pixel[0],pixel[3]);
+  }
   for(int c=0;c<4;++c){float want=c==3?alpha:expected;++checks;
    if(!isfinite(pixel[c]) || fabsf(pixel[c]-want)>fabsf(want)*.0005f+.0001f){++failures;
     fprintf(stderr,"variant %d case %d channel %d: %g expected %g\n",variant,test,c,pixel[c],want);}}
@@ -152,15 +176,15 @@ def main():
             assert result.returncode == 0, result.stderr[-2000:]
             shader = tmp / 'fragment.metal'
             shader.write_text('#define MAT_SHADOW_HW 0\n' + result.stdout + VERTEX)
-            for control in range(3):
+            for control in range(4 if variant==2 else 3):
                 result = run([tmp / 'native', shader, variant, control], env=dict(os.environ, MTL_DEBUG_LAYER='1'))
                 print(result.stdout.strip())
                 if result.returncode == 3:
                     return 3
                 assert result.returncode == int(control != 0), (variant, control, result.returncode, result.stderr[-2000:])
                 count = re.search(r'checks=(\d+) failures=(\d+)', result.stdout)
-                expected = 0 if not control else 3 if control == 1 else 5 if variant == 2 else 2
-                assert count and tuple(map(int, count.groups())) == (20, expected), result.stdout
+                expected = (0, 3, 13 if variant == 2 else 8, 4)[control]
+                assert count and tuple(map(int, count.groups())) == (40 if variant==2 else 20, expected), result.stdout
     return 0
 
 

@@ -208,4 +208,6 @@ For a held pose, use `BOOT_DIAG_SIMSHOTS` and `BOOT_DIAG_LOOK_AB=treebenchon,tre
 
 `BOOT_DIAG_LOOK_AB=treeproofexact,treeproofbreak` uses the Metal render recorder to compare the adaptive cut against the reference on the same recorded inputs. For each arm, compare the PNGs suffixed `A1`, `B` and `A2`. `A0` warms the frame's intermediate textures. At the 4K midnight poses at sim 28.52 and 36.85 s, the prototype and both references agreed at 0/255 max RGB difference. The broken control drops the fringe pass in `B` and reached 53/255 and 144/255 respectively.
 
-In Most Wanted, `BOOT_DIAG_POST_VT=reference` selects the original 4K treatment and pre-raindrop multisample resolve for timing. With `BOOT_DIAG_LOOK_AB=postvtpair`, a held 4K 2× SDR composite captures the reference and current shaders from the same scene, depth, bloom and exposure inputs.
+In Most Wanted, `BOOT_DIAG_POST_VT=reference` selects the dynamic VT shader and the separate 4K 2× pre-raindrop resolve. With `BOOT_DIAG_LOOK_AB=postvtpair`, a held 4K 1×, 4K 2× or 1800p 2× SDR composite captures the reference and fixed-tap shaders from the same scene, depth, bloom and exposure inputs.
+
+Use `BOOT_DIAG_POST_VT=abba` or `baab` with `BOOT_DIAG_GPUPASS=1` to alternate implementations in ten-second simulation windows. Compare complete race buckets contained within one window and exclude still captures.

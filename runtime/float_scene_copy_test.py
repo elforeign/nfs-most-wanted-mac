@@ -112,6 +112,7 @@ static void msaa_resolve(RenderTex *r){
  a.texture=r->ms;a.resolveTexture=r->tex;a.loadAction=MTLLoadActionLoad;a.storeAction=MTLStoreActionStoreAndMultisampleResolve;
  id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:p];[e endEncoding];r->stale=0;
 }
+static void rt_hdr_seed(id<MTLCommandBuffer> b,id<MTLTexture> s){(void)b;(void)s;}
 static void blit_quad(id<MTLTexture>,MTLRegion,id<MTLTexture>,NSUInteger,NSUInteger,MTLRegion,int);
 static void render_hdr_world_copy(id<MTLTexture> s,id<MTLTexture> d){blit_quad(s,MTLRegionMake2D(0,0,s.width,s.height),d,0,0,MTLRegionMake2D(0,0,d.width,d.height),0);}
 static void float_scene_copy(uint32_t,MTLPixelFormat);

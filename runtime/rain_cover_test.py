@@ -1,7 +1,8 @@
 """Production height raster, resident caster decode and rain submission fixture.
 
-Fixed runtime: 0/193; inverted: 54/193 FAIL; stale movement: 4/193 FAIL.
-Ignored detail filter: 21/193 FAIL; stale detail: 9/193; stale signature: 4/193.
+Fixed runtime: 0/215. Inversion fails 73 checks and stale movement fails 4.
+Ignoring detail fails 21 checks, stale detail 9 and stale signature 4.
+Removing reflection, disabled, stadium and terrain filters fails 1, 1, 1 and 6 checks.
 Core byte equality: 0/120; skipped resume: 4/120 FAIL; unbounded: 60/120 FAIL.
 60 s paths at 90 Hz, 8,700 triangles / 5.5 ms deterministic build work:
 straight 30/60/100 m/s: uncovered 0/0/0, starts 42/83/200;
@@ -85,6 +86,10 @@ def main():
         'bad_turn': source.replace('< .5f*distance*hypotf(build_dx,build_dy)',
                                    '< -2*distance*hypotf(build_dx,build_dy)'),
         'fixed': source,
+        'reflection_copy': source.replace('if (flags & 0x12) continue;', 'if (flags & 0x10) continue;'),
+        'disabled_copy': source.replace('if (flags & 0x12) continue;', 'if (flags & 0x02) continue;'),
+        'stadium_copy': source.replace('"STADIUMLOD_DEINST1_R97"', '"missing_stadium"'),
+        'terrain_copy': source.replace('"TRN_CT_PROPS_HIGHWAY1_02_CHOP_"', '"missing_terrain"'),
         'inverted': source.replace('> z + RAIN_COVER_CLEARANCE', '< z - RAIN_COVER_CLEARANCE'),
         'stale': source.replace('fabsf(x-m->x) >= RAIN_COVER_SPAN*.5f-RAIN_COVER_MARGIN ||\n'
                                 '        fabsf(y-m->y) >= RAIN_COVER_SPAN*.5f-RAIN_COVER_MARGIN', '(x != x || y != y)').replace(

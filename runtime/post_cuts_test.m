@@ -82,6 +82,7 @@ typedef struct {float coeffs[4][4],b[4],blur[4],dof[4],misc[4],zr[4],tp[4],rx[4]
 static unsigned held_width=3840,held_height=2160;
 static int held_case=-1;
 static int held_resolve_separately;
+static int held_taps=21;
 static id<MTLTexture> treatment(id<MTLLibrary> l,id<MTLTexture> scene,id<MTLTexture> tone,id<MTLTexture> vig,id<MTLTexture> zero,id<MTLTexture> depth,unsigned samples,int on) {
     MTLPixelFormat f=scene.pixelFormat;id<MTLTexture> dst=texture(f,held_width,held_height,1),ms=samples>1?texture(f,held_width,held_height,samples):nil;
     fill(dst,3);
@@ -92,7 +93,7 @@ static id<MTLTexture> treatment(id<MTLLibrary> l,id<MTLTexture> scene,id<MTLText
     rp.colorAttachments[0].storeAction=ms && !held_resolve_separately?MTLStoreActionStoreAndMultisampleResolve:MTLStoreActionStore;
     if(ms && !held_resolve_separately)rp.colorAttachments[0].resolveTexture=dst;
     id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:rp];[e setRenderPipelineState:pipeline(l,@"vs_full",@"fs_vt",f,samples)];
-    VT k={0};k.coeffs[0][0]=.72f;k.coeffs[1][0]=.25f;k.coeffs[2][0]=.10f;k.coeffs[3][0]=.03f;k.misc[0]=.87f;k.misc[1]=.1f;k.misc[2]=1.13f;k.misc[3]=1;k.dof[3]=21;k.zr[0]=.5;k.zr[1]=1000;k.tp[3]=4;
+    VT k={0};k.coeffs[0][0]=.72f;k.coeffs[1][0]=.25f;k.coeffs[2][0]=.10f;k.coeffs[3][0]=.03f;k.misc[0]=.87f;k.misc[1]=.1f;k.misc[2]=1.13f;k.misc[3]=1;k.dof[3]=held_taps;k.zr[0]=.5;k.zr[1]=1000;k.tp[3]=4;
     if(held_case>=0){
         k.b[0]=-.005f;k.b[1]=-.003f;k.b[2]=.005f;k.b[3]=.003f;
         // Stopped, slow, fast, DOF and deband: mixed exact-zero/nonzero masks.
@@ -379,24 +380,43 @@ static id<MTLTexture> kernel_pass(id<MTLLibrary> lib,NSString *fs,id<MTLTexture>
 }
 static int vt21_proof(int broken) {
     NSString *source=x_cuts_source([NSString stringWithUTF8String:x360_src]);
-    NSString *specialized=x_vt21_source(source);
-    if(broken)specialized=[specialized stringByReplacingOccurrencesOfString:@"constexpr int taps = 21;" withString:@"constexpr int taps = 20;"];
-    id<MTLLibrary> reference=library(source),fixed=library(specialized);
+    id<MTLLibrary> reference=library(source);
     MTLPixelFormat f=MTLPixelFormatBGRA8Unorm;
-    id<MTLTexture> scene=texture(f,3840,2160,1),tone=texture(f,320,180,1);
+    id<MTLTexture> tone=texture(f,320,180,1);
     id<MTLTexture> vig=texture(MTLPixelFormatRGBA8Unorm,64,64,1),zero=texture(f,8,8,1);
     id<MTLTexture> depth=texture(MTLPixelFormatDepth32Float,8,8,1);
-    fill(scene,1);fill(tone,0);fill(vig,2);fill(zero,3);
+    fill(tone,0);fill(vig,2);fill(zero,3);
     float zs[64];for(int i=0;i<64;++i)zs[i]=(i%8)/8.f;
     [depth replaceRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0 withBytes:zs bytesPerRow:32];
-    for(held_case=0;held_case<5;++held_case){@autoreleasepool{
-        held_resolve_separately=1;
-        id<MTLTexture> a=treatment(reference,scene,tone,vig,zero,depth,2,1);
-        held_resolve_separately=0;
-        id<MTLTexture> b=treatment(fixed,scene,tone,vig,zero,depth,2,1);
-        char label[64];snprintf(label,sizeof label,"4K treatment case %d",held_case);
-        compare(a,b,label,1);
+    unsigned eligible=0;
+    const unsigned targets[][3]={{3840,2160,2},{3840,2160,1},{3200,1800,2}};
+    for(unsigned i=0;i<6;++i){@autoreleasepool{
+        unsigned t=i%3, hdr=i>=3;
+        if (i==3) {
+            f=MTLPixelFormatRGBA16Float;
+            source=x_edr_source(source);
+            reference=library(source);
+        }
+        held_width=targets[t][0];held_height=targets[t][1];unsigned samples=targets[t][2];
+        held_taps=t==2?18:21;
+        int taps=x_vt_fixed_taps(held_width,held_height,samples);
+        if(t && !hdr)eligible+=taps==held_taps;
+        CHECK(taps==held_taps);
+        id<MTLLibrary> fixed=library(x_vt_fixed_source(source,taps-broken,!hdr && t==0));
+        id<MTLTexture> scene=texture(f,held_width,held_height,1);fill(scene,1);
+        for(held_case=0;held_case<5;++held_case){@autoreleasepool{
+            held_resolve_separately=1;
+            id<MTLTexture> a=treatment(reference,scene,tone,vig,zero,depth,samples,1);
+            held_resolve_separately=t!=0;
+            id<MTLTexture> b=treatment(fixed,scene,tone,vig,zero,depth,samples,1);
+            char label[96];snprintf(label,sizeof label,"%s %ux%u %ux %d-tap treatment case %d",hdr?"HDR":"SDR",held_width,held_height,samples,taps,held_case);
+            unsigned max=compare(a,b,label,1);
+            if(t || hdr)CHECK(max==0);
+        }}
     }}
+    printf("new fixed-tap eligibility %u/2\n",eligible);
+    CHECK(eligible==2);
+    CHECK(!x_vt_fixed_taps(3200,1800,1)&&!x_vt_fixed_taps(3840,2160,4));
     return failures?1:0;
 }
 

@@ -67,6 +67,8 @@ Shared SNR reader change to car_audio_codec.py: revision 20 exported pins
 75/89 mismatched, 14/89 approved (FAIL); revision 21: 0/89, 89/89, with all
 89 measured outputs unchanged; the 89 revision-20 variants retained as legacy 17.
 ProStreet retail 1.1 source contracts: 0/31 before, 31/31 after.
+McLaren F1 own engine pair (114/127): 882 outputs measured over 100 rows, 1 changed
+(MCLARENF1 AUDIO.BIN); converter pins before the refresh 100/100 mismatched, after 0/100.
 """
 import copy
 from contextlib import closing, redirect_stdout
@@ -100,7 +102,7 @@ PIN =re.compile(r'^PACKAGED_POLICY_SHA256 = .*$', re.M)
 # Generated from actual PC/X360 conversions by --refresh-converter-pins.
 MEASURED_OUTPUTS = '{"pc":{"converter":{"policy":"b7c029bd4a2cde615455ceb3614930fdc9f1942a0b048cb799c1210c0c2bd3dc","revision":2},"outputs":{"AUDIO.BIN":{"sha256":"fbe66eb609a07e9c7ee3519ee42433ec8e7ce50b77e4d0c51f25e811ad04c5cb","size":4028804},"COLLISION.BIN":{"sha256":"3c7c590819521ec3b8d00123ea59cc685d2848a2e4e063eee278f40b710707f4","size":804},"GEOMETRY.BIN":{"sha256":"176851d91c89debdd7989f9e8d19e473b79e09af8c4cb6a74f7bf7b8cdf7e55a","size":31821188},"GRIP.BIN":{"sha256":"af08088289f1d5272e85c066a78f0ca263c6bba137e35791cfac11a96a2b79da","size":1096},"PAINT.BIN":{"sha256":"4f93698a8357e5605dc0c4c4460842833f503d81b25c5059a1710abd8d7b7474","size":32},"PERFORMANCE.BIN":{"sha256":"a7d33579b17de01751d311f0b6e3e35ebb48d0deaa6f5da2bd0e85fb9eddf8cc","size":344},"PHYSICS.BIN":{"sha256":"90a7dfcd6832bd149d945587e22f5c6c87b315be6ca3e80f58ef43a6106dc042","size":36},"SOLIDMAP.BIN":{"sha256":"fecf6712465dd21dfbcfdb41adf825e4f15a872c2871822cb8e06d9bcc4a42ad","size":8600},"TEXTURES.BIN":{"sha256":"130f958a3932f42c42a5dd13b8c8f961b503b8b22a29890ece199b9e0b56b36e","size":894620},"WHEELFIT.BIN":{"sha256":"b03e5a0b5b8d80548926363400de7c7f91f1a5acda157c8b2ba93c12a0f5eba9","size":380}},"slot":0},"x360":{"converter":{"policy":"fba389b4c02df3a2caa8a30b832aaa257fd9aed25f1b3ba057a15dff812597e1","revision":2},"outputs":{"AUDIO.BIN":{"sha256":"09f8cfc744202d6af67aff6b49f5240341f0d94a3debe0ae8ed558f53d0f14df","size":1087690},"COLLISION.BIN":{"sha256":"3c7c590819521ec3b8d00123ea59cc685d2848a2e4e063eee278f40b710707f4","size":804},"GEOMETRY.BIN":{"sha256":"8fc2ae2f49fce608fb39b3c012505115317ae0ff549f1af26f875ac5249f5e02","size":24033149},"GRIP.BIN":{"sha256":"af08088289f1d5272e85c066a78f0ca263c6bba137e35791cfac11a96a2b79da","size":1096},"PAINT.BIN":{"sha256":"4f93698a8357e5605dc0c4c4460842833f503d81b25c5059a1710abd8d7b7474","size":32},"PERFORMANCE.BIN":{"sha256":"a7d33579b17de01751d311f0b6e3e35ebb48d0deaa6f5da2bd0e85fb9eddf8cc","size":344},"PHYSICS.BIN":{"sha256":"90a7dfcd6832bd149d945587e22f5c6c87b315be6ca3e80f58ef43a6106dc042","size":36},"SOLIDMAP.BIN":{"sha256":"fecf6712465dd21dfbcfdb41adf825e4f15a872c2871822cb8e06d9bcc4a42ad","size":8600},"TEXTURES.BIN":{"sha256":"2bd3ebccf9d75de9e773b140297ca7283fe1f1a1345ae08ed308ddda659f0e39","size":931484},"WHEELFIT.BIN":{"sha256":"b03e5a0b5b8d80548926363400de7c7f91f1a5acda157c8b2ba93c12a0f5eba9","size":380}},"slot":0}}\n'
 MEASURED_OUTPUTS_SHA256 = 'c69cace77d974933a319ff13a5f7c574e82d7f73b0edbc69749523671c6c0722'
-PROSTREET_OUTPUTS = (217, '3129576a23f5281d144ac75c1bd46520b005994495b312f4b1a5f5c96a6ff8f4')
+PROSTREET_OUTPUTS = (217, '4a889d925eeb69ac943aac07527cdb7d108d25b22a33cb428bccdaff0c6580f1')
 FORBIDDEN = (
     'tools_snapshot/carbon_car.py', 'tools_snapshot/carbon_batch.py',
     'tools_snapshot/private_cars.py', 'tools_snapshot/carbon_namespace.py',
@@ -661,14 +663,14 @@ def refresh_converter_pins(pc, x360, mw, prostreet, undercover, uc_x360=None):
         assert cc.slot_compatibility(before) == cc.slot_compatibility(after)
         replacement = dict(contract=cc.contract_hash(after), compatibility=cc.slot_compatibility(after))
         if replacement != variant:
-            variants[index] = dict(variant, legacy=30)
+            variants[index] = dict(variant, legacy=33)
             variants.append(replacement)
     for before, after in zip(car_selection.pc_audio_variants(rows), car_selection.pc_audio_variants(refreshed)):
         variants = policy['slots'][before['slot']]['variants']
         variant = dict(contract=cc.contract_hash(before), compatibility=cc.slot_compatibility(before))
         replacement = dict(contract=cc.contract_hash(after), compatibility=cc.slot_compatibility(after))
         if replacement != variant:
-            variants[variants.index(variant)] = dict(variant, legacy=30)
+            variants[variants.index(variant)] = dict(variant, legacy=33)
             variants.append(replacement)
     for row in x360_donor_rows(refreshed) + undercover_donor_rows(refreshed):
         variants = policy['slots'][row['slot']]['variants']
@@ -676,7 +678,7 @@ def refresh_converter_pins(pc, x360, mw, prostreet, undercover, uc_x360=None):
         if variant not in variants:
             variants.append(variant)
     refresh_pc_source_variants(policy, rows, refreshed)
-    policy['revision'] = max(policy['revision'], 33)
+    policy['revision'] = max(policy['revision'], 38)
     (ROOT / POLICY).write_bytes(cc.encoded(policy))
     generate(ROOT)
     cc.PACKAGED_POLICY_SHA256 = cc.digest(policy)
@@ -1106,7 +1108,7 @@ class CarRelease(unittest.TestCase):
         # Compact digests over the independently approved local output hashes.
         approvals = {
             'prostreet': PROSTREET_OUTPUTS,
-            'undercover': (70, 'bd71cebd69689380a90e1a619fab7213db6000ae5798faec7cd73dbdc66837fb'),
+            'undercover': (84, 'b1a365ab95871d642c6b00357864388db481e6073ee65478faee0a3a0e06b2a4'),
         }
         for game, (count, digest) in approvals.items():
             by_game = [r for r in rows if r['origin']['game'] == game]
@@ -1348,7 +1350,7 @@ class CarRelease(unittest.TestCase):
     def test_generated_trust_artifacts(self):
         doc = verify_policy(ROOT)
         self.assertEqual(len(doc['slots']), 90)
-        self.assertEqual(doc['revision'], 34)
+        self.assertEqual(doc['revision'], 38)
 
     def test_pre_failure_log_approvals_are_retained(self):
         doc = verify_policy(ROOT)
@@ -1370,6 +1372,21 @@ class CarRelease(unittest.TestCase):
                          for slot in doc['slots'] for variant in slot['variants'] if variant.get('legacy') == 31)
         self.assertEqual(len(entries), 103)
         self.assertEqual(cc.digest(entries), 'eabc3f3396b1d704bb3dc8c7d184fee051888603139d7ac12c17df3fbbbf1b86')
+
+    def test_pre_prostreet_f1_audio_approvals_are_retained(self):
+        doc = verify_policy(ROOT)
+        entries = sorted((slot['slot'], variant['contract'], variant['compatibility'])
+                         for slot in doc['slots'] for variant in slot['variants'] if variant.get('legacy') == 32)
+        self.assertEqual(len(entries), 114)
+        self.assertEqual(cc.digest(entries), 'a43737ef99cfb0c8a43400a12db6eb898039cf2ef33a00d74b351db08b24f250')
+
+    def test_pre_combined_car_refresh_approvals_are_retained(self):
+        # Both parents of the merged refresh: revision 35 (F1 audio) and 37 (Undercover collision and fit).
+        doc = verify_policy(ROOT)
+        entries = sorted((slot['slot'], variant['contract'], variant['compatibility'])
+                         for slot in doc['slots'] for variant in slot['variants'] if variant.get('legacy') == 33)
+        self.assertEqual(len(entries), 142)
+        self.assertEqual(cc.digest(entries), '51bef46ea9b5f6edaa6b5d50bf81a4a55a4a2a155b55552eb858ae619e7898ec')
 
     def test_prostreet_player_audio_is_approved(self):
         from setup_kit import car_selection
@@ -1414,11 +1431,11 @@ class CarRelease(unittest.TestCase):
             self.assertGreater(row['outputs']['AUDIO.BIN']['size'],68)
             resources.update(names)
         self.assertEqual(len(resources),51)
-        # Appearance outputs retain their reviewed pins through the brake refresh.
+        # Pin the stock packs, wheel fit and collision independently of audio and performance.
         appearance={r['origin']['folder']:{n:p for n,p in r['outputs'].items()
                     if n not in ('AUDIO.BIN','PERFORMANCE.BIN')} for r in rows}
-        self.assertEqual(sum(map(len,appearance.values())),56)
-        self.assertEqual(cc.digest(appearance),'1d608f346888345723ec2757dc6a95665b57795e152ea839fbaf4ac6465c17c1')
+        self.assertEqual(sum(map(len,appearance.values())),70)
+        self.assertEqual(cc.digest(appearance),'5d335431db9c5e600d2acc03c479de2f0548b99689743157df228726f42d0499')
 
     def test_pre_secondary_approvals_are_retained(self):
         doc=verify_policy(ROOT)

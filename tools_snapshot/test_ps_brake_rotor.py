@@ -210,7 +210,9 @@ def main():
         # pack to the catalogue. Its source is only a broken-control fixture.
         dropped = dict(name='BUI_GNX_STK_87', donor='SUPRA', game='U')
         path = roots['U'] / 'CARS' / dropped['name']
-        with mock.patch.object(vb, 'rotor_extras', return_value={}), mock.patch.object(vb, 'validate_output', return_value={}), mock.patch.object(vb, 'make_models', original_builder()):
+        with mock.patch.object(vb, 'rotor_extras', return_value={}), mock.patch.object(vb, 'validate_output', return_value={}), mock.patch.object(vb, 'make_models', original_builder()), \
+                mock.patch('setup_kit.ucpc_car.box_lift', return_value=0), \
+                mock.patch('setup_kit.ucpc_car.collision_sidecar', return_value=b''):  # compound child counts differ (18, 15)
             with contextlib.redirect_stdout(io.StringIO()): ucpc_car.convert(path, mw / 'SUPRA', root / 'dropped')
             selected, local = source_models(path, 'U')
             excluded = inspect_pack(root / 'dropped', dropped, selected, local, source_atlases(roots['U'], 'U'), broken_mounts=True)

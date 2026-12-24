@@ -30,6 +30,62 @@ static uint32_t packs_seen;
 static const float street_rgb[3] = {182 / 255.f, 215 / 255.f, 240 / 255.f};
 static int built, aux_seen;
 
+// AssignOverrides (00728850) mirrors the override flags into each loaded
+// instance. The bulb's section and ordinal identify that exact placement.
+typedef struct {
+    uint32_t instances;
+    unsigned bytes;
+    uint8_t *down;
+} LampSection;
+static LampSection lamp_sections[4096];
+void night_lamps_bind(uint32_t section, uint32_t instances) {
+    free(lamp_sections[section].down);
+    lamp_sections[section] = (LampSection){.instances = instances};
+    built = 0;
+}
+
+// The static scenery override can clear just 20 ticks after a hit, with
+// the fallen pole still on the road. Keep the bulb off through this pass.
+// Test the instance bounds against the pool selection range, including
+// behind the camera (the mirror and car paint use the same fixtures).
+static int in_lamp_range(uint32_t instance) {
+    for (uint32_t view = 0x919650; view <= 0x9196c0; view += 0x70) {
+        uint32_t camera = M32(view + 0x40);
+        if (!camera) continue;
+        float d2 = 0;
+        for (int k = 0; k < 3; ++k) {
+            float eye = MF32(camera + 0x40 + 4*k);
+            float d = fmaxf(0, fmaxf(MF32(instance + 4*k) - eye, eye - MF32(instance + 12 + 4*k)));
+            d2 += d*d;
+        }
+        if (d2 < 40000.f) return 1;
+    }
+    return 0;
+}
+
+int night_lamps_disabled(uint32_t fixture) {
+    unsigned ordinal = fixture & 0xffff;
+    LampSection *section = &lamp_sections[fixture >> 16];
+    if (!section->instances || !ordinal) return 0;
+    uint32_t instance = section->instances + (ordinal - 1) * 64;
+    unsigned byte = ordinal / 8, bit = 1u << (ordinal % 8);
+    int hit = M16(instance + 0x18) & 0x10;
+    if (byte < section->bytes && (section->down[byte] & bit)) {
+        if (hit || in_lamp_range(instance)) return 1;
+        section->down[byte] &= ~bit;
+    } else if (hit) {
+        if (byte >= section->bytes) {
+            uint8_t *grown = realloc(section->down, byte + 1);
+            if (!grown) return 1;
+            memset(grown + section->bytes, 0, byte + 1 - section->bytes);
+            section->down = grown;
+            section->bytes = byte + 1;
+        }
+        section->down[byte] |= bit;
+    }
+    return hit != 0;
+}
+
 static void add(const NightLamp *lamp) {
     // The same world light is listed by every scenery instance it lights: keep one of each.
     for (unsigned k = 0; k < lamp_count; ++k) {
@@ -122,10 +178,10 @@ static void street_lamps(void) {
     }
 }
 
-static void refresh(void) {
+static int refresh(void) {
     uint32_t packs = pack_signature();
     int aux = auxlights_enabled();
-    if (built && serial_seen == materials_aux_serial() && packs_seen == packs && aux_seen == aux) return;
+    if (built && serial_seen == materials_aux_serial() && packs_seen == packs && aux_seen == aux) return 0;
     aux_seen = aux;
     serial_seen = materials_aux_serial();
     packs_seen = packs;
@@ -143,12 +199,38 @@ static void refresh(void) {
     if (diag_on && lamp_count != reported)
         diag_event("night_lamps: sections=%u lamps=%u street=%u misplaced=%u", sections, reported = lamp_count,
                    street_count, misplaced);
+    return 1;
 }
 
 const NightLamp *night_lamps_current(unsigned *count) {
-    refresh();
-    *count = lamp_count;
-    return lamps;
+    static unsigned active;
+    static uint64_t frame = UINT64_MAX;
+    static NightLamp *visible;
+    static unsigned capacity;
+    int changed = refresh();
+    if (!street_count) { *count = lamp_count; return lamps; }
+    if (changed || frame != perf_nframes) {
+        frame = perf_nframes;
+        // Preserve selection order at the car light cap. Only copy the
+        // list when a loaded fixture is actually disabled.
+        unsigned i = lamp_count - street_count;
+        while (i < lamp_count && !night_lamps_disabled(lamps[i].fixture)) ++i;
+        active = lamp_count;
+        if (i < lamp_count) {
+            if (capacity < lamp_count) {
+                NightLamp *grown = realloc(visible, lamp_room * sizeof *visible);
+                if (!grown) { *count = lamp_count; return lamps; }
+                visible = grown;
+                capacity = lamp_room;
+            }
+            memcpy(visible, lamps, i * sizeof *visible);
+            active = i;
+            while (++i < lamp_count)
+                if (!night_lamps_disabled(lamps[i].fixture)) visible[active++] = lamps[i];
+        }
+    }
+    *count = active;
+    return active == lamp_count ? lamps : visible;
 }
 
 // The PC stream stores solid and mesh chunks uncompressed. Keep only lamp

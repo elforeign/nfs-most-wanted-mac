@@ -725,7 +725,7 @@ static int has_console_set(uint32_t o) {
     return 0;
 }
 static uint32_t keycap_glyph(const char *name) {   // the console glyph a PC keycap stands for (the pairing above)
-    static const struct { const char *key, *glyph; } pair[] = {{"PC_KEY_ESC", "TRIANGLE"}, {"PC_KEY_1", "CIRCLE"},
+    static const struct { const char *key, *glyph; } pair[] = {{"PC_KEY_ENTER", "CROSS"}, {"PC_KEY_ESC", "TRIANGLE"}, {"PC_KEY_1", "CIRCLE"},
         {"PC_KEY_2", "SQUARE"}, {"PC_KEY_3", "SELECT"}, {"PC_KEY_4", "START"}};
     for (unsigned i = 0; i < sizeof pair / sizeof *pair; ++i)
         if (!strcasecmp(name, pair[i].key)) return str_hash(pair[i].glyph);
@@ -752,10 +752,17 @@ static void mark_keep(Cpu *c, uint32_t o, const char *pkgname) {   // a PC-only 
         if (type == 5) mark_keep(c, M32(o + 0x64), pkgname);
     }
 }
-static void clear_keep(uint32_t o) {
+static void clear_keep(Cpu *c, uint32_t o, const char *pkgname) {
     for (; o; o = M32(o + 4)) {
+        // Pause Video has console groups for Back, Accept and Defaults only.
+        // Keep the PC Advanced/Basic group and substitute its 2 key at draw time.
+        if (M32(o + 0x10) == 0x72958E0Eu && M32(o + 0x18) == 5 && !strcasecmp(pkgname, "Pause_PCDisplayOptions.fng")) {
+            keep_set(o, 1, 0);
+            mark_keep(c, M32(o + 0x64), pkgname);
+            continue;
+        }
         if (M32(o + 0x1C) & 0x8) keep_set(o, 0, 0);
-        if (M32(o + 0x18) == 5) clear_keep(M32(o + 0x64));
+        if (M32(o + 0x18) == 5) clear_keep(c, M32(o + 0x64), pkgname);
     }
 }
 void f_00525520_orig(Cpu *c);
@@ -764,8 +771,9 @@ void f_00525520(Cpu *c) {                  // cFEngGameInterface::PackageWasLoad
     f_00525520_orig(c);
     if (pkg && mode()) {
         uint32_t list = M32(pkg + 0x4C);
-        if (has_console_set(list)) clear_keep(list);
-        else mark_keep(c, list, gptr(M32(pkg + 0xC)) ? gptr(M32(pkg + 0xC)) : "?");
+        const char *name = gptr(M32(pkg + 0xC)) ? gptr(M32(pkg + 0xC)) : "?";
+        if (has_console_set(list)) clear_keep(c, list, name);
+        else mark_keep(c, list, name);
     }
     if (pkg) loading_diagram(c, pkg);
     if (!diag_on || !pkg) return;

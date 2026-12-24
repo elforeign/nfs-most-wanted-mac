@@ -36,17 +36,16 @@ void pipeline_prewarm(dispatch_queue_t __strong queues[4], NSUInteger scene_samp
             extern uint64_t carbon_coat_recipe_key(uint64_t);
             r.vertex=carbon_coat_recipe_key(r.vertex);
             r.fragment=carbon_coat_recipe_key(r.fragment);
-            NSData *key=[NSData dataWithBytes:&r length:sizeof r];
-            if([scheduled containsObject:key])continue;
-            [scheduled addObject:key];
-            dispatch_async(queues[i%4], ^{ @autoreleasepool {
-                MTLRenderPipelineDescriptor *d=descriptor(&r);
-                if(!d) { if(diag_on)diag_event("pipeline_prewarm: missing_shader=%zu",i); return; }
-                NSError *error=nil;
-                if(!pipeline_cached(d,r.vertex,r.fragment,"prewarm",&error) && diag_on)
-                    diag_event("pipeline_prewarm: failed=%zu %s",i,error.localizedDescription.UTF8String);
-            }});
+            prewarm_resolved_recipe(queues[i%4],scheduled,r,i,0);
+            // Carbon may switch from 1x to 2x after device creation. Follow
+            // both the scene and the concrete race passes, excluding AO.
+            if (!recipe->samples || recipe->samples == 2) {
+                extern uint64_t carbon_water_recipe_fragment(uint64_t, uint64_t);
+                r.fragment=carbon_water_recipe_fragment(r.vertex,r.fragment);
+                if (r.fragment) prewarm_resolved_recipe(queues[i%4],scheduled,r,i,0);
+            }
         }
+        if (omitted != race_count + circuit_count + opening_count) prewarm_race_states(queues,scheduled);
         if (gbuffer_stage_function) history_replay(queues,scheduled);
     }
 #include "game_hdr_prewarm.h"

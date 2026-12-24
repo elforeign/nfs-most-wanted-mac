@@ -1,11 +1,9 @@
 // Optional time-of-day orbit and live lighting blend.
 #pragma once
 
-/* Shared renderer units for night local lights. Apply the shoulder to summed
- * illuminance in lux, before reflectance, fog and the existing output chain. */
+// Night lights share exposure. Beam level precedes the shoulder, pool level follows it.
 #define NIGHT_LIGHT_UNIT 8192.0f
 #define NIGHT_LIGHT_KNEE 0.73f
-/* Share of the beam a road texel returns per unit of its texture code. */
 #define HL_ROAD_CODE_GAIN 0.12f
 #define NIGHT_LIGHT_ILLUMINANCE_DIVISOR 100.0f
 #define NIGHT_LIGHT_DIFFUSE (3.14159265359f * NIGHT_LIGHT_ILLUMINANCE_DIVISOR)
@@ -28,6 +26,11 @@ void daynight_mix(DaynightRecord *day, const DaynightRecord *night, float n);
 void daynight_night_record(DaynightRecord *out);
 float daynight_lamp_level(void); // car lamp level 0..1; 1 when the clock is off
 float daynight_headlight_scale(void); // photometric-to-authored night radiance; 1 with clock off
+typedef struct { float unit, strength, pool; } NightLightScale;
+static inline NightLightScale night_light_scale(float unit, float level) {
+    float strength = unit * level;
+    return (NightLightScale){unit, strength, unit > 1 ? strength / NIGHT_LIGHT_DIFFUSE : 0};
+}
 float daynight_rain_level(void); // rain streak light 0..1 (sky + sun luminance change); 1 with clock off
 
 // Optional MW clock provider. Without a provider the standalone lighting unit

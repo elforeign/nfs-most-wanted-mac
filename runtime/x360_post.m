@@ -29,7 +29,7 @@ __attribute__((weak,noinline)) void render_float_scene_begin(void) {}
 __attribute__((weak,noinline)) void render_float_scene_post_target(uint32_t surface) { (void)surface; }
 __attribute__((weak,noinline)) void render_gbuffer_post_done(void) {}
 extern void render_mw_lamp_pools(uint32_t scene_texture, uint32_t platform,
-                                const X360PostView *view);
+                                const X360PostView *view, uint32_t mirror_depth);
 __attribute__((weak,noinline)) void rt_sun_mw_post(uint32_t scene, uint32_t platform) { (void)scene; (void)platform; }
 #include "gen/x360_shader_lits.inc"   // X360S_VT_* (render_post.m fs_vt): the player's X360 shader constants, else this port's own values
 #include "gen/x360_engine.inc"       // X360E_*: the post constants from the player's default.xex, else this port's own values (X360_ENGINE_CONSTS 0)
@@ -87,10 +87,10 @@ static const X360PostView *post_view;
 // (NFS_POSTFX=pc): the same on the VT fields its treatment reads (tint, intensities, desaturation, the curves its
 // SPLINE LUT is built from), and bloom scales PC's overbright BLENDFACTOR.
 #define PC_CURVE_TREF  0.4f            // PC chain: the curves' input (bloom luminance) of a typical scene, for flat curves
-static Setting s_bloom = {.id = "graphics.bloom", .category = SET_PICTURE, .order = 55, .label = "Bloom strength",
+static Setting s_bloom = {.id = "graphics.bloom", .category = SET_EFFECTS, .order = 60, .label = "Bloom strength",
     .help = "How strongly lights, glints and the sun glow, never the sky as a whole; 100% is the default and 200% twice as strong.", .type = SET_SLIDER,
     .min = 0, .max = 200, .step = 10, .format = "%d%%", .def = 100, .env = "NFS_BLOOM"};
-static Setting s_colour = {.id = "graphics.colour_filter", .category = SET_PICTURE, .order = 70, .label = "Colour filter",
+static Setting s_colour = {.id = "graphics.colour_filter", .category = SET_PICTURE, .order = 70, .label = "Original colour filter",
     .help = "The game's sepia grade: 100% is the original look and 0% shows natural colours, the scene as drawn.",
     .type = SET_SLIDER, .min = 0, .max = 100, .step = 10, .format = "%d%%", .def = 0, .env = "NFS_COLOUR_FILTER"};
 __attribute__((constructor)) static void look_settings_register(void) { settings_add(&s_bloom); settings_add(&s_colour); }
@@ -164,6 +164,7 @@ int postfx_look_variant(const char *v) { return look_var_is(v); }   // lighting.
 const char *postfx_look_tree_bench(void) {
     if (look_state == 2 || look_state == 3) {
         const char *arm = look_vars[look_var];
+        if (!strcmp(arm, "carbenchnew") || !strcmp(arm, "carbenchold")) return arm;
         if (!strcmp(arm, "treebenchon") || !strcmp(arm, "treebenchoff")) return arm;
     }
     return NULL;
@@ -499,6 +500,8 @@ static void x360_log(const X360PostParams *pp, float bbi, float cbi, float pulse
 // NFS_MIRROR_EXPOSURE=<x> replaces the multiplier 1.0 (X360E_MIRROR_WORLD is the X360's). `main` explicitly follows the
 // main view: it is equivalent to x1.0, which already multiplies this frame's adapted exposure, not a fixed exposure.
 #define MIRROR_TEXTURE   0x00982A7Cu
+#define MIRROR_VIEW      0x00919730u
+#define MIRROR_DEPTH     0x00982A84u
 #define MIRROR_ON        0x00919738u   // eViews[3] enabled (RenderingViewMode 2: the mirror view is drawn)
 
 static float mirror_scale = -1;                           // 0 = Follow main view, >0 = multiplier of main exposure
@@ -512,6 +515,9 @@ void f_006E6E40(Cpu *c) {                                  // FE / HUD pass (cde
     if(hud)render_float_scene_final(1);
     uint64_t diag_current_frame(void);
     if (M32(c->esp + 4) == 0 && mirror_have && postfx_x360() && M8(MIRROR_ON) && M32(MIRROR_TEXTURE)) {
+        // Use the rear camera and its depth before applying the main exposure.
+        if (M32(MIRROR_DEPTH))
+            render_mw_lamp_pools(M32(MIRROR_TEXTURE), M32(MIRROR_VIEW), NULL, M32(MIRROR_DEPTH));
         if (mirror_scale < 0) {
             const char *e = getenv("NFS_MIRROR_EXPOSURE");
             mirror_scale = e && !strcmp(e, "main") ? 0 : e && atof(e) > 0 ? (float)atof(e) : 1.0f;
@@ -700,7 +706,7 @@ static void post_apply(Cpu *c, const X360PostView *view) {    // parameter build
     }
     if (view || (cur >= -1 && cur <= 1))
         render_mw_lamp_pools(view ? 0 : M32(SCREEN_TEXTURES + 4 * cur),
-                             view ? M32(view->source_view) : PLAYER_VIEW, view);
+                             view ? M32(view->source_view) : PLAYER_VIEW, view, 0);
     if (!view) render_gbuffer_post_done();
     if (!view && ((!postfx_x360() && !shadow) || !vtw || !vt || M32(vtw + 40) == 1)) { raindrops_after(c, 0); pc_treatment(c); return; }
     uint32_t next = (uint32_t)(cur + 1) & 0x80000001u;

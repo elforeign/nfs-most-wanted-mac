@@ -150,6 +150,7 @@ static void app_pref_set(const char *key, const char *value) { (void)key; (void)
 static int check_game_dir(const char *dir, char *why, size_t n) {
     (void)why; (void)n; struct stat st; return stat(dir, &st) || !S_ISDIR(st.st_mode);
 }
+static NSString *ns(const char *s) { return [NSString stringWithUTF8String:s]; }
 static void app_cocoa_init(void) { exit(94); }
 static NSString *ask_game_dir(const char *why) { (void)why; exit(95); }
 '''

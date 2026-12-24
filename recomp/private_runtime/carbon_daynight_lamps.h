@@ -6,6 +6,7 @@
 #include <strings.h>
 
 extern float carbon_daynight_night(void);
+extern float carbon_daylight_weight(void);
 extern uint64_t diag_current_frame(void);
 
 /* The night blend is one half at dusk; lamps are already fully on then. */
@@ -20,7 +21,7 @@ float carbon_dn_lamps_level(void) {
 }
 static struct CarbonLampScope {
     unsigned depth;
-    float factor;
+    float factor, reflector;
 } carbon_dn_lamps_scope;
 static struct CarbonLampMeasure {
     int active;
@@ -48,7 +49,7 @@ void carbon_daynight_lamps_world(Cpu *c, void (*original)(Cpu *)) {
         saved_measure = carbon_dn_lamps_measure;
         carbon_dn_lamps_measure = (struct CarbonLampMeasure){measure, 0, 0};
     }
-    carbon_dn_lamps_scope = (struct CarbonLampScope){saved.depth + 1, factor};
+    carbon_dn_lamps_scope = (struct CarbonLampScope){saved.depth + 1, factor, 1 - carbon_daylight_weight()};
     original(c); /* Other scene flare kinds retain their native behavior. */
     if (diagnostics) {
         if (measure)
@@ -64,6 +65,16 @@ void carbon_daynight_lamps_flare(Cpu *c, void (*original)(Cpu *)) {
      * contains markers and other effects; vehicle flares use another caller. */
     int street = carbon_dn_lamps_scope.depth && M8(M32(c->esp + 8) + 0x2c) == 13;
     float factor = carbon_dn_lamps_scope.factor;
+    /* Palmont road studs (14) and bend warning lamps (29) have separate
+     * additive flares. Leave the reflector and flashing bulb geometry alone. */
+    int reflector = 0;
+    if (carbon_dn_lamps_scope.depth && !street) {
+        unsigned kind = M8(M32(c->esp + 8) + 0x2c);
+        if (kind == 14 || kind == 29) {
+            reflector = 1;
+            factor = carbon_dn_lamps_scope.reflector;
+        }
+    }
     if (M32(c->esp) == CARBON_DN_CAR_FLARE_RET && M32(c->esp + 8)) {
         /* Record+8 names the lamp: head flares, and tail flares while
          * unbraked (exactly 0.5); braked, reverse and cop lamps stay native. */
@@ -74,7 +85,7 @@ void carbon_daynight_lamps_flare(Cpu *c, void (*original)(Cpu *)) {
                  ((lamp == CARBON_DN_LEFT_BRAKE || lamp == CARBON_DN_RIGHT_BRAKE) && in == 0.5f);
         factor = carbon_dn_lamps_level();
     }
-    int scale = street && factor < 1;
+    int scale = (street || reflector) && factor < 1;
     int measure = diag_on && street && carbon_dn_lamps_measure.active &&
                   M32(c->esp) != CARBON_DN_CAR_FLARE_RET;
     if (scale && factor == 0) {

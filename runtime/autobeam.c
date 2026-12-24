@@ -38,8 +38,11 @@ float autobeam_step(AutobeamState *s, float dt, float speed,
     if (speed < 6.7f) s->armed = 0;
     s->lamp_hold = lamp ? 1.5f : fmaxf(0, s->lamp_hold - dt);
     s->car_hold = car ? 1.5f : fmaxf(0, s->car_hold - dt);
+    s->tunnel_hold = tunnel ? 1.5f : fmaxf(0, s->tunnel_hold - dt);
     s->cast_hold = fmaxf(0, s->cast_hold - dt);
-    int high = s->armed && !tunnel && !s->lamp_hold && !s->car_hold && !s->cast_hold;
+    int clear = s->armed && !s->tunnel_hold && !s->lamp_hold && !s->car_hold && !s->cast_hold;
+    int high = clear && s->clear_time >= .5f;
+    s->clear_time = clear ? fminf(.5f, s->clear_time + dt) : 0;
     s->rise = high ? fminf(1, s->rise + dt/.4f) : fmaxf(0, s->rise - dt/.2f);
     return smooth(s->rise);
 }
@@ -173,7 +176,7 @@ float autobeam_frame(uint32_t player, uint64_t frame) {
             if (force != 1) look = "beamlow";
         }
         const char *reasons[] = {"clear","speed","tunnel","lamp","car","cast"};
-        int reason = state.cast_hold ? 5 : !state.armed ? 1 : tunnel ? 2 :
+        int reason = state.cast_hold ? 5 : !state.armed ? 1 : state.tunnel_hold ? 2 :
                      state.lamp_hold ? 3 : state.car_hold ? 4 : 0;
         int phase = k <= 0 ? 0 : k <= .05f ? 1 : k < 1 ? 2 : 3;
         range_seen = fmax(range_seen, car.farthest);

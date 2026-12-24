@@ -54,7 +54,7 @@ static int pace_on(void) {
     return on;
 }
 
-// NFS_LOCKSTEP=1 (a test switch; refs.sh sets it for the reference frames): a deterministic clock in races. Every
+// NFS_LOCKSTEP=1 (a test switch): a deterministic clock in races. Every
 // frame is exactly one sim tick of game time and of the game's real time, whatever the wall clock did: at the end of each
 // main-loop pass AdvanceRealTime decides: a pass that presented a frame and wasn't held (the probe's held passes) gives
 // the Scheduler's target timer whatever brings its leftover tick fraction back to 0.5 after one tick, and the next
@@ -64,14 +64,23 @@ static int pace_on(void) {
 // let the wall-timed pass that enters the race add a tick, and left the held passes' camera movers a tick). Without it a slow frame is caught up with several ticks in the next pass, which
 // changes the autodrive car's path: a 60 ms frame at the hood-camera switch (sim 20.7 s, gate.KlTdlx 2026-10-21) gave
 // one pass of 3 ticks and a hood frame at sim 25 s 6.4 % of whose blocks differed (README "Reference frames"). A Mac
-// that can't keep up then runs the race slower instead of skipping ticks. Front end and loading screens are unchanged
-// (game-flow state 6 only). The scripted keys (BOOT_KEYS seq:) count frames instead of wall time with it.
+// that can't keep up then runs the race slower instead of skipping ticks. The scripted keys (BOOT_KEYS seq:) count
+// frames instead of wall time with it. Mode 2 includes loading (state 5), since the first simulation tick and
+// emitter creation already happen before AdvanceRealTime sees the race (state 6).
+static int lockstep_mode = -1;
 int pacing_lockstep(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("NFS_LOCKSTEP") && atoi(getenv("NFS_LOCKSTEP")) > 0;
-    return on && pace_on();
+    if (lockstep_mode < 0) {
+        const char *value = getenv("NFS_LOCKSTEP");
+        int mode = value ? atoi(value) : 0;
+        lockstep_mode = mode > 0 ? mode : 0;
+    }
+    return lockstep_mode && pace_on();
 }
-int pacing_lockstep_now(void) { return pacing_lockstep() && M32(0x00925E90u) == 6; }   // racing (GAMEFLOW_STATE)
+int pacing_lockstep_now(void) {
+    if (!pacing_lockstep()) return 0;
+    uint32_t flow = M32(0x00925E90u);
+    return flow == 6 || (lockstep_mode == 2 && flow == 5);
+}
 #define lockstep_now pacing_lockstep_now
 static int sim_hz;
 void simrate_tire_set_hz(int hz);
@@ -375,6 +384,9 @@ void f_0065C6D0(Cpu *c) {
     refresh_sim_rate(s, lock);
     presents_adv = presents;
     if (lock) {                            // NFS_LOCKSTEP: this pass's real time is one tick if it was a frame, else none
+        // PrepareRealTimestep carries the 4000 Hz rounding error into its 3600 Hz emitter clock.
+        // A 60 Hz capture needs exactly 60 units on a tick and zero on held passes.
+        if (lockstep_mode == 2 && sim_hz == 60) MF32(0x00925964u) = 0.0f;
         lock_tick = frame_pass && !held;   // (the pass that enters the race was timed by the wall clock before: dropped)
         // BOOT_DIAG_TICKBURST=<race sim s>:<n>: one pass once the race's sim time passes s is n steps long (a dropped
         // frame's catch-up, deterministic); the cap of RunNormalSpeed then keeps or drops steps as in a slow frame

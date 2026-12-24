@@ -3,6 +3,10 @@ Off shader source: pinned SHA-256 against main 1e992e08 before device discovery.
 Observed GPU: final RGBA8 max=0, RGBA16F max=1 stored code; exact alpha at
 1x/2x (33,177,600 final pixels). Equal-weight control fails: final max=68/542
 codes respectively, exit 1 (normal exit 0). Curve max=0/1; broken=176/2048.
+Fixed-tap eligibility at 4K 1x and 1800p 2x: original 0/2, now 2/2.
+HDR fixed-tap dispatch failed on the old path (exit 1). Three HDR targets
+match all stored half-float channels across 15 cases (exit 0).
+Each uses exact stored-code parity in five held cases. Wrong tap counts fail.
 AO production entry: 6 same-frame depth preparations, 0 failures (exit 0),
 13,824 identical On/Off R8 bytes. Serial-cache mutation: 1 preparation and
 5 failures (exit 1) with cuts both On and Off; the old harness passed (exit 0).
@@ -175,6 +179,9 @@ def main():
     if len(sys.argv)==3 and sys.argv[1]=='--gpu-budget':
         return gpu_budget(Path(sys.argv[2]))
     post = mw_source(ROOT/'render_post.m')
+    # A correct shader is ineffective if the frame dispatcher still excludes HDR.
+    route = section(post, '    if (fixed_taps &&', '        int mode=x_vt_mode();')
+    assert 'MTLPixelFormatRGBA16Float' in route and '!x_edr_processing' not in route, 'HDR fixed-tap dispatch disabled'
     shader = section(post, 'static const char *x360_src =', '#include "lampglow_shader.h"')
     assert hashlib.sha256(shader.encode()).hexdigest() == 'a7b0ddc42942bd19ebada259861bd6503c9253474d2a881130c1b3f0fe594146'
     print('Off legacy source byte-identical:', len(shader.encode()), 'source bytes', flush=True)

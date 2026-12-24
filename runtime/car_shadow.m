@@ -16,16 +16,22 @@ extern int postfx_look_variant(const char *);
 extern int postfx_look_listed(const char *);
 
 int car_shadow_enabled;
-static int requested, look_enabled;
+int car_shadow_roll = 1;
+static int requested, look_enabled, ground;
 
 void car_shadow_init(void) {
     const char *value = getenv("NFS_CAR_SHADOWS");
     requested = !(value && (!strcmp(value,"off") || !strcmp(value,"0")));
+    value = getenv("NFS_CAR_GROUND_SHADOW");
+    // 4K solo pairs, 2026-12-22: midnight GPU 15.56 -> 15.75 ms (off runs 0.36 apart), noon 6.00 -> 6.00.
+    ground = !(value && (!strcmp(value,"off") || !strcmp(value,"0")));
     look_enabled = diag_on && (postfx_look_listed("carshadowon") || postfx_look_listed("carshadowoff") ||
         postfx_look_listed("carshadowflat") || postfx_look_listed("carshadownofade") ||
         postfx_look_listed("carbloboff") || postfx_look_listed("carblobnorays") ||
         postfx_look_listed("carshadowdirect"));
     car_shadow_enabled = requested || look_enabled;
+    // Compile the previous contact path for a whole diagnostic timing run.
+    car_shadow_roll = !(diag_on && postfx_look_listed("rollbaseline"));
 }
 
 int car_shadow_mode(void) {
@@ -37,6 +43,76 @@ int car_shadow_mode(void) {
         if (postfx_look_variant("carshadownofade")) return 3;
     }
     return requested;
+}
+
+// Match the player to the live rendering connection once per frame. Use
+// DrawAmbientShadow's model bounds and the caster transform, so pitch, roll
+// and a non-centred model origin also move the contact footprint.
+static CarGround nearby[CAR_SKY_LIMIT];
+static int has_tilt;
+static unsigned nearby_count;
+
+// The sun pass calls this after car_shadow_player has refreshed the roster.
+unsigned car_shadow_nearby(const CarGround **cars) {
+    *cars = nearby;
+    return nearby_count;
+}
+
+static CarGround player_bounds(void) {
+    has_tilt = 0;
+    nearby_count = 1; // Reserve the first entry for the player.
+    CarGround result = {0};
+    uint32_t car = M32(0x009142D0u), state = car ? M32(car + 0x34) : 0;
+    uint32_t list = M32(0x009b37cc), count = M32(0x009b37d4);
+    if (!state || !list || count > 4096 || list > UINT32_MAX-count*4) return result;
+    simd_float3 player = {0};
+    memcpy(&player,G+state+0x40,3*sizeof(float));
+    float nearest = 9.f;
+    for (uint32_t i=0; i<count; ++i) {
+        uint32_t conn = M32(list+i*4);
+        if (conn < 0x10000 || conn > UINT32_MAX-0x370 || M8(conn+0x60) || M32(conn+0x28)!=3) continue;
+        uint32_t info = M32(conn+0x44);
+        if (info < 0x10000 || info > UINT32_MAX-0xb0) continue;
+        simd_float4x4 body;
+        memcpy(&body,G+conn+0x330,sizeof body);
+        float d = simd_distance_squared(body.columns[3].xyz,player);
+        if (!(d < nearest || (d < 72.f*72.f && nearby_count < CAR_SKY_LIMIT))) continue;
+        simd_float3 lo = {0}, hi = {0};
+        memcpy(&lo,G+info+0x90,3*sizeof(float));
+        memcpy(&hi,G+info+0xa0,3*sizeof(float));
+        simd_float3 half = (hi-lo)*.5f, mid = (hi+lo)*.5f;
+        if (!(half.x>.25f && half.x<6 && half.y>.25f && half.y<3 && fabsf(lo.z)<3)) continue;
+        simd_float4 center = simd_mul(body,(simd_float4){mid.x,mid.y,lo.z,1});
+        if (!simd_all(simd_abs(center.xyz)<1e5f)) continue;
+        center.w = 1;
+        if (car_shadow_roll && body.columns[2].z < .96f && half.z > .2f && half.z < 3.f) {
+            center.w += 2.f*half.z;
+            has_tilt = 1;
+        }
+        CarGround bounds = {center,body.columns[0],body.columns[1]};
+        bounds.x.w = half.x;
+        bounds.y.w = half.y;
+        if (d < nearest) {
+            nearest = d;
+            if (result.center.w && nearby_count < CAR_SKY_LIMIT) nearby[nearby_count++] = result;
+            result = bounds;
+        } else if (nearby_count < CAR_SKY_LIMIT) nearby[nearby_count++] = bounds;
+    }
+    nearby[0] = result;
+    return result;
+}
+
+CarGround car_shadow_player(void) {
+    if (!ground || car_shadow_mode() != 1 ||
+        (diag_on && (postfx_look_variant("cargroundold") || postfx_look_variant("carbenchold"))))
+        return (CarGround){0};
+    static uint64_t frame;
+    static CarGround bounds;
+    if (frame != frame_serial) {
+        frame = frame_serial;
+        bounds = player_bounds();
+    }
+    return bounds;
 }
 
 // Held diagnostic variant: the strips are drawn in the game's order, before the cars (car_shadow_defer.h).
@@ -169,6 +245,26 @@ int car_shadow_params(CarShadowParams *params, int mode, const RTSceneDraw *draw
     if (!isfinite(params->inverse.columns[3].w)) return 0;
     float sx = 2.f / dev.viewport[2], sy = -2.f / dev.viewport[3];
     params->viewport = (simd_float4){sx,sy,-1.f-(dev.viewport[0]+.5f)*sx,1.f-(dev.viewport[1]+.5f)*sy};
+    if (sun && rt_sun_ground_ready()) params->player = car_shadow_player().center;
+    // Only unpack strip vertices on frames with a rolled car. Match
+    // against all cars so a neighbouring upright car keeps its decal.
+    if (params->player.w && has_tilt) {
+        simd_float3 p;
+        float radius;
+        if (strip_bounds(draw,&p,&radius)) {
+            float nearest = 16.f;
+            for (unsigned i=0; i<nearby_count; ++i) {
+                CarGround c = nearby[i];
+                simd_float3 mid = c.center.xyz + .5f*(c.center.w-1.f)*simd_cross(c.x.xyz,c.y.xyz);
+                float d = simd_distance_squared(p,mid);
+                if (d < nearest) {
+                    nearest = d;
+                    params->tilted = c;
+                }
+            }
+        }
+    }
+    if (params->player.w) sun = 2;
     params->control = (simd_float4){sun,count,fminf(1.f,level * 2.f),mode};
     return 1;
 }

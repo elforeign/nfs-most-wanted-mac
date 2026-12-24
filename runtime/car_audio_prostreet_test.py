@@ -12,8 +12,8 @@ With the switch unset, the former default gives 97/163 (exit 1) and the current
 default gives 163/163. Explicit =0 gives the stock pair 163/163 in both.
 CAR_033 exhaust: 0/4 tracks before the rate allowance, 4/4 after, including
 the original 64 kHz GIN (323962 frames). Both parsers reject 64001 Hz.
-ProStreet retail 1.1: McLaren F1 approved TMX refs 0/2 before, 2/2 after.
-The repack keeps 2/2 refs, and the two v9 packages match byte for byte.
+McLaren F1 selects its own pair 114/127 from the retail and the repack file: [47, 63] with
+the former references (FAIL), [114, 127] now; the two v9 packages match byte for byte.
 Veyron upshift plays slot 2 at 32000 Hz; stripping its bank drops selection to 28/29.
 Veyron release starts slot 0 at 44100 Hz, engage starts slot 1, and authored
 row 2 starts zero voices. Source byte 0x18d0 changed from 01 to 00 is rejected.
@@ -61,6 +61,10 @@ def module(path, name):
     return result
 
 
+# Carrera GT engine and Diablo exhaust, as the repack assigns them; comparison only.
+FORMER_MCLARENF1_NG = {0x9aed4ffe: 0xd7710154, 0xb3186761: 0xd2673aa2}
+
+
 class Boundaries(unittest.TestCase):
     def test_prostreet_admission_is_narrow(self):
         with self.assertRaisesRegex(ValueError, 'unsupported ProStreet'):
@@ -72,22 +76,27 @@ class Boundaries(unittest.TestCase):
         with self.assertRaises(ValueError):
             ps.tmx(bytes(96))
 
-    def test_retail_mclaren_keeps_repack_audio(self):
+    def test_mclaren_uses_its_own_audio(self):
+        # Selected engine/exhaust banks: [114, 127]; with the former references [47, 63] (FAIL).
         source = input_path('Need for Speed ProStreet')
         repack, retail = (source / 'GLOBAL' / name for name in ('ATTRIBUTES.BIN', 'attributes.bak'))
         if not repack.is_file() or not retail.is_file():
             self.skipTest('repack and retail ProStreet attributes required')
-        paths = ('SOUND/ENGINE/CAR_047-ENGINE.TMX', 'SOUND/ENGINE/CAR_063-EXHAUST.TMX',
-                 'SOUND/ENGINE/SWTN_CAR_032.ABK', 'SOUND/SHIFTING/GEAR_LRG_BASE.ABK')
+        paths = ('SOUND/ENGINE/CAR_114-ENGINE.TMX', 'SOUND/ENGINE/CAR_127-EXHAUST.TMX',
+                 'SOUND/ENGINE/SWTN_CAR_068.ABK', 'SOUND/SHIFTING/GEAR_LRG_BASE.ABK')
         resources = {path: (source / path).read_bytes() for path in paths}
         packages = []
         for path in (repack, retail):
             attributes = path.read_bytes()
             graph = ps.graph(attributes, 'MCLARENF1', resources)
-            self.assertEqual([layer['bank'] for layer in graph['selection']['layers']], [47, 63], path.name)
+            self.assertEqual([layer['bank'] for layer in graph['selection']['layers']], [114, 127], path.name)
             self.assertEqual(graph['source']['attributes_sha256'], hashlib.sha256(attributes).hexdigest())
             packages.append(ps.build(attributes, 'MCLARENF1', resources))
         self.assertTrue(packages[0] == packages[1], 'retail and repack v9 bytes differ')
+        # The retail file names the pair itself, so its own references need no override.
+        with mock.patch.dict(ps.MCLARENF1_NG, FORMER_MCLARENF1_NG):
+            former = ps.describe(repack.read_bytes(), 'MCLARENF1')
+        self.assertEqual([layer['bank'] for layer in former['layers']], [47, 63])
 
     def test_namespace_emits_required_audio(self):
         from setup_kit import ps_namespace
@@ -469,7 +478,8 @@ def stock_controller(harness):
 
 
 def live(folder, package, *, original=False, broken_mix=False, double_mix=False, broken_rpm=False, stock=False, control=False,
-         harness_main=None, implementation=None, check=None, harness_transform=None, console=False, overrides=None):
+         harness_main=None, implementation=None, check=None, harness_transform=None, console=False, overrides=None,
+         capture_pcm=False):
     proof = module(ROOT/'runtime/car_audio_runtime_test.py', 'ps_native_proof')
     driver = module(ROOT/'runtime/car_audio_test.py', 'ps_live_proof')
     source = input_path('NFSC/NFSC.exe').read_bytes()
@@ -538,7 +548,10 @@ def live(folder, package, *, original=False, broken_mix=False, double_mix=False,
     stock_dir = native.parent/'SOUND/ENGINE'
     result = subprocess.run([str(folder/'live'),str(package),str(folder/'memory.bin'),
                              str(stock_dir/'GIN_Murcielago.gin'),str(stock_dir/'GIN_Murcielago_DCL.gin')],
-                            capture_output=True, text=True, timeout=40)
+                            capture_output=True, text=not capture_pcm, timeout=40)
+    if capture_pcm:
+        assert result.returncode == 0, result.stderr[-2000:]
+        return result.stdout
     print(result.stdout[-10000:], end='')
     if check is not None:
         check(result)
@@ -830,6 +843,8 @@ def player_expectations(attributes, source):
         for field in (0x9aed4ffe,0xb3186761):
             ref=attrib.field(int(audio['class'],16),int(audio['key'],16),field)['values'][0]
             assert ref['class']=='6d483f8f'
+            if car=='MCLARENF1':  # the retail file's own values
+                ref=dict(ref,key={0x9aed4ffe:'edc60124',0xb3186761:'018a6658'}[field])
             name=attrib.field(0x6d483f8f,int(ref['key'],16),0x0eb1c9d2)['values'][0]['text']
             layers.append(files[name.casefold()])
         expected[car]=layers
@@ -839,7 +854,7 @@ def player_expectations(attributes, source):
         name=field['values'][0]['text'] if field and field['values'] else None
         if name:
             shifts[car]=shift_files[name.casefold()]
-    assert [p.name.lower() for p in expected['MCLARENF1']]==['car_047-engine.tmx','car_063-exhaust.tmx']
+    assert [p.name.lower() for p in expected['MCLARENF1']]==['car_114-engine.tmx','car_127-exhaust.tmx']
     assert len(sweeteners)==31 and len(set(sweeteners.values()))==20
     assert set(cars)-shifts.keys()=={'GTO65','MUSTANG03'} and len(set(shifts.values()))==3
     assert shifts['VEYRON'].name.casefold()=='gear_med_base.abk'
@@ -949,7 +964,7 @@ INTEGRATYPER 4 2 4 008 033
 IS350 4 2 4 025 025
 LANCEREVOX 3 1 3 116 116
 LEONCUPRA 4 2 4 019 125
-MCLARENF1 1 0 0 047 063
+MCLARENF1 1 0 0 114 127
 MUSTANG03 3 1 3 012 035
 NSX 3 2 3 112 112
 RS4 4 3 4 107 107
@@ -1029,6 +1044,92 @@ def without_shift(package, *, version):
     return header.pack(magic,version,header.size+len(payload),3,layout,name,hashlib.sha256(payload).digest())+payload
 
 
+def f1_comparison(destination):
+    """Offline mono player mix. Pass None to measure without writing WAVs."""
+    import numpy as np
+    import wave
+    root = input_path('Need for Speed ProStreet')
+    attributes = (root/'GLOBAL/attributes.bak').read_bytes()
+    candidates = [str(p.relative_to(root)) for p in (root/'SOUND').rglob('*')]
+    names = ['047-063', '114-127', '106-106']
+    # Reuse the stock fixture's guest memory, package loader and second constructor.
+    main = ALL_MAIN.split('            Package *p=e->package;')[0].replace(
+        'cycle=0;cycle<2', 'cycle=1;cycle<2') + r'''
+            if(cars==1) assert(e->tier->tmx_minimum_rpm==1842 && e->tier->tmx_rpm_span==6417);
+            for(int tick=0;tick<1200;tick++) {
+                double rpm=tick<200?800:tick<900?1000+6500*(tick-200)/700.:7500-6700*(tick-900)/300.;
+                raw_rpm=1000+9000*(rpm-800)/7000;
+                M32(0x28000+0xb8)=float_word((float)rpm);
+                c.ecx=0x20000; f_004EE3E0_orig(&c); c.esp=0x1f00000;
+                M32(0x24000+0x10)=tick>=200 && tick<900?1024:0;
+                car_audio_tick(&c,0x20000);
+                float mix[441]={0};
+                for(unsigned p=0;p<128;p++) if(transport[p].live && transport[p].playing) {
+                    unsigned frames=441;
+                    for(unsigned k=0;k<ginsu_count(e);k++) if(e->ginsu[k].voice==(int)p+1000)
+                        frames=e->tier->tmx[e->ginsu[k].layer].tracks[e->ginsu[k].track].rate/100;
+                    float samples[641]; assert(frames && frames<=640);
+                    for(unsigned at=0;at<frames;) {
+                        uint32_t r=transport[p].reader,n=frames-at,available=M32(r+0x20)-M32(r+0x24);
+                        if(n>128) n=128;
+                        if(available && n>available) n=available;
+                        uint32_t args[]={r,n,0,0x50000};
+                        assert(native_call(&c,0x827182,0,4,args)==n);
+                        for(unsigned j=0;j<n;j++) samples[at++]=MF32(0x50000+4*j);
+                    }
+                    samples[frames]=samples[frames-1];
+                    float gain=transport[p].gain*(transport[p].dry+transport[p].wet);
+                    for(unsigned j=0;j<441;j++) {
+                        double x=j*frames/441.; unsigned i=(unsigned)x;
+                        mix[j]+=gain*(samples[i]+(x-i)*(samples[i+1]-samples[i]));
+                    }
+                }
+                assert(fwrite(mix,sizeof mix,1,stdout)==1);
+            }
+            car_audio_unload(1); c.ecx=0x20000; f_004F5CD0(&c);
+        }
+        ++cars;
+    }
+    fclose(manifest); free(stock_source[0]); free(stock_source[1]); free(G);
+    return cars!=3 || authored!=0;
+}
+'''
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        manifest = folder/'pairs'
+        references = {'047-063': FORMER_MCLARENF1_NG, '114-127': {},
+                  '106-106': {0x9aed4ffe: 0x9143da10, 0xb3186761: 0x48f57761}}
+        with manifest.open('w') as rows:
+            for name in names:
+                with mock.patch.dict(ps.MCLARENF1_NG, references[name]):
+                    paths = ps.resource_paths(attributes, 'MCLARENF1', candidates)
+                    data = ps.build(attributes, 'MCLARENF1', {p:(root/p).read_bytes() for p in paths})
+                path = folder/name
+                path.write_bytes(data)
+                print('mclarenf1', path, '9 - - - -', file=rows)
+        # Only the temporary test binary admits the last package (106/106).
+        implementation = (ROOT/'runtime/car_audio.c').read_text().replace(
+            'if(!admitted) goto fail;', 'if(!admitted && strcmp(package_id,"'+hashlib.sha256(data).hexdigest()+'")) goto fail;')
+        raw = live(folder, manifest, stock=True, harness_main=main, implementation=implementation, capture_pcm=True)
+    clips = np.frombuffer(raw, '<f4').reshape(3, 12*44100).astype(float)
+    fade = np.linspace(0, 1, 441)
+    clips[:, :441] *= fade
+    clips[:, -441:] *= fade[::-1]
+    rms = np.sqrt(np.mean(clips**2, axis=1))
+    assert np.all(np.isfinite(rms)) and np.all(rms>0)
+    clips /= rms[:, None]
+    clips = np.rint(clips * (30000/np.max(np.abs(clips)))).astype('<i2')
+    joined = np.concatenate([clips[0], np.zeros(44100,'<i2'), clips[1], np.zeros(44100,'<i2'), clips[2]])
+    for name, pcm in zip(names+['joined'], [*clips, joined]):
+        print(name, len(pcm)/44100, 's, RMS', round(np.mean(pcm.astype(float)**2)**.5, 2),
+              'idle peak', np.max(np.abs(pcm[44100:88200])))
+        if destination:
+            destination.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(destination/(name+'.wav')), 'wb') as out:
+                out.setparams((1, 2, 44100, 0, 'NONE', ''))
+                out.writeframes(pcm.tobytes())
+
+
 def private(*, upgrade_only=False):
     source = input_path('Need for Speed ProStreet')
     native = Path(os.environ.get('NFS_SPEED_EXE', ROOT.parent/'Need For Speed Most Wanted Black Edition/speed.exe'))
@@ -1045,6 +1146,8 @@ def private(*, upgrade_only=False):
     primary={f'SOUND/ENGINE/{p.name.upper()}':p.read_bytes() for paths in expected.values() for p in paths}
     secondary={f'SOUND/ENGINE/{p.name.upper()}':p.read_bytes() for p in set(sweeteners.values())}
     assert len(primary)==42
+    # The former F1 pair stays playable in earlier imports; 063 alone has three tracks, curve 4 and an empty bin.
+    primary.update((f'SOUND/ENGINE/{n}',files[n.casefold()].read_bytes()) for n in ('CAR_047-ENGINE.TMX','CAR_063-EXHAUST.TMX'))
     shift_resources={f'SOUND/SHIFTING/{p.name.upper()}':p.read_bytes() for p in set(shifts.values())}
     resources=primary|secondary|shift_resources
     counts=set();gin_rates=set();snr_rates=set();curves=set();empty=False
@@ -1065,6 +1168,10 @@ def private(*, upgrade_only=False):
         folder=Path(work).resolve()
         gain_oracle(folder,(source/'nfs.exe').read_bytes(),primary)
         pins={};manifest=[];v8=[];legacy=[];control=[]
+        with mock.patch.dict(ps.MCLARENF1_NG,FORMER_MCLARENF1_NG):
+            selected=ps.resource_paths(attributes,'MCLARENF1',(p.relative_to(source).as_posix() for p in (source/'SOUND').rglob('*')))
+            former=ps.build(attributes,'MCLARENF1',{p:(source/p).read_bytes() for p in selected})
+        former_paths=[files['car_047-engine.tmx'],files['car_063-exhaust.tmx']]
         for car,paths in expected.items():
             layer_paths=[f'SOUND/ENGINE/{p.name.upper()}' for p in paths]
             bank=f'SOUND/ENGINE/{sweeteners[car].name.upper()}'
@@ -1099,6 +1206,13 @@ def private(*, upgrade_only=False):
                 stripped_path=folder/'veyron-no-shift.bin';stripped_path.write_bytes(stripped)
                 stripped_row=manifest[-1].replace(str(path),str(stripped_path))
                 veyron_pin=hashlib.sha256(package).hexdigest()
+            if car=='MCLARENF1':  # every F1 package released so far holds the former pair
+                paths,package=former_paths,former
+                layer_paths=[f'SOUND/ENGINE/{p.name.upper()}' for p in paths]
+                identities=' '.join(hashlib.sha256(p.read_bytes()).hexdigest() for p in paths)
+                swtn=hashlib.sha256(files['swtn_car_032.abk'].read_bytes()).hexdigest()
+                path=folder/'former.bin';path.write_bytes(former)
+                former_row=f'{car.lower()} {path} 9 {identities} {swtn} {shift}\n'
             path=folder/(car+'-v8.bin')
             path.write_bytes(without_shift(package,version=8))
             v8.append(f'{car.lower()} {path} 8 {identities} {swtn} -\n')
@@ -1113,13 +1227,14 @@ def private(*, upgrade_only=False):
             pins[car.lower()]=hashlib.sha256(package).hexdigest()
             control.append(f'{car.lower()} {path} 5 {identities} - -\n')
         (folder/'stock.txt').write_text(''.join(manifest));(folder/'control.txt').write_text(''.join(control))
+        (folder/'former.txt').write_text(''.join(former_row if row.startswith('mclarenf1 ') else row for row in manifest))
         (folder/'v5.txt').write_text(''.join(legacy))
         (folder/'v8.txt').write_text(''.join(v8))
         (folder/'control_pins.json').write_text(json.dumps(pins))
-        for name,count in (('stock.txt',31),('v8.txt',31),('v5.txt',0)):
+        for name,count in (('stock.txt',31),('former.txt',31),('v8.txt',31),('v5.txt',0)):
             output=live(folder,folder/name,stock=True)
             assert f'stock SWTN selections: {count}/31' in output
-            if name=='stock.txt':
+            if name in ('stock.txt','former.txt'):
                 assert 'stock shift selections: 29/29; donor fallbacks: 2/2' in output
                 assert 'Veyron stock upshift: slot 2, 32000 Hz' in output
             else:
@@ -1154,6 +1269,9 @@ def private(*, upgrade_only=False):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--f1-comparison']:
+        f1_comparison(ROOT.parent/'.runs/mw_audit/final/morning/f1_sound')
+        sys.exit(0)
     result=unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(Boundaries))
     if not result.wasSuccessful(): sys.exit(1)
     sys.exit(0 if private(upgrade_only=sys.argv[1:] == ['--upgrade-only']) else 3)

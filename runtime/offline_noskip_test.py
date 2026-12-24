@@ -3,10 +3,12 @@
 Proof: production 0 failures / 10 scenarios, old runner fails both missing-input cases.
 Permissive default fails 1 case; disabling strict or allowing every required
 skip fails 2; hiding skip reasons fails 3.
+Timeout cases compare invocation order, attempt counts and final results against broken controls.
 No real feature tests, assets, game, GPU or sockets are invoked by this fixture.
 """
 from pathlib import Path
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -64,8 +66,94 @@ def exercise(script):
             failures+=not ok
         return failures
 
+
+def timeout_case(script, case):
+    with tempfile.TemporaryDirectory(prefix='offline-timeout-') as tmp:
+        root = Path(tmp)
+        rt = root / 'runtime'
+        rt.mkdir()
+        (root / 'tools').mkdir()
+        (root / 'tools/gen_tables.py').touch()
+        (rt / 'env.sh').write_text('nfs_need_py() { :; }\n')
+        (rt / 'owner_hold.sh').touch()
+        (rt / 'offline_serial.txt').write_text('last_test\n')
+        runner = rt / 'offline_tests.sh'
+        runner.write_text(script)
+        size = {'four': 4, 'three': 3}.get(case, 1)
+        tests = [f't{i}_test' for i in range(size)]
+        for name in tests + ['last_test']:
+            (rt / (name + '.py')).write_text("""from pathlib import Path
+import os, time
+name = Path(__file__).stem
+case = os.environ['CASE']
+attempt = 1 + len(list(Path('.').glob(name + '.attempt-*')))
+Path(f'{name}.attempt-{attempt}').touch()
+def record(event):
+    with open('events', 'a') as f:
+        print(name, attempt, event, file=f)
+record('start')
+if name != 'last_test' and (attempt == 1 or case == 'twice'):
+    if case == 'watchdog':
+        time.sleep(20)
+    print('subprocess.TimeoutExpired: fixture timed out after 240 seconds')
+    if case == 'assertion':
+        print('AssertionError')
+    raise SystemExit(1)
+record('end')
+""")
+        env = dict(os.environ, TOOLS_PY=sys.executable, NFS_RUNS=tmp, OT_DIR=tmp, OT_TIMES='',
+                   OFFLINE_JOBS='3', OFFLINE_TIMES='-', OFFLINE_TEST_LIMIT='5' if case == 'watchdog' else '30',
+                   OFFLINE_FAIL_LOGS=str(root / 'logs'), TMPDIR=tmp, CASE=case)
+        for key in ('OFFLINE_TESTS_PLAN', 'OFFLINE_SERIAL_TESTS', 'OFFLINE_REQUIRED_TESTS', 'OT_BATCH_DIR'):
+            env.pop(key, None)
+        args = ['--one', tests[0]] if case == 'direct' else tests + ['last_test']
+        run = subprocess.run(['sh', str(runner), *args], cwd=root, env=env, text=True,
+                             capture_output=True, timeout=45)
+        events = (root / 'events').read_text().splitlines()
+        if case == 'direct':
+            verdict = (root / 't0_test.result').read_text().strip()
+            ok = run.returncode == 0 and verdict == 'PASS'
+        else:
+            fail = case in ('four', 'assertion', 'twice')
+            verdict = run.stdout.splitlines()[-1]
+            ok = run.returncode == int(fail) and verdict.startswith('OFFLINE FAIL:' if fail else 'OFFLINE PASS (')
+        retry = case not in ('four', 'assertion')
+        tail = []
+        if retry:
+            for name in tests:
+                tail.append(name + ' 2 start')
+                if case != 'twice':
+                    tail.append(name + ' 2 end')
+        first = sorted(name + ' 1 start' for name in tests)
+        if sorted(events[:size]) != first:
+            return False
+        if case != 'direct':
+            tail = ['last_test 1 start', 'last_test 1 end'] + tail
+        result = 'TIMEOUT' if case == 'twice' else 'PASS'
+        pairs = re.findall(r'^(\w+) +TIMEOUT \d+s, alone: ' + result + r' \d+s$', run.stdout, re.M)
+        return ok and events[size:] == tail and pairs == (tests if retry else [])
+
+
+def timeout_controls(script):
+    controls = [
+        ('three', '-le 3', '-le 2'),
+        ('four', '-le 3', '-le 4'),
+        ('watchdog', 'touch "$OT_DIR/$job.expired"', ':'),
+        ('twice', 'then r=FAIL; echo "$r"', 'then r=PASS; echo "$r"'),
+        ('assertion', '{ timeout=0 }', '{ next }'),
+        ('direct', 'exec sh "$self" --one "$n" --alone', 'exit 0'),
+        ('three', 'export OT_BATCH_DIR=$OT_DIR', 'unset OT_BATCH_DIR'),
+        ('three', 'alone: %s', 'retry: %s'),
+    ]
+    for case, old, new in controls:
+        assert timeout_case(script, case), case
+        assert not timeout_case(script.replace(old, new), case), (case, old)
+    print(f'timeout: {len(controls)} checks passed, all broken controls rejected')
+
+
 def main():
     script=(RT/'offline_tests.sh').read_text()
+    timeout_controls(script)
     line='[ "${NFS_TESTS_NOSKIP:-1}" = 1 ]'
     assert script.count(line)==1
     reason='echo "${reason:-SKIP: exit 3 without a reported reason}"'

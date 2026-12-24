@@ -1,7 +1,9 @@
 #!/bin/sh
 # offline_tests.sh [name ...] - every offline test of the port in one command: no game launch, no
-# game slot, no real audio (null/manual sinks only), no rumble device, nothing written outside a scratch dir. Prints one line
-# per test and ends with OFFLINE PASS, OFFLINE FAIL, or OFFLINE BLOCKED when a declared required check skips.
+# game slot, no real audio (null/manual sinks only), no rumble device, nothing written outside a scratch dir.
+# After all lanes finish, retry up to three timed-out tests once each, alone. Four or more get no retries.
+# Print both attempts and one final result row per test for gate and proof readers. End with OFFLINE PASS,
+# OFFLINE FAIL, or OFFLINE BLOCKED when a declared required check skips.
 # The gate runs this after the recompiler build. With names, run only those tests (e.g. `offline_tests.sh x360music_test aa_setting`).
 # Cost: nightly.sh prints NIGHTLY COST with measured offline/publication/live seconds;
 # gates.tsv retains those parts. Full-suite runs take tens of minutes; named runs depend on their selection.
@@ -21,6 +23,7 @@
 #   runtime/autobeam_test.c: traffic dip and street-lamp hold with ignored-signal controls (standalone)
 #   runtime/car_shadow_defer_test.c: waiting contact strips keep the game-order colour, shade no covered sample; game-order and no-stencil controls (standalone)
 #   runtime/car_shadow_pace_test.c: new ray-scene BLAS budget and admission deadlines, with an unpaced control (standalone)
+#   runtime/car_wheel_pose_test.c: ray-traced wheel shadows start at the drawn tyres' contact points; physics-matrix control (standalone)
 #   runtime/paint_flake_test.py: generated resource/upload/paint pixels and missing-volume control
 #   runtime/glass_port_test.py: port glass V = UV0.y on the GPU (two broken controls) and, with console files, V error vs console
 #   runtime/car_normals_port_test.py: port TREAD/TREADR/DOORLINE/DAMAGE0 binding + content, recipe deletion, GPU vs flat normal
@@ -159,7 +162,9 @@ release_critical="maxperf_career_test maxperf_checkout_test padprompts_shop_test
 
 # ---- one test: run_one <name> <dir for its scratch files>; exit 0 pass, 3 skip, else fail
 run_one() {
-    n=$1; d=$2; mkdir -p "$d"
+    n=$1; d=$2
+    [ "${3:-}" != --alone ] || d=$d.alone
+    mkdir -p "$d"
     case "${3:-}" in
         --prepare) exec "$py" -I "runtime/$n.py" --prepare "$d/prepared" ;;
         --prepared)
@@ -170,7 +175,7 @@ run_one() {
             esac ;;
     esac
     case $n in
-    private_daynight_test|private_facade_test|private_road_headlight_test|private_worldreflect_test|private_c1load_test|private_shaders_test|test_car_platform_conversion|test_car_x360_assets)
+    private_daynight_test|private_water_test|private_facade_test|private_road_headlight_test|private_worldreflect_test|private_c1load_test|private_shaders_test|test_car_platform_conversion|test_car_x360_assets)
         # Present only in private trees. Run the same fixtures in nightly and named runs.
         if [ -f runtime/private_suite_inputs.py ]; then
             for f in recomp/$n.py tests/setup/$n.py; do [ -f "$f" ] && break; done
@@ -191,6 +196,11 @@ run_one() {
     car_shadow_pace|car_shadow_pace_test)
         clang $CF -Iruntime runtime/car_shadow_pace_test.c -o "$d/t" && "$d/t" || return 1
         clang $CF -Iruntime -DCAR_PACE_TEST_UNPACED runtime/car_shadow_pace_test.c -o "$d/broken" || return 1
+        "$d/broken"
+        [ $? -eq 1 ] ;;
+    car_wheel_pose|car_wheel_pose_test)
+        clang $CF -Iruntime runtime/car_wheel_pose_test.c -o "$d/t" -lm && "$d/t" || return 1
+        clang $CF -Iruntime -DCAR_WHEEL_POSE_TEST_PHYSICS runtime/car_wheel_pose_test.c -o "$d/broken" -lm || return 1
         "$d/broken"
         [ $? -eq 1 ] ;;
     autobeam_test)
@@ -377,6 +387,7 @@ PYOFF
     host_audio)  # build.sh builds and runs leveltest/limitertest/limiter_guest_test and their broken controls (set -e); then the headless tests
                  sh host/audio/build.sh >"$d/build.txt" 2>&1 || { tail -30 "$d/build.txt"; return 1; }
                  (cd host/audio && NFS_AUDIO=null ./build/dstest) || return 1
+                 (cd host/audio && ./build/dstest fake wake) || return 1
                  (cd host/audio && ./build/ctest) ;;
     host_shaders) # build.sh exits nonzero on any failed step and prints BUILD_SH PASS last; require both
                  sh host/shaders/build.sh >"$d/out.txt" 2>&1; rc=$?; cat "$d/out.txt"
@@ -392,6 +403,7 @@ if [ "$1" = "--one" ]; then      # internal: run one test with a watchdog, log +
     # Both artifact checks perform complete builds with the bundled toolchain.
     case "$n" in test_release_artifact|test_prebuilt_install) LIMIT=${OFFLINE_TEST_LIMIT:-1800} ;; esac
     case "$n" in prebuilt_relink_test) LIMIT=${OFFLINE_TEST_LIMIT:-600} ;; esac
+    case "$n" in test_c1_world|test_c3_crossing|private_addons_stream_test) LIMIT=${OFFLINE_TEST_LIMIT:-900} ;; esac   # near 400 s alone, over 420 s beside other suites
     if [ "$stage" = --prepared ] && [ -f "$OT_DIR/$n.prepare.seconds" ] &&
        [ "$(cat "$OT_DIR/$n.prepare.result" 2>/dev/null)" = PASS ]; then
         # Count both active phases against the same watchdog, excluding the
@@ -399,6 +411,11 @@ if [ "$1" = "--one" ]; then      # internal: run one test with a watchdog, log +
         LIMIT=$(awk -v limit="$LIMIT" '{left=limit-$1; print (left>0 ? left : 0)}' "$OT_DIR/$n.prepare.seconds")
     fi
     log=$OT_DIR/$job.log
+    if [ "$stage" = --alone ]; then
+        first=$(cat "$OT_DIR/$job.seconds")
+        mv "$log" "$OT_DIR/$job.first.log"
+    fi
+    rm -f "$OT_DIR/$job.expired"
     sh runtime/owner_hold.sh "$n"   # never beside the player's game: tests load the GPU and CoreAudio like a game
     s=$(date +%s)
     # Tests and their watchdog never inherit the suite locks (fds 8/9): a test that leaves a child running would pin it.
@@ -413,7 +430,12 @@ if [ "$1" = "--one" ]; then      # internal: run one test with a watchdog, log +
           [ "$n" = gate_skip_test ] && [ "$next" -gt "$bytes" ] || break
           bytes=$next
       done
-      kill "$pid" 2>/dev/null; echo "offline_tests: killed after ${LIMIT}s" >>"$log" ) 8>&- 9>&- </dev/null >/dev/null 2>&1 &
+      # Once the deadline wins, finish recording it even if wait returns immediately.
+      trap '' TERM
+      if kill "$pid" 2>/dev/null; then
+          touch "$OT_DIR/$job.expired"
+          echo "offline_tests: killed after ${LIMIT}s" >>"$log"
+      fi ) 8>&- 9>&- </dev/null >/dev/null 2>&1 &
     wd=$!
     wait "$pid"; rc=$?
     kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null
@@ -433,8 +455,24 @@ if [ "$1" = "--one" ]; then      # internal: run one test with a watchdog, log +
         r=INPUT-MISSING
     fi
     secs=$(( $(date +%s) - s ))
-    [ "$stage" != --prepare ] || echo "$secs" >"$OT_DIR/$job.seconds"
+    # Ignore earlier, handled timeouts when a later assertion or other error failed the test.
+    if [ -f "$OT_DIR/$job.expired" ] ||
+       { [ "$stage" = --prepared ] && [ "$(cat "$OT_DIR/$n.prepare.result")" = TIMEOUT ]; } ||
+       { [ "$r" = FAIL ] && awk '
+           /^subprocess\.TimeoutExpired:/ { timeout=1; next }
+           /^[[:alnum:]_.]*(Error|Exception|Exit|Interrupt)(:|$)|^(FAIL|ERROR)(:| )|^Traceback / { timeout=0 }
+           END { exit !timeout }' "$log"; }; then
+        r=TIMEOUT
+    fi
+    echo "$secs" >"$OT_DIR/$job.seconds"
     echo "$r" >"$OT_DIR/$job.result"
+    if [ "$stage" = --alone ]; then
+        printf '%-34s TIMEOUT %ss, alone: %s %ss\n' "$job" "$first" "$r" "$secs"
+        if [ "$r" = TIMEOUT ]; then r=FAIL; echo "$r" >"$OT_DIR/$job.result"; fi
+    elif [ "$r" = TIMEOUT ] && [ "${OT_BATCH_DIR:-}" != "$OT_DIR" ]; then
+        # Direct --one has no parent scheduler and is already alone.
+        exec sh "$self" --one "$n" --alone
+    fi
     printf '%-34s %s %ss\n' "$job" "$r" "$secs"
     # Per-test seconds persist (append-only) so slow tests are found from data, not from one printed run.
     [ -z "${OT_TIMES:-}" ] || printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${OFFLINE_TIER:-fast}" "$job" "$secs" "$r" "${OFFLINE_JOBS:-12}" >>"$OT_TIMES" 2>/dev/null
@@ -456,7 +494,7 @@ fi
 # diagnostic driver and refs-tolerance undo comparison, including a skipped-undo seed.
 pyfiles() { for f in runtime/*_test.py recomp/*_test.py tools_snapshot/test_*.py tools_snapshot/worldmerge/test_*.py tools/publish/test_*.py tests/setup/test_*.py runtime/defaults_check.py; do [ -f "$f" ] && echo "$f"; done; }
 pylist() { pyfiles | sed 's|.*/||; s|\.py$||'; }
-standalone="cliprec note_len autobeam_test car_shadow_defer car_shadow_pace aa_setting settings_live feedback padfx padlink ws2_policy settings_look heap rumble framecap looppace pacewait framelate jdlz x360abk lampbatch soft_smoke_half msaa_resolve dsound_dup wfx_cb host_audio"
+standalone="cliprec note_len autobeam_test car_shadow_defer car_shadow_pace car_wheel_pose aa_setting settings_live feedback padfx padlink ws2_policy settings_look heap rumble framecap looppace pacewait framelate jdlz x360abk lampbatch soft_smoke_half msaa_resolve dsound_dup wfx_cb host_audio"
 # Timing-sensitive tests: audio requires zero wall-clock underruns; short-deadline public tests are here,
 # private tool tests in runtime/offline_serial.txt (absent in public trees).
 deadline_tests="run_guarded_parked_test diag_capture_test live_encode_test host_audio pub_update_flow_test pacewait test_backend report_lock_test report_shot_test windows_sync_test replay_capture_test livestream_test stream_live_test $(awk 'NF == 1 && $1 !~ /^#/ {print $1}' runtime/offline_serial.txt 2>/dev/null | tr '\n' ' ')"
@@ -552,6 +590,7 @@ fi
 # Per-test seconds of whole-suite runs: date, tier, test, seconds, result, jobs (OFFLINE_TIMES=- turns it off).
 OT_TIMES=${OFFLINE_TIMES-${NFS_RUNS:-$NFS_PARENT/.runs}/offline_times.tsv}; [ "$OT_TIMES" != - ] || OT_TIMES=; [ $# -eq 0 ] || OT_TIMES=; export OT_TIMES
 OT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/offline.XXXXXX"); export OT_DIR
+export OT_BATCH_DIR=$OT_DIR
 mkdir -p "$OT_DIR/work"
 # Sandboxed checks use the development asset paths, with a separate profile root
 # for table generation and any offline checks that call the runtime resolver.
@@ -613,6 +652,18 @@ for n in $selected_serial; do
     case " $prepare " in *" $n.prepare "*) lane sh "$self" --one "$n" --prepared ;; *) lane sh "$self" --one "$n" ;; esac
 done
 [ -z "$heavy" ] || lane sh "$self" --one "$heavy"
+# All tests have finished. Count first so a fourth timeout prevents all retries.
+timeouts=; count=0
+for n in $par $selected_serial $heavy; do
+    if [ -f "$OT_DIR/$n.result" ] && read -r result <"$OT_DIR/$n.result" && [ "$result" = TIMEOUT ]; then
+        timeouts="$timeouts $n"; count=$((count + 1))
+    fi
+done
+if [ "$count" -le 3 ]; then
+    for n in $timeouts; do lane sh "$self" --one "$n" --alone; done
+else
+    echo "offline_tests: $count timeouts, no reruns:$timeouts"
+fi
 trap - TERM INT HUP
 # END offline lane stop
 

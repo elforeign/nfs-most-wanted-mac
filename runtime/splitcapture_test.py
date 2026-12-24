@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+"""Per-source captures: actual splitworld/splitcapture and translated retail cameras/culling.
+ASan/UBSan: 6,406 positive checks / 0 failures; 27/27 deliberate mutants rejected.
+Restart controls: stale capture 4, stale post 1, single-player touched 2 failures.
+Restart additionally preserves a 16 MiB single-player guest snapshot + CPU against its original finalizer.
+Required mutants: reused-P1-camera 57, P1-wetness 19, shared-cube 10, P1-basis 98, stale-face 423 failures.
+Other mutants: stale-face-camera 1051, stale-face-frustum 198, stale-culling 276,
+P1-water-history 1, P1-player-fallback 10, local-player-order 50,
+water-uninitialized 2, PC-dimensions 1, cube-sky-layer 99, cube-sky-strength 97, P1-weather-strength 155,
+player-replacement 2, stale-water-history 1, viewport-depth-range 25, diag-unthrottled 3,
+road-inactive/road-target-inactive 116 each, diag-shared-owner 2 failures.
+Three 16 MiB single-player snapshots (50,331,648 bytes) + CPU match the prior unaliased paths exactly.
+Math/D3D/Camera::SetCameraMatrix are recording sinks; no game, GPU or Unicorn.
+Diagnostics off: zero clock/draw-counter calls. Diagnostics on: two independent once-per-second records,
+actual sampled receiver banks/stages, same-second suppression and restoration of the off path.
+Single-player reference cameras execute the unaliased retail code with selected input pointers.
+New probe control: full-output probe height fails 126 checks (positive 6,406/0).
+GPU resource persistence companion: CODEX_GPU_CHECK=1 or the GPU test sandbox.
 """
 from pathlib import Path
 import os
@@ -568,7 +568,7 @@ def main():
             str(ROOT/'runtime/splitcapture_test.m'),'-framework','Metal','-framework','Foundation','-o',str(gpu)],capture_output=True,text=True)
         if result.returncode:raise RuntimeError(result.stderr[-4000:])
         print('PASS offline Objective-C compile: production surface_target GPU companion')
-        if os.environ.get('CODEX_GPU_CHECK')=='1':
+        if os.environ.get('CODEX_GPU_CHECK') == '1' or os.environ.get('NFS_GPU_SANDBOX') == '1':
             for mode,expected in [('',0),('shared',1),('stale',1)]:
                 result=subprocess.run([str(gpu)]+([mode] if mode else []),capture_output=True,text=True)
                 print(result.stdout[-1000:],end='')

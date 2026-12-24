@@ -24,9 +24,19 @@
 #pragma once
 #include <stdint.h>
 
-// The F10 tabs, in order. Picture / World / Cars & cutscenes / Mirror replace the old flat Graphics list.
+// F10 navigation order.
+#include "game_select.h"
+#if NFS_GAME == NFS_GAME_MW
+enum { SET_PICTURE, SET_DISPLAY, SET_AUDIO, SET_CONTROLS, SET_GAMEPLAY, SET_EFFECTS, SET_LIGHTING, SET_WORLD, SET_CARS, SET_MIRROR, SET_RAYS,
+       SET_CAPTURE, SET_TESTING, SET_DIAGNOSTICS, SET_NCATEGORIES };
+#else
 enum { SET_PICTURE, SET_WORLD, SET_CARS, SET_MIRROR, SET_DISPLAY, SET_AUDIO, SET_CONTROLS, SET_GAMEPLAY, SET_DIAGNOSTICS,
        SET_NCATEGORIES };
+// Shared definitions keep their original private-game tabs.
+#define SET_TESTING SET_DISPLAY
+#define SET_EFFECTS SET_DISPLAY
+#define SET_LIGHTING SET_WORLD
+#endif
 typedef enum {
     SET_TOGGLE,      // Off / On (choices may rename them, e.g. {"PC", "X360"})
     SET_CHOICE,      // one of choices[0..nchoices-1]

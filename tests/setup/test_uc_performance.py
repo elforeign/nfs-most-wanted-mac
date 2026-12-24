@@ -387,7 +387,8 @@ def main(donor_only=False, linear_control=False, brake_control=False):
                 if matched:
                     production.append(car)
                 if car in siblings:
-                    assert actual == car_performance.sibling_record(donor_bytes, car, donor)
+                    wheels = uc_attrib.wheel_fit(source_bytes, donor_bytes, car, donor, box_lift=0)
+                    assert actual == car_performance.sibling_record(donor_bytes, car, donor, wheels=wheels)
                     assert production_record.version == 3 and not production_record.torque_count
                     overridden.append(car)
                 else:

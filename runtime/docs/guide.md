@@ -9,7 +9,7 @@ installed the game, choose **Manage installed extras…** on the welcome screen.
 Choose a **Later-game source**, tick the cars you want, click **Retry check**,
 then **Import selected extras**.
 
-In **F10 > Cars & cutscenes**, turn on **Cars from later games**, then quit and
+In **F10 > Gameplay**, turn on **Cars from later games**, then quit and
 reopen the game. Look for the cars in Quick Race car selection and the Career
 car lot. Each uses the price and Blacklist unlock requirement of the Most
 Wanted car it’s based on.
@@ -30,11 +30,13 @@ Change the button that opens F10 in **Controls**.
 
 ## Move around F10
 
-- D-pad or left stick: choose a row with up/down; change its value with left/right.
-- Cross / A selects. L1/R1 or LB/RB changes tabs. Triangle / Y restores a row's default.
-- Circle / B closes F10. Options / Start still opens the game's own pause menu.
+Everyday includes Picture, Display, Audio, Controls and Gameplay. Advanced graphics includes Effects, Lighting, World, Cars, Mirror and Rays. Capture, Testing tools and Help have their own tabs. Select a status row to read its value below the list.
 
-In this guide, up/down scrolls and the shoulder buttons turn pages. Circle / B returns to Help; F10 closes the menu.
+- D-pad or left stick: choose a row with up/down; change its value with left/right.
+- Cross / A selects. L1/R1 or LB/RB changes tabs. Circle / Y restores a row's default.
+- Triangle / B closes F10. Options / Start still opens the game's own pause menu.
+
+In this guide, up/down scrolls and the shoulder buttons turn pages. Triangle / B returns to Help. F10 closes the menu.
 
 Keyboard: arrows move, Enter selects, Tab changes tabs and Backspace restores a default. In the guide, use PgUp/PgDn, Home/End or the mouse wheel. Esc goes back.
 
@@ -49,9 +51,9 @@ Open **Picture > Look preset** and choose one of four looks:
 
 ## Finish changing a look
 
-After selecting a retail look, use **Display & performance > Restart game** if rows are awaiting a restart. Save your career first; restarting loses unsaved race progress.
+If a change needs a restart, select **Restart game** below the changed row and confirm within four seconds. Save first. Restarting loses unsaved race progress.
 
-The retail looks set **Colour filter to 100%** and **World lighting to Original**. Port uses a 0% filter and Neutral lighting. The PC and Xbox 360 grades are different.
+The retail looks set **Original colour filter to 100%** and **World lighting to Original**. Port uses a 0% filter and Neutral lighting. The PC and Xbox 360 grades are different.
 
 Both retail looks set **HDR output**, **Contact shadows** and **Soft smoke** to Off. Choose **Port (recommended)** to restore contact shadows and soft smoke. You can change **HDR output** in Picture. Restart to apply HDR changes.
 
@@ -65,26 +67,40 @@ These are looks, not exact console reproductions. Keep your preferred screen res
 
 - **Look preset** changes the overall look. **Anti-aliasing** smooths edges: Off, 2x, 4x or 8x, as supported by your Mac.
 - **Brightness** adjusts the whole picture, including the HUD, from 0–100%. **HDR output** defaults to Auto: it decides at launch whether the display reports HDR support, using SDR otherwise. Restart to re-check after changing displays or display settings. Off forces SDR; On requests HDR with SDR fallback. Changes need a restart; **HDR status** explains the current output.
-- **Headlamp glass** defaults to Clear for transparent covers over the reflectors. Retail keeps the original lamp shading and is used by both retail looks. Native PC glass stays unchanged.
+- **Original colour filter** blends from natural colours at 0% to the game's full grade at 100%. **Speed blur** offers Off, X360 or Strong.
+- **Detail distance** offers PC, Far (2x) or Max (4x). **HD textures** and **Xbox 360 menu art** choose PC or installed X360 textures and need a restart.
+
+## Effects
+
+- **Variable refresh pacing** needs Native full screen and a compatible display.
+- **120 Hz simulation** is an experimental option for smoother, more responsive driving. It starts Off. Turn it On and choose **Restart game** to apply it.
 - **Post-processing** selects X360 effects or the PC treatment. **Tone curve** changes the brightness curve; **Tone curve glow** changes its spread.
 - **Bloom strength** runs from 0–200%; 100% is the normal strength. **Bloom style** changes the glare's shape, and **Highlights** chooses soft Roll off or flat-white Clip. These last two affect X360 post-processing.
-- **Colour filter** blends from natural colours at 0% to the game's full grade at 100%. **Banding > Smooth** softens steps in sky gradients. **Speed blur** offers Off, X360 or Strong.
+- **Smooth sky gradients > Smooth** softens steps in sky gradients.
+
+## Lighting
+
+- **World lighting** chooses Neutral daylight or Original lighting. **Time-of-day colours** selects PC or X360 scene lighting; **Scenery lights** adds the matching console lamps.
+- **Tunnel shadows** either fade as in the PC game or stay visible with Keep. **Sun shadow coverage** changes how sun shadows cover the scene; shadow quality is in the game's Video options.
 
 ## World
 
-- **World lighting** chooses Neutral daylight or Original lighting. **Lighting data** selects PC or X360 scene lighting; **Scenery lights** adds the matching console lamps.
-- **Tunnel shadows** either fade as in the PC game or stay visible with Keep. **Shadow fit** changes how sun shadows cover the scene; shadow quality is in the game's Video options.
 - **Grass**, **Tree shading**, **Water**, **Building glass**, and **Wall and kerb depth** choose PC or X360 surface detail and lighting. **Particles** offers Retail, Physical, PC and X360.
 - **Road reflection** changes wet-road sharpness. **Rain ripples** adds rings to wet roads; **Raindrops on the lens** chooses console drops or PC drops, including their original placement before post-processing.
-- **Detail distance** offers PC, Far (2x) or Max (4x). **World streaming > Ahead** loads scenery earlier. **HD textures** and **UI textures** choose PC or installed X360 textures and need a restart.
+- **Load scenery ahead > Ahead** loads scenery earlier.
 - **Smooth cut-out edges** softens fence, leaf and grass cut-outs. It is Off by default and requires **Picture > Anti-aliasing** at **2x or higher**; it has no effect with anti-aliasing Off.
 
-## Cars & cutscenes
+## Cars
 
+- **Headlamp glass** defaults to Clear for transparent covers over the reflectors. Retail keeps the original lamp shading and is used by both retail looks. Native PC glass stays unchanged.
 - **Car paint** selects the PC highlight or the console's sun-coloured highlight. **Car glass** changes window opacity and reflections.
 - **Tyre and badge detail** adds surface relief; **Paint flake** adds close-up sparkle. Their X360 choices need X360 Car paint too.
 - **Car reflections > Sharp** adds finer reflected detail and uses more memory; Standard keeps the original. Changes apply while playing, with a brief pause to rebuild the picture.
-- **Police light glow** adds glow around police lights. **Arrest scenes** chooses PC or installed X360 scenes and needs a restart.
+- **Arrest scenes** chooses PC or installed X360 scenes and needs a restart.
+
+## Rays
+
+Choose ray-traced shadows and wet roads here. Experimental options include bounce light and path tracing.
 
 ## Mirror
 
@@ -94,15 +110,16 @@ These are looks, not exact console reproductions. Keep your preferred screen res
 - **Mirror view** offers natural views from 45 to 90 degrees, or the PC's wide, squeezed view.
 - **Mirror fog** adds distant haze. **Mirror anti-aliasing** smooths edges using the main view's anti-aliasing setting.
 
-## Display & performance
+## Display
 
 - **Window mode** switches between Full screen and a resizable Window.
 - **Full screen** chooses Borderless (default, recommended), Native, or Auto (Native on the Mac screen, Borderless on a TV or other display). Changes apply while playing; for Native, also set **Window mode > Full screen**. Native uses its own macOS Space so Game Mode can engage; macOS controls whether it does. **Known issue with Native:** on some Macs, macOS can drop the graphics chip to its slowest speed during long, busy scenes (big pursuits) and not raise it again, so the frame rate falls to about a third until you leave Native. If that happens, switch to Borderless.
-- **Frame rate limit** offers Off, 120, 60 or 40. Display refresh affects the result: 40 on a 60 Hz screen gives 30 fps. **Variable refresh pacing** asks compatible displays for adaptive pacing.
-- **120 Hz simulation** is an experimental option for smoother, more responsive driving. It starts Off. Turn it On and choose **Restart game** to apply it.
-- **Performance overlay** shows Compact numbers or Full details and a timing graph while you drive.
+- **Frame rate limit** offers Off, 120, 60 or 40. Display refresh affects the result: 40 on a 60 Hz screen gives 30 fps.
 - **Quit game** and **Restart game** need a second press within four seconds. Settings are saved; race progress since your last save is lost.
-- **Online** holds update actions and **Discord status**. Discord status is off by default and needs Discord running on this Mac.
+
+## Capture
+
+- **Keep the last 30 seconds** arms replay. Choose **Save last 30 s** to save a clip. Keyboard and controller shortcuts are in the same tab.
 - **Video clip** starts recording the game picture and its sound; select it again to stop and wait for **Clip saved**. Clips go to Movies/NFSMW (**Show clips in Finder** opens it); **Clip resolution** picks 1080p, 1440p or 4K. Recording always starts Off and works with HDR on; the F10 panel is not recorded.
 - **Live streaming** lets you enter a YouTube stream key. **Remember on this Mac** is checked by default and keeps the key in this game's save folder across quits and updates. Uncheck it before saving to keep the key until quit and clear any remembered key. Choose **Go live** to start streaming. **Stop live** ends the broadcast, and **Forget stream key** also removes the key.
 
@@ -116,12 +133,12 @@ These are looks, not exact console reproductions. Keep your preferred screen res
 
 ## Controls
 
-- **Controller: open this menu** chooses the F10 button.
+- **Button that opens this menu** chooses the F10 button.
 - **Button layout** selects PlayStation or Xbox. **Button prompts** chooses Automatic, Console glyphs or PC keycaps; restart after changing prompts.
 - For PlayStation trigger pedals, bind Accelerate to R2 and Brake to L2 in the game’s **Options > Controls**. Choose Control type 1 to use your saved bindings.
-- **Controllers > 2 (split-screen)** enables the two-controller option after a restart. Split Screen is in Quick Race; this feature is in development.
+- **Split-screen (second controller) > 2 (split-screen)** enables the two-controller option after a restart. Split Screen is in Quick Race; this feature is in development.
 - **Rumble** also needs the game's own Rumble option on. Cobbles and prop-hit settings add road texture and impact-based feedback. DualSense adaptive triggers, lightbar, trigger road loading and player indicator LEDs are built in and On by default on supported controllers.
-- **Control type** offers X360 driving layouts; Type 1 keeps your bindings and Types 6–10 steer with the D-pad. **Steering dead zone**, **Steering response** and **Speed-reactive chase camera** change stick feel and camera movement.
+- **Control type** offers X360 driving layouts; Type 1 keeps your bindings and Types 6–10 steer with the D-pad. **Steering dead zone** and **Steering response** change stick feel. Find **Speed-reactive chase camera** in Gameplay.
 
 ## Driving layouts
 
@@ -146,26 +163,31 @@ You can also use your Mac keyboard. Follow the displayed buttons: text entry use
 ## Gameplay
 
 - **Markers per Rival** chooses 1–6 reward cards after a Blacklist win; the original game allows 2. **Heat Level > Game** follows the career, or choose a fixed level from 1–6.
-- **No Catch-up > On** stops rivals speeding up just because they are behind. Off keeps the original rubber banding.
+- **Disable rival catch-up > On** stops rivals speeding up just because they are behind. Off keeps the original rubber banding.
 - **Black Edition Content** enables its bonus content. **Starting Bonus ($10,000)** pays once when you choose a career's first car. The skip options skip the career prologue or startup movies.
 - **LAN play (beta)** needs a restart and Macs on the same network. **Language**, when shown, selects installed text languages; Auto follows your Mac where possible. Speech stays as installed.
 - **Unlock All** and **Open Map** affect your save or career progression. Back up your career before experimenting; turning an option off does not undo everything you bought or did.
 
 ## Help
 
-- **Guide** opens this document. **Last second** and **Audio output** show recent performance and sound information.
+- **Online** holds update actions and **Discord status**. Discord status is off by default and needs Discord running on this Mac.
+- **Guide** opens this document. See **Testing tools > Last second** for performance and **Audio > Playing now** for sound output.
 - Under **Report a problem**, choose **What's wrong** and add an optional **Note** describing what happened.
-- **Save report** collects a screenshot, recent performance, logs and settings. **Show reports in Finder** opens the saved folder.
+- **Save report** collects a screenshot, recent performance, logs and settings. **Testing tools > Show reports in Finder** opens the saved folder.
 - In public builds, **Send to GitHub** reviews saved text before an explicit public post or **Copy text & open GitHub**. **Post on Discord** reviews its shorter text before copying it for you to paste. Cancel is selected initially; screenshots start Off.
+
+## Testing tools
+
+- **Performance overlay** shows Compact numbers or Full details and a timing graph while you drive.
 - **Show logs in Finder** opens the current logs. **Full diagnostic logging** collects extra detail from the next launch; turn it off after reproducing the problem.
 
 ## Update the game
 
-Open **Display & performance > Online > Check for updates**. It checks GitHub when you press it.
+Open **Help > Online > Check for updates**. It checks GitHub when you press it.
 
 When an update is available, select **Update now**. It downloads and prepares the update for the next launch. Follow the status, then quit and reopen the game when it is ready.
 
-**Cancel update** stops a download, preparation or ready update before the next launch. **Retry update** starts again after a failure or cancellation. **Open log** shows details if something goes wrong.
+**Cancel update** stops a download, preparation or ready update before the next launch. **Retry update** starts again after a failure or cancellation. **Testing tools > Open log** shows details if something goes wrong.
 
 Update now needs the original PC and any selected Xbox 360 sources remembered by Setup to remain available. If they have moved, run the latest Setup again and select them. Players on 4.2.0 use its browser link to download the new Setup, quit the game and run Setup manually; 4.2.0 does not download or prepare updates itself. Careers and settings are kept.
 
@@ -184,7 +206,7 @@ If the optional GitHub CLI is installed and already signed in, **Check GitHub ac
 
 Screenshot sharing starts **Off**. **Review saved game frame** previews the frame saved with the report, never the desktop. Its saved age is shown; the capture may already have been up to 600 seconds old when saved. Missing or stale saved frames are unavailable. Review the visible pixels for player/profile names, join codes, secrets and personal paths; exclude any frame containing them. There is no automatic pixel redaction. Only after viewing the frozen frame can you select **Include reviewed frame**. That selection keeps those exact pixels and re-encodes them without source metadata as **reviewed-frame.png**. This submission route supports text only: open the issue in your browser and attach that reviewed file manually. A frame preparation failure offers an attachment-only retry; it does not create another issue.
 
-Use **Show reports in Finder** to find attachments. Prefer **reviewed-frame.png** for the selected screenshot. Review the text, screenshots and logs for personal details before posting. Include your Mac model, macOS and game versions, what you did, what you expected and what happened. Please do not attach game files.
+Use **Testing tools > Show reports in Finder** to find attachments. Prefer **reviewed-frame.png** for the selected screenshot. Review the text, screenshots and logs for personal details before posting. Include your Mac model, macOS and game versions, what you did, what you expected and what happened. Please do not attach game files.
 
 You can also open Discord or GitHub yourself:
 
@@ -216,7 +238,7 @@ Try **Fn+F10** on a Mac keyboard, or click a PlayStation controller's touchpad. 
 
 ## FAQ: Why is PC retail so bright or yellow?
 
-It uses the PC game's original colour treatment at full strength. Choose **Port (recommended)** for a clearer look, or lower **Colour filter** to taste. That edit becomes My picks.
+It uses the PC game's original colour treatment at full strength. Choose **Port (recommended)** for a clearer look, or lower **Original colour filter** to taste. That edit becomes My picks.
 
 ## FAQ: Why are some Xbox 360 settings missing?
 
@@ -243,8 +265,8 @@ Read the named step and press **Show Log**. Missing or old Apple Command Line To
 
 ## FAQ: Why does the update check have no answer?
 
-It could not reach GitHub. Press it to retry when your connection is working. For a failed update, choose **Open log** and include that log with your report.
+It could not reach GitHub. Press it to retry when your connection is working. For a failed update, choose **Testing tools > Open log** and include that log with your report.
 
 ## FAQ: Why isn't Discord showing my game?
 
-Turn on **Display & performance > Online > Discord status**, and run the Discord app on the same Mac. Switching the setting off clears the status.
+Turn on **Help > Online > Discord status**, and run the Discord app on the same Mac. Switching the setting off clears the status.

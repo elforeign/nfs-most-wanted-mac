@@ -282,7 +282,8 @@ def main(control):
                 sidecars = ps_attrib.sidecars(inputs[game], inputs['mw'], car, donor)
                 data, wheels = sidecars['PERFORMANCE.BIN'], sidecars['WHEELFIT.BIN']
             else:
-                data = uc_attrib.performance(inputs[game], inputs['mw'], car, donor)
+                wheels = uc_attrib.wheel_fit(inputs[game], inputs['mw'], car, donor, box_lift=0)
+                data = uc_attrib.performance(inputs[game], inputs['mw'], car, donor, wheels=wheels)
             record = read_record(lib, work, data, car, donor)
             assert record.version == 3
             added = bars(lib, native, donor, record=record, wheels=wheels)

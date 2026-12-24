@@ -1,5 +1,6 @@
 // Real Metal traversal: both adapters/direct/recorded 0/256 wrong second-frame
 // bits; frozen old instance transform 16/256. First frame: 16 hits, 0/256 wrong.
+// Headlight at 10 m beside a wall: minimum 0.000 with reflection/panorama casters, 1.000 filtered. Wall leakage 0.000.
 #include <time.h>
 #define RT_SCENE_TEST 1
 #include "render_thread.m"
@@ -16,6 +17,7 @@
 int rt_sun_requested(void) { return 0; }
 
 #ifndef RT_SCENE_BOUNCE_FIXTURE
+int postfx_look_variant(const char *s) { return 0; }
 int rt_bounce_enabled(void) { return 0; }
 uint32_t rt_bounce_pack_rgb(const float v[3]) { abort(); }
 uint32_t rt_bounce_texture_average(uint32_t f, unsigned w, unsigned h, const void *data, size_t size) { abort(); }
@@ -49,13 +51,53 @@ static unsigned checks, failures;
 static void identity(float *m) { for (int i=0;i<16;++i) m[i]=i%5==0; }
 static uint32_t platform;
 static float initial_world[16];
-static void constants(float x) {
-    float w[16]; memcpy(w,initial_world,sizeof w); w[12]=x;
-    const float *vp=(const float *)(G+platform+0x80);
+static void upload_world(const float *w, const float *vp) {
     for (int i=0;i<4;++i) for (int j=0;j<4;++j) {
         dev.vsc[j][i]=0;
         for (int k=0;k<4;++k) dev.vsc[j][i]+=w[4*i+k]*vp[4*k+j];
     }
+}
+static void constants(float x) {
+    float w[16]; memcpy(w,initial_world,sizeof w); w[12]=x;
+    upload_world(w,(const float *)(G+platform+0x80));
+}
+
+// Full inverse: 8683.465 mm worst, affine solve: 0.692 mm. Both accepted 864/864.
+static void chase_placements(void) {
+    double worst=0;
+    unsigned dropped=0, total=0;
+    RTSceneView view={0};
+    float w[16], got[16];
+    identity(w);
+    w[0]=w[5]=.8f; w[1]=.6f; w[4]=-.6f;
+    // 1.6 m above the road, pitched down, near .5 m and far 10 km.
+    const float q=10000.f/9999.5f, p=.08f, h=sqrtf(1-p*p);
+    for (int r=500;r<=6000;r+=500) for (int n=0;n<72;++n) {
+        float a=n*.08726646f, c=cosf(a), s=sinf(a);
+        float x=.8f*r, y=.6f*r, z=61.6f;
+        float d=(x*c+y*s)*h-z*p;
+        float vp[16]={-s,2*p*c,q*h*c,h*c, c,2*p*s,q*h*s,h*s,
+                      0,2*h,-q*p,-p, x*s-y*c,-2*((x*c+y*s)*p+z*h),-q*(d+.5f),-d};
+        memcpy(view.vp,vp,sizeof vp);
+        w[12]=x+40*c; w[13]=y+40*s; w[14]=60;
+        upload_world(w,vp);
+        ++total;
+        if (!world_matrix(&view,got)) { ++dropped; continue; }
+        double error=0;
+        for (int j=12;j<15;++j) error+=pow((double)got[j]-w[j],2);
+        worst=fmax(worst,1000*sqrt(error));
+    }
+    printf("RT placement %.3f mm bad_transform=%u/%u\n",worst,dropped,total);
+    CHECK(worst<5 && !dropped);
+    w[3]=.1f; upload_world(w,view.vp);
+    CHECK(!world_matrix(&view,got));
+    w[3]=0; w[10]=0; upload_world(w,view.vp);
+    CHECK(!world_matrix(&view,got));
+    identity(view.vp);
+    w[10]=1; upload_world(w,view.vp);
+    CHECK(world_matrix(&view,got) && got[14]==60);
+    view.vp[10]=0;
+    CHECK(!world_matrix(&view,got));
 }
 static RTSceneElement position={.type=2};
 static RTSceneDraw draw;
@@ -92,6 +134,7 @@ static void setup(void) {
 }
 
 static int off(void) {
+    chase_placements();
     // Invalid draw/command/device arguments must never be inspected when Off.
     for (int i=0;i<1000;++i) { rt_scene_capture(NULL); rt_scene_flush(nil); rt_scene_forget(1); rt_scene_reset(); }
     CHECK(!cache && !packets && !placements && !last_tlas && !last_blas && !timings);
@@ -312,7 +355,15 @@ static int local_shadow_draw(RTWGeneration *world, RTWGeneration *vehicles, BOOL
         "   float2 pair=rt_shadow_lamp_samples(p,lamp,n,rt_shadow_disk(phase,uint2(0)),true,RT_SHADOW_ARGS);"
         "   sum+=pair.x+pair.y;"
         "  }"
-        "  return float4(sum/32,rt_shadow_visible(p,lamp,n,.20f,RT_SHADOW_ARGS),0,1);"
+        // Road ten metres ahead beside a wall, crossed by distant panorama
+        // terrain. The second segment crosses the solid wall itself.
+        "  float2 pool=0; if(i<13){"
+        "   ray r;r.origin=float3(45-.05f*(i-6),0,.6);r.min_distance=.16f;"
+        "   for(int j=0;j<2;++j){float3 d=float3(j,10,-.6);"
+        "    r.direction=normalize(d);r.max_distance=length(d)-.037f;"
+        "    bool beam=rt_shadow_blocker(r,RT_SHADOW_ARGS)>=r.max_distance,street=!rt_shadow_world_blocked(r,RT_SHADOW_ARGS);"
+        "    pool[j]=float(j ? beam || street : beam && street);}}"
+        "  return float4(sum/32,rt_shadow_visible(p,lamp,n,.20f,RT_SHADOW_ARGS),pool);"
         " }"
         " const float x[]={.25,2.25,4.25,8.25,12.25,28.25,28.75};"
         " float3 p=float3(x[i],.25,i==4 ? 0 : -2), lamp=float3(x[i],.25,i==3 ? -1 : 2);"
@@ -396,8 +447,8 @@ static int local_shadow_draw(RTWGeneration *world, RTWGeneration *vehicles, BOOL
     const uint32_t absent[2]={0};
     [e setFragmentBytes:self_control ? absent : fixtures length:sizeof fixtures atIndex:15];
     id<MTLResource> __unsafe_unretained reads[] = {world->children[0],world->children[1],
-        vehicles->children[0],world->catalog->opacity_buffer};
-    [e useResources:reads count:4 usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        world->children[2],vehicles->children[0],world->catalog->opacity_buffer};
+    [e useResources:reads count:5 usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
     if (recorded) replay((RTCmd *)command); else [command commit];
@@ -417,6 +468,10 @@ static int local_shadow_draw(RTWGeneration *world, RTWGeneration *vehicles, BOOL
         CHECK(rgba[0][2]==1.f && rgba[0][3]==.095f && rgba[4][2]==.095f);
     }
     if (layers&1) {
+        float pool=1,leak=0;
+        for(unsigned i=7;i<13;i++){pool=fminf(pool,rgba[i][2]);leak=fmaxf(leak,rgba[i][3]);}
+        printf("BEAM AND LAMP 10m beside wall 5-30cm minimum=%.3f through wall=%.3f\n",pool,leak);
+        CHECK(pool>.5f && leak==0);
         printf("LAMP HOUSING direct transmission=%.3f ungated=%.3f\n",rgba[1][2],rgba[1][3]);
         CHECK(rgba[1][2]==0.f && rgba[1][3]==.5f);
         printf("OWN FIXTURE transmission area=%.3f point=%.3f wall=%.3f\n",rgba[5][2],rgba[6][2],rgba[6][3]);
@@ -495,12 +550,26 @@ static int world_fixture(int recorded, BOOL broken, unsigned local_test) {
         float wall[12]; memcpy(wall,rtw_identity,sizeof wall); wall[9]=40; wall[11]=.3f;
         CHECK(rtw_append_draw(c,batch,unit,caster,(RTWTexture){0},wall,(const uint8_t *)vertices,
             sizeof vertices[0],4,index_span,0,6,0,12,(RTWOpacity){0},NO,NULL,0));
-        RTWPlacement places[3] = {{.section=7},{.section=7,.ordinal=1},{.section=7,.ordinal=2}};
+        const float side[4][3]={{45,0,0},{45,10,0},{45,10,1},{45,0,1}};
+        CHECK(rtw_append_draw(c,batch,unit,caster,(RTWTexture){0},NULL,(const uint8_t *)side,
+            sizeof side[0],4,index_span,0,6,0,0,(RTWOpacity){0},NO,NULL,0));
+        RTWPlacement places[] = {{.section=7},{.section=7,.ordinal=1},{.section=7,.ordinal=2},
+                                 {.section=7,.ordinal=3,.name="PAN_CT_TerrainA_03"},
+                                 {.section=7,.ordinal=4,.name="Panorama_City"},
+                                 {.section=7,.ordinal=5,.name="RFL_TC_Wall_09"}};
+        for (unsigned i=3;i<6;++i) {
+            RTWUnit *proxyUnit=rtw_unit(c,batch,UINT32_MAX);
+            proxyUnit->directional_proxy=rtw_directional_proxy(places[i]);
+            CHECK(rtw_append_draw(c,batch,proxyUnit,caster,(RTWTexture){0},NULL,(const uint8_t *)vertices,
+                sizeof vertices[0],4,index_span,0,6,0,12,(RTWOpacity){0},NO,NULL,0));
+            memcpy(places[i].world,rtw_identity,sizeof places[i].world);
+            places[i].world[9]=44; places[i].world[10]=4.5f; places[i].world[11]=.3f;
+        }
         memcpy(places[0].world,rtw_identity,sizeof places[0].world);
         memcpy(places[2].world,rtw_identity,sizeof places[2].world);
         places[0].world[9]=36; places[2].world[9]=40;
-        const NSUInteger units[] = {1,NSUIntegerMax,1};
-        const RTWSection section = {.section=7,.count=3};
+        const NSUInteger units[] = {1,NSUIntegerMax,1,2,3,4};
+        const RTWSection section = {.section=7,.count=6};
         c->placements=[NSMutableData dataWithBytes:places length:sizeof places];
         c->unit_by_placement=[NSMutableData dataWithBytes:units length:sizeof units];
         c->sections=[NSMutableData dataWithBytes:&section length:sizeof section];

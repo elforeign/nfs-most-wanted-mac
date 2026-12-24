@@ -201,12 +201,16 @@ static NSString *x_cuts_source(NSString *src) {
         withString:@"    }\n    float3 col = c.rgb + (blur - c.rgb) * amt;"];
 }
 
-// At 4K the radial tap count is fixed at 21. Specializing the loop lets Metal
-// fold the positions and weights and schedule the fetches together.
-static NSString *x_vt21_source(NSString *src) {
-    src=[src stringByReplacingOccurrencesOfString:@"int taps = int(k.dofp.w);" withString:@"constexpr int taps = 21;"];
-    src=[src stringByReplacingOccurrencesOfString:@"        for (int j = 1; j <= taps; ++j)"
-        withString:@"        #pragma clang loop unroll(full)\n        for (int j = 1; j <= taps; ++j)"];
+// Specializing the radial loop lets Metal fold the positions and weights.
+static NSString *x_vt_fixed_source(NSString *src, int taps, int legacy) {
+    if (legacy)
+        src=[src stringByReplacingOccurrencesOfString:@"int taps = int(k.dofp.w);"
+            withString:[NSString stringWithFormat:@"constexpr int taps = %d;",taps]];
+    // Retain the reference tap spacing on the new targets. At 18 taps,
+    // retaining the loop also preserves the reference rounding.
+    NSString *loop=legacy?@"        #pragma clang loop unroll(full)\n        for (int j = 1; j <= taps; ++j)"
+        :[NSString stringWithFormat:@"        #pragma clang loop unroll(%s)\n        for (int j = 1; j <= %d; ++j)",taps<=18?"disable":"full",taps];
+    src=[src stringByReplacingOccurrencesOfString:@"        for (int j = 1; j <= taps; ++j)" withString:loop];
     // A single outlier already rejects the entire deband average.
     NSRange begin=[src rangeOfString:@"        float3 s1 = scene.sample(lin, uv + d)"];
     NSRange end=[src rangeOfString:@"    float4 v = patch"];
@@ -217,6 +221,12 @@ static NSString *x_vt21_source(NSString *src) {
         "            if (all(max(abs(s3 - c.rgb), abs(s4 - c.rgb)) < k.rx.z)) c.rgb = (s1 + s2 + s3 + s4) * 0.25;\n"
         "        }\n"
         "    }\n"];
+}
+
+static inline int x_vt_fixed_taps(NSUInteger width, NSUInteger height, NSUInteger samples) {
+    if (width==3840 && height==2160 && (samples==1 || samples==2)) return 21;
+    if (width==3200 && height==1800 && samples==2) return 18;
+    return 0;
 }
 
 // Separate curve library: Off never compiles or appends this source.
@@ -503,37 +513,41 @@ static int x_pipeline_init(void);
 #if NFS_GAME == NFS_GAME_MW
 extern int x360_post_drops_pending(void);
 static id<MTLRenderPipelineState> x_vt_ms(NSUInteger samples);
-static int x_vt_4k_target(id<MTLTexture> target) {
-    return target.width==3840 && target.height==2160 && target.sampleCount==2 &&
-        target.pixelFormat==MTLPixelFormatBGRA8Unorm;
-}
-static int x_vt_4k_enabled(void) {
-    static int reference;
+enum { X_VT_CURRENT, X_VT_REFERENCE, X_VT_ABBA, X_VT_BAAB };
+static int x_vt_mode(void) {
+    static int result;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *mode=diag_on ? getenv("BOOT_DIAG_POST_VT") : NULL;
-        reference=mode && !strcmp(mode,"reference");
+        if (!mode) return;
+        if (!strcmp(mode,"reference")) result=X_VT_REFERENCE;
+        if (!strcmp(mode,"abba")) result=X_VT_ABBA;
+        if (!strcmp(mode,"baab")) result=X_VT_BAAB;
     });
-    return !reference && post_cuts_enabled();
+    return result;
 }
-static id<MTLRenderPipelineState> x_vt_4k_pipeline(void) {
-    static id<MTLRenderPipelineState> pipeline;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *source=x_vt21_source(x_cuts_source([NSString stringWithUTF8String:x360_src]));
+static id<MTLRenderPipelineState> x_vt_fixed_pipeline(int taps, NSUInteger samples, int edr) {
+    static dispatch_once_t once[6];
+    static id<MTLRenderPipelineState> pipelines[6];
+    unsigned slot=(edr ? 3 : 0) + (taps==18 ? 2 : samples==2);
+    dispatch_once(&once[slot], ^{
+        int legacy=slot==1;
+        const char *label=edr?"post_vt_edr":taps==18?"post_vt_18":legacy?"post_vt_4k":"post_vt_4k_1x";
+        NSString *source=x_vt_fixed_source(x_cuts_source([NSString stringWithUTF8String:x360_src]),taps,legacy);
+        if (edr) source=x_edr_source(source);
         NSError *error=nil;
-        id<MTLLibrary> lib=pipeline_library_source(hdrclip_shader(source),"post_vt_4k",&error);
+        id<MTLLibrary> lib=pipeline_library_source(hdrclip_shader(source),label,&error);
         if (lib) {
             MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
             d.vertexFunction=[lib newFunctionWithName:@"vs_full"];
             d.fragmentFunction=[lib newFunctionWithName:@"fs_vt"];
-            d.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
-            d.rasterSampleCount=2;
-            pipeline=pipeline_cached_library(d,lib,"post_vt_4k",&error);
+            d.colorAttachments[0].pixelFormat=edr?MTLPixelFormatRGBA16Float:MTLPixelFormatBGRA8Unorm;
+            d.rasterSampleCount=samples;
+            pipelines[slot]=pipeline_cached_library(d,lib,label,&error);
         }
-        if (!pipeline) fprintf(stderr,"boot: post 4K pipeline: %s\n",error.localizedDescription.UTF8String);
+        if (!pipelines[slot]) fprintf(stderr,"boot: fixed-tap post pipeline: %s\n",error.localizedDescription.UTF8String);
     });
-    return pipeline;
+    return pipelines[slot];
 }
 #endif
 static id<MTLRenderPipelineState> x_contact_smoke_multiply(MTLPixelFormat format);
@@ -1537,25 +1551,48 @@ float render_x360_post_view(uint32_t src, uint32_t dst, uint32_t vignette, const
         vk.depth_bounds[j+2]=(view->depth[j]+view->depth[j+2]-0.5f)/size;
     }
     id<MTLRenderPipelineState> reference=composite;
-    id<MTLTexture> vt_pair_ms=nil,vt_pair_resolved=nil;
+    id<MTLTexture> vt_pair_target=nil,vt_pair_resolved=nil;
     RenderTex *resolve=NULL;
+    const char *vt_label="x360 vt";
 #if NFS_GAME == NFS_GAME_MW
-    if (!view && !x_edr_processing && !lamp && !HDRCLIP_ACTIVE &&
-        x_vt_4k_target(out) && w==out.width && h==out.height && dst==dev.backbuffer &&
-        x_vt_4k_enabled()) {
-        if (taps==21) {
-            id<MTLRenderPipelineState> fixed=x_vt_4k_pipeline();
+    int fixed_taps=x_vt_fixed_taps(out.width,out.height,out.sampleCount);
+    if (fixed_taps && !lamp && !HDRCLIP_ACTIVE &&
+        out.pixelFormat==(x_edr_processing?MTLPixelFormatRGBA16Float:MTLPixelFormatBGRA8Unorm) &&
+        dst==dev.backbuffer &&
+        post_cuts_full_target(view!=NULL,(unsigned)dl,(unsigned)dsl,w,h,(uint32_t)out.width,(uint32_t)out.height)) {
+        int mode=x_vt_mode();
+        int benchmark=mode==X_VT_ABBA || mode==X_VT_BAAB;
+        int paired=diag_on && proof==4 && postfx_look_variant("postvtpair");
+        unsigned window=0;
+        if (benchmark) {
+            float sim=MF32(0x009885D8u);
+            if (sim>=0 && sim<1e7f) window=(unsigned)(sim/10.0f);
+            static unsigned last_window=~0u;
+            if (window!=last_window) {
+                last_window=window;
+                diag_event("renderwins window: frame=%llu index=%u",(unsigned long long)frame_serial,window);
+            }
+        }
+        unsigned phase=window%4;
+        int use_fixed=mode!=X_VT_REFERENCE && (paired || !benchmark ||
+            ((phase==1 || phase==2) ^ (mode==X_VT_BAAB)));
+        if (use_fixed && taps==fixed_taps) {
+            id<MTLRenderPipelineState> fixed=x_vt_fixed_pipeline(fixed_taps,out.sampleCount,x_edr_processing);
             if (fixed) composite=fixed;
         }
-        // The lens pass will read the resolved colour before any more BB draws.
-        if (x360_post_drops_pending() && bb_rt.tex.pixelFormat==out.pixelFormat) resolve=&bb_rt;
-        if (diag_on && proof==4 && composite!=reference && bb_rt.tex.pixelFormat==out.pixelFormat && postfx_look_variant("postvtpair")) {
+        if (benchmark) vt_label=composite==reference?"x360 vt reference":"x360 vt fixed";
+        // Preserve the existing 4K 2× resolve into the lens pass.
+        if (use_fixed && out.width==3840 && out.sampleCount==2 &&
+            x360_post_drops_pending() && bb_rt.tex.pixelFormat==out.pixelFormat) resolve=&bb_rt;
+        if (paired && composite!=reference) {
             vt_pair_resolved=x_rt_format(w,h,0,out.pixelFormat);
-            MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat width:w height:h mipmapped:NO];
-            d.textureType=MTLTextureType2DMultisample;d.sampleCount=out.sampleCount;
-            d.usage=MTLTextureUsageRenderTarget;d.storageMode=MTLStorageModePrivate;
-            vt_pair_ms=vt_pair_resolved?[mtl newTextureWithDescriptor:d]:nil;
-            if (vt_pair_ms) resolve=&bb_rt;
+            vt_pair_target=vt_pair_resolved;
+            if (vt_pair_resolved && out.sampleCount>1) {
+                MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat width:w height:h mipmapped:NO];
+                d.textureType=MTLTextureType2DMultisample;d.sampleCount=out.sampleCount;
+                d.usage=MTLTextureUsageRenderTarget;d.storageMode=MTLStorageModePrivate;
+                vt_pair_target=[mtl newTextureWithDescriptor:d];
+            }
         }
     }
 #endif
@@ -1564,16 +1601,21 @@ float render_x360_post_view(uint32_t src, uint32_t dst, uint32_t vignette, const
 #if NFS_GAME == NFS_GAME_MW
     if (proof == 4 && dst == dev.backbuffer && out == bb_rt.ms &&
         post_cuts_full_target(view != NULL, (unsigned)dl, (unsigned)dsl, w, h, (uint32_t)out.width, (uint32_t)out.height)) {
-        rt_discard_resolved_samples(cmd, out);
+        // HDR has already switched to its separate composition target.
+        rt_discard_resolved_samples(cmd, x_edr_processing ? render_primary_world_attachment() : out);
     }
 #endif
-    for (int arm=vt_pair_ms?0:1;arm<=1;++arm) {
+    for (int arm=vt_pair_target?0:1;arm<=1;++arm) {
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = proof<4?proof_color:out; rp.colorAttachments[0].level = proof<4?0:dl; rp.colorAttachments[0].slice = proof<4?0:dsl;
         rp.colorAttachments[0].loadAction = proof<4 || post_cuts_full_target(view!=NULL,(unsigned)dl,(unsigned)dsl,w,h,(uint32_t)out.width,(uint32_t)out.height)?MTLLoadActionDontCare:MTLLoadActionLoad;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         if (arm==0) {
-            rp.colorAttachments[0].texture=vt_pair_ms;
+            rp.colorAttachments[0].texture=vt_pair_target;
+            if (out.sampleCount>1) {
+                rp.colorAttachments[0].resolveTexture=vt_pair_resolved;
+                rp.colorAttachments[0].storeAction=MTLStoreActionMultisampleResolve;
+            }
         } else if (proof<4&&out.sampleCount>1) {
             rp.colorAttachments[0].resolveTexture=proof_resolved;
             rp.colorAttachments[0].storeAction=MTLStoreActionMultisampleResolve;
@@ -1581,12 +1623,20 @@ float render_x360_post_view(uint32_t src, uint32_t dst, uint32_t vignette, const
             rp.colorAttachments[0].resolveTexture=resolve->tex;
             rp.colorAttachments[0].storeAction=MTLStoreActionStoreAndMultisampleResolve;
         }
-        if (gpt_on) gpt_render_auto(rp, arm==0?"post 4K reference":lamp?"x360 vt+lamp":"x360 vt");
+        if (gpt_on) gpt_render_auto(rp, arm==0?"post VT pair reference":lamp?"x360 vt+lamp":vt_label);
         blackbox_render_host(frame_serial, BB_HOST_TREATMENT);
         id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:rp];
         if (gpt_on) { gpt_name(e); gpt_phase = "after-vt"; }
         if (view) x_destination(e,view->destination);
-        [e setRenderPipelineState:arm==0 ? reference : current];
+#if NFS_GAME == NFS_GAME_MW
+        if (diag_on && x_edr_processing && current!=reference && postfx_look_variant("hdrproof")) {
+            id<MTLRenderCommandEncoder> baseline=rt_render_list_new_compact(), candidate=rt_render_list_new_compact();
+            [baseline setRenderPipelineState:reference];
+            [candidate setRenderPipelineState:current];
+            rt_render_list_choice(baseline,candidate,e);
+        } else
+#endif
+            [e setRenderPipelineState:arm==0 ? reference : current];
         if (HDRCLIP_ACTIVE) hdrclip_bind(e,HC_FINAL);
         [e setFragmentTexture:scene atIndex:0];
         [e setFragmentTexture:tsrc atIndex:1];
@@ -1603,12 +1653,16 @@ float render_x360_post_view(uint32_t src, uint32_t dst, uint32_t vignette, const
         [e endEncoding];
     }
     if (resolve && proof==4) resolve->stale=0;
-    if (vt_pair_ms) {
-        RenderTex held={.ms=vt_pair_ms,.tex=vt_pair_resolved,.stale=1};
-        msaa_resolve(&held);
-        x_post_shot(vt_pair_resolved,"treatment","4k","reference");
-        x_post_shot(resolve->tex,"treatment","4k","current");
-        diag_event("post 4K pair: frame=%llu",(unsigned long long)frame_serial);
+    if (vt_pair_target) {
+        id<MTLTexture> current_shot=out;
+        if (out.sampleCount>1) {
+            msaa_resolve(&bb_rt);
+            current_shot=bb_rt.tex;
+        }
+        const char *size=out.width==3840?"4k":"1800p";
+        x_post_shot(vt_pair_resolved,"treatment",size,"reference");
+        x_post_shot(current_shot,"treatment",size,"current");
+        diag_event("post VT pair: frame=%llu size=%s samples=%lu taps=%d",(unsigned long long)frame_serial,size,(unsigned long)out.sampleCount,taps);
     }
     if(x_edr_processing && proof==4)render_hdr_scene_treated();
     if (HDRCLIP_ACTIVE && proof==4) {
@@ -1897,13 +1951,24 @@ void render_post_lazy_warm(void) {
     id<MTLTexture> target=bb_rt.ms ?: backbuffer_tex;
     MTLPixelFormat format=target.pixelFormat;
     if (pipeline_prewarm_enabled() && !getenv("NFS_NO_RAINWARM") &&
-        (format==MTLPixelFormatBGRA8Unorm || format==MTLPixelFormatRGBA16Float))
+        (format==MTLPixelFormatBGRA8Unorm || format==MTLPixelFormatRGBA16Float)) {
         failed+=!raindrops_prepare(target.sampleCount,format);
-    else
+        // Texture loading selects the authored fallback after device setup.
+        failed+=!lens_pipeline(target.sampleCount,format);
+    } else
 #endif
         failed+=!raindrops_library();
 #if NFS_GAME == NFS_GAME_MW
-    if ([mtl supportsTextureSampleCount:2] && x_vt_4k_enabled()) failed+=!x_vt_4k_pipeline();
+    if (post_cuts_enabled() && x_vt_mode()!=X_VT_REFERENCE) {
+        int edr=!!float_scene_on;
+        for (int hdr=0;hdr<=edr;++hdr) {
+            failed+=!x_vt_fixed_pipeline(21,1,hdr);
+            if ([mtl supportsTextureSampleCount:2]) {
+                failed+=!x_vt_fixed_pipeline(21,2,hdr);
+                failed+=!x_vt_fixed_pipeline(18,2,hdr);
+            }
+        }
+    }
 #endif
     if (post_cuts_enabled()) {
         failed+=!post_cuts_curve_pipeline(mtl,MTLPixelFormatBGRA8Unorm);

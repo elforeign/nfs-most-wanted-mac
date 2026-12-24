@@ -2,7 +2,7 @@
 """Video clip start/stop/restart uses the production callbacks, no GPU or window.
 Original callback: starts=1, folder requests=1, failures=2 (exit 1).
 Fixed callback: starts=2, folder requests=0, failures=0 (exit 0).
-Explicit Finder row: folder requests=1, Movies/NFSMW, SET_ACTION order 46.
+Explicit Finder row: folder requests=1, Movies/NFSMW, SET_ACTION order 45.
 Pinned original fragment is SHA-256 checked; offline_tests.sh discovers this test.
 """
 from pathlib import Path
@@ -126,7 +126,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     savedPath=[scratchHome stringByAppendingPathComponent:@"saved.mp4"];
     [@"clip" writeToFile:savedPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     check(s_cliprec.type==SET_ACTION && s_cliprec.apply==cliprec_action);
-    check(s_clips_open.type==SET_ACTION && s_clips_open.order==46 && s_clips_open.category==SET_DISPLAY);
+    check(s_clips_open.type==SET_ACTION && s_clips_open.order==45 && s_clips_open.category==SET_CAPTURE);
     check(!strcmp(s_clips_open.label,"Show clips in Finder"));
     check(s_clips_open.apply==cliprec_open_folder);
     s_cliprec.apply(0);

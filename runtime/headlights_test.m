@@ -12,6 +12,7 @@
 #include "night_lamps.h"
 
 uint8_t *G;
+int daynight_grid_lamps(int begin) { (void)begin; return 0; }
 Device dev;
 id<MTLDevice> mtl;
 id<MTLCommandQueue> queue;
@@ -122,7 +123,25 @@ static void constants(void){
     set_named(&world_vs,"Fog_One_Over_BrBm",dev.vsc,1,1,1,0);
     /* Native baseline black, with a nontrivial unchanged alpha. */
     set_named(&world_vs,"AmbientColour",dev.vsc,0,0,0,1);
-    double m[4][4];for(int r=0;r<4;++r)for(int c=0;c<4;++c)m[r][c]=camera_vp[r][c];CHECK(hl_inverse(m,inverse_vp));
+    double m[4][4];for(int r=0;r<4;++r)for(int c=0;c<4;++c)m[r][c]=camera_vp[r][c];CHECK(hl_set_view(m));
+}
+/* A sign 60 m ahead at kilometre coordinates, placed by a float WorldViewProj as the game does it. */
+static void placement_precision(void){
+    double worst=0;
+    for(int n=0;n<720;++n){
+        double a=n*.0087266,ca=cos(a),sa=sin(a),eye[3]={2500+n*1.37,1800-n*.91,60+n*.01},s=1.2,near=.5,far=10000;
+        double v[4][4]={{-sa,0,ca,0},{ca,0,sa,0},{0,1,0,0},{0}},p[4][4]={{s,0,0,0},{0,s*1.78,0,0},{0,0,far/(far-near),1},{0,0,-near*far/(far-near),0}};
+        for(int j=0;j<3;++j)for(int k=0;k<3;++k)v[3][j]-=eye[k]*v[k][j];v[3][3]=1;
+        float vp[4][4];double vpd[4][4];
+        for(int i=0;i<4;++i)for(int j=0;j<4;++j){double t=0;for(int k=0;k<4;++k)t+=(float)v[i][k]*(double)(float)p[k][j];vpd[i][j]=vp[i][j]=(float)t;}
+        CHECK(hl_set_view(vpd));
+        double b=n*.37,cb=cos(b),sb=sin(b);float w[4][4]={{(float)cb,(float)sb,0,0},{(float)-sb,(float)cb,0,0},{0,0,1,0},{(float)(eye[0]+60*ca),(float)(eye[1]+60*sa),(float)eye[2],1}},c[4][4];
+        for(int i=0;i<4;++i)for(int j=0;j<4;++j){float t=0;for(int k=0;k<4;++k)t+=w[i][k]*vp[k][j];c[j][i]=t;}
+        double out[4][4];hl_object_world(c,out);
+        for(int i=0;i<4;++i)for(int j=0;j<4;++j)worst=fmax(worst,fabs(out[i][j]-w[i][j])*1000);
+    }
+    printf("headlights: placed object error %.3f mm\n",worst);
+    CHECK(worst<5);   // the ray shadow margin is 25 mm; the old full inverse gave 200-2000 mm
 }
 typedef struct {float position[4],normal[4],colour[4],uv[4];} Vertex;
 static void bind_native(id<MTLRenderCommandEncoder> e,Vertex *v,unsigned n){
@@ -390,6 +409,58 @@ static void shadow_fixture(int shape){
     blocker=shape;casting=1;cast_index=0;clear_map=1;ensure_cmd();enc=headlights_encoder(cmd);
     shadow_geometry();end_encoder();casting=0;finish();
 }
+// Off single/split .434342/.683612 and gain 1.4112 fail. On .631205/.631205 and 1.0000.
+// Both paths give .100000/.055172 lux. A centre-only sample gives equal values.
+// Hold incident beam lux fixed after optics and visibility. Exercise both production
+// responses on the same grey patch. The street lamp sits 6 m above its front.
+static void paint_sum_proof(const char *shader,int sum) {
+    CHECK(hl_resources());clear_maps();
+    char *s=strdup(shader);
+    CHECK(hl_edit(&s," if(fast_path&&e==0)return float3(0);"," e=p.x*k.light.y;"));
+    const char *entry=
+    "vertex float4 sum_vs(uint i [[vertex_id]]) {return float4(i==1?3.f:-1.f,i==2?3.f:-1.f,0,1);}\n"
+    "fragment float4 sum_ps(float4 xy [[position]],constant HLConstants &k [[buffer(9)]],"
+    "constant MatConsts *m [[buffer(4)]],depth2d<float> a [[texture(16)]],depth2d<float> b [[texture(17)]],texture2d<float> c [[texture(18)]]) {\n"
+    " uint i=uint(xy.x);float3 n=float3(0,0,1),albedo=float3(.1f);\n"
+    " float e=i==0?1.46f:i==1?.73f:i==2?2.19f:0.f;\n"
+    " float3 beam=hl_light(float3(e,0,0),n,albedo,float3(1),k,a,b,c,0,true%s);\n"
+    " float3 paint=%sn,float3(i==4?4.5f:0.f,0,0),n,albedo,0.f,m[i].k);\n"
+    " float road=hl_light(float3(4.38f,0,0),n,albedo,float3(1),k,a,b,c,1).x;\n"
+    " return float4(paint,road);}\n";
+    char *fragment=NULL,*source=NULL;
+    asprintf(&fragment,entry,sum?",true":"",sum?"car_sum_radiance(beam,":"beam+car_lamp_radiance(");
+    asprintf(&source,"%s\n%s",s,fragment);
+    id<MTLLibrary> lib=library(source);free(source);free(fragment);free(s);
+    MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
+    pd.vertexFunction=[lib newFunctionWithName:@"sum_vs"];pd.fragmentFunction=[lib newFunctionWithName:@"sum_ps"];
+    pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA32Float;
+    id<MTLRenderPipelineState> pipe=[mtl newRenderPipelineStateWithDescriptor:pd error:nil];CHECK(pipe!=nil);
+    MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:5 height:1 mipmapped:NO];
+    td.usage=MTLTextureUsageRenderTarget;id<MTLTexture> target=[mtl newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.colorAttachments[0].texture=target;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+    HLConstants k={0};k.frame[2]=1;k.light[0]=1.f/64;k.light[1]=NIGHT_LIGHT_DIFFUSE;k.light[2]=NIGHT_LIGHT_KNEE;
+    k.optics[2]=HL_ROAD_CODE_GAIN;k.optics[3]=1;
+    float m[5][52][4]={0},out[5][4],y[5];
+    for(int i=0;i<5;i++){
+        m[i][12][2]=6;m[i][12][3]=484;m[i][13][0]=i==2?2.19f*90:i==1?.73f*90:9;
+        m[i][13][1]=18;m[i][13][2]=sum;m[i][13][3]=i!=0;m[i][14][3]=1;
+    }
+    ensure_cmd();id<MTLRenderCommandEncoder> enc2=[cmd renderCommandEncoderWithDescriptor:pass];
+    [enc2 setRenderPipelineState:pipe];headlights_bind(enc2,&k,1);
+    [enc2 setFragmentBuffer:[mtl newBufferWithBytes:m length:sizeof m options:0] offset:0 atIndex:4];
+    [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[enc2 endEncoding];finish();
+    [target getBytes:out bytesPerRow:sizeof out fromRegion:MTLRegionMake2D(0,0,5,1) mipmapLevel:0];
+    for(int i=0;i<5;i++)y[i]=lighting_colour_luminance(out[i]);
+    float ratio=y[2]/out[2][3],scale=.1f*(sum?HL_ROAD_CODE_GAIN:.0952f);
+    float front=-.73f*log1pf(-y[3]/(scale*.73f)),rear=-.73f*log1pf(-y[4]/(scale*.73f));
+    printf("paint sum=%d single/split %.6f %.6f gain %.4f front/rear %.6f %.6f\n",sum,y[0]/.012f,y[1]/.012f,ratio,front,rear);
+    CHECK(sum ? fabsf(y[0]-y[1])<1e-6f && fabsf(y[0]/.012f-.631205f)<1e-4f : fabsf(y[0]-y[1])>1e-4f);
+    CHECK(sum ? ratio>0 && ratio<=1.3f : ratio>1.3f);
+    float distance=hypotf(6.f,4.5f);
+    float expected=9.f/(2*distance*distance+18.f)*(6.f/distance);
+    CHECK(fabsf(front-.1f)<1e-4f && fabsf(rear-expected)<1e-4f);
+    CHECK(out[1][0]>out[1][1] && out[1][1]>out[1][2]);
+}
 static void sources(const char *root){
     const char *groups[]={"world","worldnormalmap","worldreflect","car"};unsigned compiled=0,covered=0,coated=0;
     for(int g=0;g<4;++g){char pattern[2048];snprintf(pattern,sizeof pattern,"%s/%s/*.bin",root,groups[g]);glob_t files={0};glob(pattern,0,NULL,&files);
@@ -407,6 +478,16 @@ static void sources(const char *root){
                 int technique=atoi(strrchr(files.gl_pathv[i],'/')+2);
                 if(technique){asprintf(&base,"#define MAT_VARIANT %d\n#define MAT_SHADOW_HW 0\n#define MAT_CAR_HDR 1\n#define MAT_PAINT_POW_MUTANT 0\n#define MAT_PAINT_NAN_TINT 0\n#define MAT_PAINT_FINITE_AB 0\n%s",technique,car_paint_msl);}
                 else base=car_t0_ps_patch(r.msl);
+                for(int sum=0;sum<=1;sum++){
+                    car_light_sum_on=sum;
+                    char *local=car_local_shader(strdup(base),0,!technique);
+                    char *beam=headlights_shader(local,&r,0,mat);CHECK(beam!=NULL);
+                    if(beam){
+                        library(beam);
+                        if(technique==1)paint_sum_proof(beam,sum);
+                    }
+                    free(beam);free(local);
+                }
             }
             if((g>=2||(g==1&&r.shader_type==SM_PIXEL))&&!base){fprintf(stderr,"production material source rejected %s\n",files.gl_pathv[i]);exit(2);}
             if(base){
@@ -442,7 +523,9 @@ static void sources(const char *root){
     CHECK(covered>=12);CHECK(coated>=6);
     printf("production shader libraries=%u rain-cover/film=%u clearcoat=%u\n",compiled,covered,coated);
 }
-/* A wall is both caster and receiver. At world-sized translations the old
+/* At grazing incidence the receiver plane passes within 2.5 cm of the
+ * emitter. Visibility in front of the wall was 0, expected 1. Behind it 0.
+ * A wall is both caster and receiver. At world-sized translations the old
  * interpolated world positions corrupt screen derivatives and cause acne. */
 static void wall_self_shadow(int right_only){
     translation[0]=1024;translation[1]=-2048;translation[2]=4096;
@@ -461,11 +544,16 @@ static void wall_self_shadow(int right_only){
     "float3 n=cross(dfdx(p.world),dfdy(p.world));"
     "float raster=hl_visibility(p.world,n,k.lamps[k.frame.w],map);"
     "float ray=hl_visibility(p.world,n,k.lamps[k.frame.w],map,.0000002f,true);"
+    "constant HLLampGPU &l=k.lamps[k.frame.w];"
+    "float3 d=normalize(p.world-l.position.xyz);"
+    "float3 grazing=normalize(cross(d,l.right.xyz))-.0005f*d;"
+    "float before=hl_visibility(l.position.xyz+12*d,grazing,l,map,.0000008f,true);"
+    "float behind=hl_visibility(l.position.xyz+40*d,grazing,l,map,.0000008f,true);"
     "float2 size=float2(map.get_width(),map.get_height()),uv=p.p.xy/256.f;"
     "float2 base=floor(uv*size-.5f);"
     "uint2 a=uint2(clamp(base,0.f,size-1)),b=uint2(clamp(base+1.f,0.f,size-1));"
     "float4 taps=float4(map.read(a),map.read(uint2(b.x,a.y)),map.read(uint2(a.x,b.y)),map.read(b));"
-    "return float4(raster,ray,any(hl_ray_depths(map,base)!=taps),any(taps!=taps.x));}\n";
+    "return float4(raster,ray,any(hl_ray_depths(map,base)!=taps),float(any(taps!=taps.x))+2*(before<.99f)+4*(behind>.01f));}\n";
     char *source=NULL;asprintf(&source,"%s\n%s",headlights_msl(),entry);id<MTLFunction> ps=[library(source) newFunctionWithName:@"wall_ps"];free(source);
     MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:256 height:256 mipmapped:NO];
     td.usage=MTLTextureUsageRenderTarget;id<MTLTexture> texture=[mtl newTextureWithDescriptor:td];
@@ -476,17 +564,22 @@ static void wall_self_shadow(int right_only){
     [e setFragmentBytes:&k length:sizeof k atIndex:0];[e setFragmentTexture:active_maps->depth[right_only] atIndex:0];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];[e endEncoding];finish();
     float *pixels=malloc(256*256*16);[texture getBytes:pixels bytesPerRow:256*16 fromRegion:MTLRegionMake2D(0,0,256,256) mipmapLevel:0];
     double sum=0,square=0,ray_sum=0;
-    unsigned n=0,tap_errors=0,nonuniform_taps=0;
+    unsigned n=0,tap_errors=0,nonuniform_taps=0,dark=0,leaks=0;
     for(int y=64;y<192;++y)for(int x=64;x<192;++x){
         const float *pixel=pixels+(y*256+x)*4;
         sum+=pixel[0];square+=pixel[0]*pixel[0];ray_sum+=pixel[1];++n;
         tap_errors+=pixel[2]>0;
-        nonuniform_taps+=pixel[3]>0;
+        unsigned flags=(unsigned)pixel[3];
+        nonuniform_taps+=flags&1;
+        dark+=(flags>>1)&1;
+        leaks+=(flags>>2)&1;
     }
     free(pixels);
     double mean=sum/n,grain=255*sqrt(fmax(0,square/n-mean*mean));
     printf("wall visibility grain %.6f/255 mean %.6f (maximum 1; right only %d)\n",grain,mean,right_only);CHECK(mean>.99);CHECK(grain<=1);
     printf("ray receiver wall visibility %.6f\n",ray_sum/n);CHECK(ray_sum/n>.99);
+    printf("grazing receiver dark=%u/%u leaks=%u/%u\n",dark,n,leaks,n);
+    CHECK(!dark && !leaks);
     printf("ray depth gather: %u mismatches, %u nonuniform footprints\n",tap_errors,nonuniform_taps);
     CHECK(tap_errors==0 && nonuniform_taps>0);
     translation[0]=translation[1]=translation[2]=0;install_camera(25,1.15,-.571);install_lamps(0);clear_maps();
@@ -564,6 +657,7 @@ static void night_proof(const char *pixels,const char *surfaces,int legacy,int a
     "fragment float4 night_ps(float4 xy [[position]],constant HLConstants &k [[buffer(9)]],"
     "depth2d<float> a [[texture(16)]],depth2d<float> b [[texture(17)]],texture2d<float> c [[texture(18)]]) {\n"
     " float3 albedo=xy.x<170?float3(.35f):xy.x<340?float3(.9f):float3(.75f,.5f,.25f);\n"
+    " if(xy.y>1)return float4(hl_light(float3(0,10,-.65f),float3(0,0,1),albedo,float3(1),k,a,b,c,0,true),1);\n"
     " return float4(hl_light(float3(0,10,-.65f),float3(0,0,1),albedo,float3(1),k,a,b,c,1),1);}\n";
     const char *entry=
     "vertex float4 night_vs(uint i [[vertex_id]]) {return float4(i==1?3.0f:-1.0f,i==2?3.0f:-1.0f,0,1);}\n"
@@ -590,7 +684,7 @@ static void night_proof(const char *pixels,const char *surfaces,int legacy,int a
     "fragment float4 night_ps(float4 xy [[position]],constant HLConstants &k [[buffer(9)]],"
     "depth2d<float> a [[texture(16)]],depth2d<float> b [[texture(17)]],texture2d<float> c [[texture(18)]]) {\n"
     " float3 p=float3(.05f*(xy.y-.5f),.5f*(xy.x-.5f),-.65f);\n"
-    " return float4(hl_light(p,float3(0,0,1),float3(.22f),float3(1),k,a,b,c,1),1);}\n";
+    " return float4(hl_light(p,float3(0,0,1),float3(.22f),float3(1),k,a,b,c,1),hl_spread(-3.43f,.57f,k.optics.x,c,k.light.x,0));}\n";
     const char *fragment=artifacts>=4?colour_entry:artifacts==3?reach_entry:artifacts?artifact_entry:entry;
     char *source=NULL;asprintf(&source,"%s\n%s",headlights_msl(),fragment);
     id<MTLLibrary> lib=library(source);free(source);
@@ -600,15 +694,64 @@ static void night_proof(const char *pixels,const char *surfaces,int legacy,int a
     td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:512 height:rows mipmapped:NO];td.usage=MTLTextureUsageRenderTarget;id<MTLTexture> target=[mtl newTextureWithDescriptor:td];
     MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.colorAttachments[0].texture=target;pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
     float out[8][512][4],low=0;
+    /* Half-metre steps fall from 40.312/39.957% of the Off peak to
+     * 9.250/9.169%. The previous fade loses 97.149% in both modes. */
+    int foreground=artifacts==3&&!strcmp(mutation,"beam-near");
+    if(foreground)k.optics[1]=-1;
     for(int high=0;high<1+(artifacts==3);++high) {
-        if(high){
-            hl_pack_lamp(&lamp,&k.lamps[0],1);
-            k.lamps[0].position[3]=NIGHT_LIGHT_UNIT;
+        float reference[121];
+        for(int passIndex=0;passIndex<=foreground;++passIndex){
+            if(foreground){
+                for(int i=0;i<2;i++){
+                    lamp.position.x=i?.65:-.65;
+                    hl_pack_lamp(&lamp,&k.lamps[i],high);
+                    k.lamps[i].position[3]=NIGHT_LIGHT_UNIT;
+                }
+                k.optics[3]=passIndex?.5f:1;
+            }else if(high){
+                hl_pack_lamp(&lamp,&k.lamps[0],1);
+                k.lamps[0].position[3]=NIGHT_LIGHT_UNIT;
+            }
+            ensure_cmd();id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass];[e setRenderPipelineState:pipe];headlights_bind(e,&k,1);[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];finish();
+            [target getBytes:out bytesPerRow:512*16 fromRegion:MTLRegionMake2D(0,0,512,rows) mipmapLevel:0];
+            if(foreground&&!passIndex)for(int x=0;x<=120;x++)reference[x]=out[0][x][0];
         }
-        ensure_cmd();id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass];[e setRenderPipelineState:pipe];headlights_bind(e,&k,1);[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];finish();
-        [target getBytes:out bytesPerRow:512*16 fromRegion:MTLRegionMake2D(0,0,512,rows) mipmapLevel:0];
+        if(foreground){
+            float peak=0,newPeak=0,step=0,oldStep=0,loss=0,gain=0,nearPeak=0,meanGain=0;
+            for(int x=4;x<=120;x++){
+                float y=out[0][x][0];
+                CHECK(isfinite(y)&&y>=0);
+                peak=fmaxf(peak,reference[x]);
+                newPeak=fmaxf(newPeak,y);
+                if(reference[x]>0)loss=fmaxf(loss,1-y/reference[x]);
+                if(x>=30)CHECK(y==reference[x]);
+                if(x>=12&&reference[x]>0)gain=fmaxf(gain,y/reference[x]-1);
+                if(x>=6&&x<=12)meanGain+=y-reference[x];
+                if(x<=12)nearPeak=fmaxf(nearPeak,y);
+                if(x>4&&x<=24){
+                    step=fmaxf(step,fabsf(y-out[0][x-1][0]));
+                    oldStep=fmaxf(oldStep,fabsf(reference[x]-reference[x-1]));
+                }
+            }
+            printf("beam near high=%d: step %.3f%% -> %.3f%%, darker than Off %.3f%%, gain from 6m %.3f%%, peak %.6f -> %.6f, 3-6m mean gain %.6f\n",
+                   high,100*oldStep/peak,100*step/peak,100*loss,100*gain,peak,newPeak,
+                   meanGain/7);
+            CHECK(loss<=.03f&&gain<=.05f&&newPeak<=peak&&nearPeak<=reference[18]);
+            CHECK(peak>0&&oldStep>.15f*peak&&step<=.15f*peak);
+            for(int x=6;x<=12;x++)CHECK(out[0][x][0]>reference[x]);
+            continue;
+        }
         if(!high)low=out[0][100][0];
+        if(!high&&artifacts==3){
+            /* Loaded night cookie, B50L 1947.32 -> 350 cd.
+             * Preserve the original level-road radiance within 5%. */
+            float b50l=out[0][0][3];
+            printf("C1: B50L %.2f cd (0 < cd <= 455), road 50/80/100 m %.8f %.8f %.8f\n",b50l,low,out[0][160][0],out[0][200][0]);
+            CHECK(b50l>0&&b50l<=455);
+            CHECK(fabsf(low/.06939255f-1)<=.05f&&fabsf(out[0][160][0]/.02588242f-1)<=.05f&&fabsf(out[0][200][0]/.00970459f-1)<=.05f);
+        }
     }
+    if(foreground)return;
     if(artifacts==3){
         float high=out[0][200][0];
         printf("C1: high 100 m %.7f / low 50 m %.7f = %.4f (minimum 1)\n",high,low,high/low);
@@ -621,6 +764,10 @@ static void night_proof(const char *pixels,const char *surfaces,int legacy,int a
         const float *asphalt=out[0][85],*paint=out[0][255],*leaf=out[0][425];
         printf("night colour: paint/asphalt %.3f (minimum 2), leaf red/blue %.3f (maximum 3.05)\n",paint[1]/asphalt[1],leaf[0]/leaf[2]);
         CHECK(asphalt[1]>0&&paint[1]/asphalt[1]>=2);CHECK(leaf[2]>0&&leaf[0]/leaf[2]<=3.05f);
+        /* S4: decoded paint added 10.270:1, wall response adds 3.000:1. */
+        const float *car=out[1][425];
+        printf("night car: added red/blue %.3f (paint 3.000)\n",car[0]/car[2]);
+        CHECK(car[2]>0&&car[0]/car[2]<=3.00001f);
         return;
     }
     if(artifacts){night_artifact_result(out);return;}
@@ -704,6 +851,7 @@ int main(int argc,char **argv){@autoreleasepool {
     if(mutation&&!strcmp(mutation,"tree-beam-bounds")){
         tree_beam_bounds();return failures?1:0;
     }
+    placement_precision();if(mutation&&!strcmp(mutation,"placement"))return failures?1:0;
     id<MTLDevice> real=MTLCreateSystemDefaultDevice();if(!real){puts("SKIP: no Metal device");return 3;}
     HLDevice *counter=[HLDevice new];counter->real=real;mtl=(id<MTLDevice>)counter;queue=[mtl newCommandQueue];
     if(argc==5&&mutation){
@@ -713,7 +861,7 @@ int main(int argc,char **argv){@autoreleasepool {
         if(!strcmp(mutation,"night-a1")||!strcmp(mutation,"night-a1-old")){
             night_proof(argv[3],argv[4],0,!strcmp(mutation,"night-a1")?1:2);return failures?1:0;
         }
-        if(!strcmp(mutation,"autobeam-reach")){
+        if(!strcmp(mutation,"autobeam-reach")||!strcmp(mutation,"beam-near")){
             night_proof(argv[3],argv[4],0,3);return failures?1:0;
         }
         if(!strcmp(mutation,"night-colour")||!strcmp(mutation,"night-colour-old")){
@@ -737,6 +885,14 @@ int main(int argc,char **argv){@autoreleasepool {
     install_camera(25,1.15,-.571);cull_planes();float alpha=0,alpha_base=0;
     if(mutation&&!strcmp(mutation,"world-receiver-bounds")){
         world_receiver_bounds();return failures?1:0;
+    }
+    if(mutation&&!strcmp(mutation,"road-reach")){
+        /* The constants the production preparation hands the night shader. */
+        setenv("NFS_HEADLIGHT_PROJECTION","on",1);option=-1;night_scale=8192;cookie=output;prepare_fixture();CHECK(valid);
+        printf("road reach constants: optics %g %g %g %g light %g %g %g %g\n",
+               prepared.optics[0],prepared.optics[1],prepared.optics[2],prepared.optics[3],
+               prepared.light[0],prepared.light[1],prepared.light[2],prepared.light[3]);
+        return failures?1:0;
     }
     if(mutation&&!strcmp(mutation,"autobeam-cull")){
         autobeam_cull_proof();return failures?1:0;
@@ -765,7 +921,12 @@ int main(int argc,char **argv){@autoreleasepool {
         sky_ray_case(2,1,1);
         return failures?1:0;
     }
-    M32(0x121000+0x1624)=2;prepare_fixture();CHECK(valid);CHECK(prepared.lamps[1].position[3]==0);M32(0x121000+0x1624)=0;
+    for(unsigned broken=1;broken<=2;++broken){
+        M32(0x121000+0x1624)=broken;prepare_fixture();CHECK(valid);
+        CHECK(prepared.lamps[0].position[3]==(broken==1?0:1));
+        CHECK(prepared.lamps[1].position[3]==(broken==2?0:1));
+    }
+    M32(0x121000+0x1624)=0;
     M32(0x121000+0x1620)=0;prepare_fixture();CHECK(!valid);M32(0x121000+0x1620)=3;
     /* Time-of-day lamp level: half strength packs w=.5; level 0 prepares nothing. */
     unsigned visits0=tree_visits,selected0=selected;
@@ -822,7 +983,7 @@ int main(int argc,char **argv){@autoreleasepool {
     // Lamp frame survives neither failed caster admission nor an omitted draw.
     float bounds[6]={translation[0]-4,translation[1]-4,translation[2]+9,translation[0]+4,translation[1]+4,translation[2]+11};
     memcpy(G+0x141000,bounds,sizeof bounds);
-    missing_caster=1;blocker=1;prepare_fixture();CHECK(!valid);CHECK(tree_visits==5&&selected==5);printf("resident BVH: visits=%u selected=%u (2+1+0+2 lamps)\n",tree_visits,selected);missing_caster=0;blocker=0;
+    missing_caster=1;blocker=1;prepare_fixture();CHECK(!valid);CHECK(tree_visits==6&&selected==6);printf("resident BVH: visits=%u selected=%u (2+1+1+0+2 lamps)\n",tree_visits,selected);missing_caster=0;blocker=0;
     // Eligibility dimensions are independent: wrong view, alpha blend, target,
     // stale frame, unrecognized shader, grass and water all stay native.
     install_lamps(0);HLConstants k;

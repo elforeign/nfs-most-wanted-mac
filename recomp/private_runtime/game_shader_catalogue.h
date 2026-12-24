@@ -46,6 +46,23 @@ static void shader_preload_variant(Obj *s, const SmOptions *opt, uint32_t varian
     }
     sm_result_free(&e.refl);
 }
+// Resolve the actual stage keys from the effect, including normalized sampler
+// options. The primary pass can replace the pixel stage for either blend state.
+static uint64_t water_vertex_key, water_pixel_key, water_replacement_key;
+uint64_t carbon_water_recipe_fragment(uint64_t vertex, uint64_t fragment) {
+    return vertex == water_vertex_key && fragment == water_pixel_key ? water_replacement_key : 0;
+}
+static void shader_preload_water(Obj *s, const SmOptions *opt) {
+    if (s->tokens_hash == CARBON_WATER_VS) water_vertex_key = get_shader(s, opt)->key;
+    if (s->tokens_hash != CARBON_WATER_PS) return;
+    extern unsigned carbon_water_capture_mode(int *);
+    int enabled;
+    unsigned mode = carbon_water_capture_mode(&enabled);
+    // Assume valid inputs and a safe planar target. The draw still checks both.
+    unsigned variant = carbon_water_variant(mode, enabled, s->tokens_hash, CARBON_WATER_VS, 1, 1, 1);
+    water_pixel_key = get_shader(s, opt)->key;
+    water_replacement_key = variant ? get_shader_variant(s, opt, variant)->key : 0;
+}
 static void shader_preload_blob(const uint32_t *words, uint32_t count, const char *name) {
     if (count < 2 || words[0] != 0xFEFF0901u) return;
     int world = !strcmp(name, "IDI_WORLD_FX") || !strcmp(name, "IDI_WORLDNORMALMAP_FX");
@@ -64,6 +81,7 @@ static void shader_preload_blob(const uint32_t *words, uint32_t count, const cha
             for (int shadow = 0; shadow <= (shape->shadow != 0); ++shadow) {
                 opt.shadow_samplers = shadow ? shape->shadow : 0;
                 shader_preload_finish(&s, &opt, 0);
+                shader_preload_water(&s, &opt);
                 // Additive SSAO coverage can replay any embedded pixel program.
                 // Prepare it at load, before a new light card or flare is drawn.
                 if (v >> 16 == 0xFFFFu) shader_preload_variant(&s, &opt, MAT_VARIANT_AO_GLOW);

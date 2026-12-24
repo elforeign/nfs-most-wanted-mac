@@ -5,7 +5,7 @@
 #include <string.h>
 
 static Setting reverbfade_setting = {.id = "audio.reverb_crossfade", .category = SET_AUDIO,
-    .order = 66, .label = "Reverb crossfade", .type = SET_TOGGLE, .def = 1,
+    .order = 66, .label = "Smooth echo changes", .type = SET_TOGGLE, .def = 1,
     .help = "Blend old and new reverb environments over half a second. Requires a restart.",
     .env = "NFS_REVERB_XFADE", .restart = 1};
 __attribute__((constructor)) static void reverbfade_register(void) { settings_add(&reverbfade_setting); }

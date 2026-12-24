@@ -218,8 +218,11 @@ class Boundaries(unittest.TestCase):
              mock.patch.object(converter.mw,'texture_blobs',return_value=[]), \
              mock.patch.object(converter.uc_batch,'refpack',return_value=b''), \
              mock.patch.object(converter,'opaque_tyres',return_value=b''), \
+             mock.patch.object(converter,'decode_sources',return_value={}), \
              mock.patch.object(converter.ps_namespace,'stock_packs',return_value={}), \
-             mock.patch.object(converter.mw,'wheel_sidecar',return_value=b'fit'), \
+             mock.patch.object(converter,'collision_sidecar',return_value=b'collision'), \
+             mock.patch.object(converter,'box_lift',return_value=0), \
+             mock.patch.object(converter.uc_attrib,'wheel_fit',return_value=b'fit'), \
              mock.patch.object(converter.uc_attrib,'performance',return_value=b'performance'), \
              mock.patch.object(uc,'admitted',return_value=True), \
              mock.patch.object(car_audio_pack,'resource_paths',return_value=['SOUND/ENGINE/SOURCE.TMX']), \

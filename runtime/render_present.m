@@ -449,28 +449,59 @@ static id<MTLRenderPipelineState> hdr_output_pipeline_samples(MTLPixelFormat for
     return pso;
 }
 static id<MTLRenderPipelineState> hdr_output_pipeline(MTLPixelFormat format) { return hdr_output_pipeline_samples(format,1); }
-static int hdr_output_blit(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, int capture, int grade) {
-    id<MTLRenderPipelineState> pso = hdr_output_pipeline_samples(dst.pixelFormat,dst.sampleCount);
-    if (!pso) return 0;
+static void hdr_encode_pass(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst,
+                            id<MTLRenderPipelineState> pso, unsigned mode, const float tone[4],
+                            const float *lut, int track) {
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = dst;
     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    if (gpt_on) gpt_render_auto(rp, capture ? "HDR SDR capture" : "EDR copy");
+    if (track) gpt_render_auto(rp, (mode & 20) ? "HDR SDR capture" : "EDR copy");
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-    if (gpt_on) gpt_name(e);
+    if (track) gpt_name(e);
+    [e setRenderPipelineState:pso];
+    [e setFragmentTexture:src atIndex:0];
+    [e setFragmentBytes:&mode length:sizeof mode atIndex:0];
+    [e setFragmentBytes:lut length:sizeof gamma_lut atIndex:1];
+    [e setFragmentBytes:tone length:4*sizeof(float) atIndex:2];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+}
+
+#if NFS_GAME == NFS_GAME_MW
+// Only one queued presentation owns this snapshot until it commits. A
+// drawable resize or a recorder needs a separate linear image for sampling.
+enum { HDR_DIRECT = 3 };
+static id<MTLRenderPipelineState> hdr_direct_pso;
+static float hdr_direct_tone[4];
+static id<MTLTexture> hdr_linear_frame(id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                                       id<MTLTexture> drawable, int recording) {
+    static id<MTLTexture> intermediate;
+    static const float unused_lut[768];
+    int direct=!recording && drawable.width==src.width && drawable.height==src.height &&
+               drawable.pixelFormat==src.pixelFormat;
+    if (!direct && (!intermediate || intermediate.width!=src.width || intermediate.height!=src.height)) {
+        MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+            width:src.width height:src.height mipmapped:NO];
+        d.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
+        d.storageMode=MTLStorageModePrivate;
+        intermediate=[src.device newTextureWithDescriptor:d];
+        if (!intermediate) abort();
+    }
+    hdr_encode_pass(cb,src,direct?drawable:intermediate,hdr_direct_pso,8,hdr_direct_tone,unused_lut,0);
+    return direct ? nil : intermediate;
+}
+#endif
+
+static int hdr_output_blit(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, int capture, int grade) {
+    id<MTLRenderPipelineState> pso = hdr_output_pipeline_samples(dst.pixelFormat,dst.sampleCount);
+    if (!pso) return 0;
     unsigned mode = (src.pixelFormat == MTLPixelFormatRGBA16Float ? 1 : 0) | (grade ? 2 : 0) | (capture ? 4 : 0);
     float tone[4]={1,1,1,render_hdr_composition_headroom()};
     if(capture==2)mode=16;                 // raw world -> gamma composition
     else if(!capture && tone[3]>1)mode=8;  // composition -> linear transport
     if(grade && (mode&8))for(unsigned c=0;c<3;++c)tone[c]=hdr_brightness_exponent(c);
-    [e setRenderPipelineState:pso];
-    [e setFragmentTexture:src atIndex:0];
-    [e setFragmentBytes:&mode length:sizeof mode atIndex:0];
-    [e setFragmentBytes:gamma_lut length:sizeof gamma_lut atIndex:1];
-    [e setFragmentBytes:tone length:sizeof tone atIndex:2];
-    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [e endEncoding];
+    hdr_encode_pass(cb,src,dst,pso,mode,tone,gamma_lut,gpt_on);
     return 1;
 }
 void render_hdr_world_copy(id<MTLTexture> src,id<MTLTexture> dst) {
@@ -529,6 +560,9 @@ id<MTLTexture> hdr_capture_source(id<MTLCommandBuffer> cb, id<MTLTexture> src) {
     return sdr;
 }
 static id<MTLTexture> hdr_shot_source(id<MTLCommandBuffer> cb, int show) {
+#if NFS_GAME == NFS_GAME_MW
+    if (show==HDR_DIRECT && !hdr_output_blit(cb,backbuffer_tex,hdr_present_tex,0,present_graded)) abort();
+#endif
     id<MTLTexture> src = show && hdr_output_on && render_hdr_composition_headroom()>1 ? hdr_present_tex : show && present_graded ? present_tex : backbuffer_tex;
     return hdr_capture_source(cb, src);
 }
@@ -547,6 +581,16 @@ static int present_copy(void) {
             hdr_present_tex=[mtl newTextureWithDescriptor:d];
         }
         blackbox_render_host(frame_serial, BB_HOST_HDR);
+#if NFS_GAME == NFS_GAME_MW
+        if (hdr_present_tex && bb_rt.ms.sampleCount==2 && backbuffer_tex.width==3840 &&
+            backbuffer_tex.height==2160 && render_mw_world_resolve_enabled()) {
+            hdr_direct_pso=hdr_output_pipeline(MTLPixelFormatRGBA16Float);
+            for (unsigned c=0;c<3;++c) hdr_direct_tone[c]=present_graded?hdr_brightness_exponent(c):1;
+            hdr_direct_tone[3]=render_hdr_composition_headroom();
+            presenting=HDR_DIRECT;
+            return HDR_DIRECT;
+        }
+#endif
         if(!hdr_present_tex || !hdr_output_blit(cmd,backbuffer_tex,hdr_present_tex,0,present_graded))return 0;
     } else if (present_graded) gamma_blit();
 #if NFS_GAME == NFS_GAME_MW
@@ -605,10 +649,13 @@ static __attribute__((always_inline)) inline void present_draw(CAMetalLayer *l, 
             }];
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             blackbox_render_host(serial, BB_HOST_FINAL);
-            quad_into(cb, src, MTLRegionMake2D(0, 0, src.width, src.height), d.texture, 0, 0,
+#if NFS_GAME == NFS_GAME_MW
+            if (presenting==HDR_DIRECT) src=hdr_linear_frame(cb,src,d.texture,cliprec_active());
+#endif
+            if (src) quad_into(cb, src, MTLRegionMake2D(0, 0, src.width, src.height), d.texture, 0, 0,
                       MTLRegionMake2D(0, 0, d.texture.width, d.texture.height), 1);
             if (timing) present_image_encode(cb, d, ticket.frame);
-            cliprec_present(cb, src, d, clip_headroom);
+            if (src) cliprec_present(cb, src, d, clip_headroom);
             overlay_present(cb);         // the performance overlay, on its own layer above (overlay.m)
             if (diag_on && hdr_output_requested) [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
                 if (b.error) hdr_output_error("present-command-buffer", b.error);
@@ -674,6 +721,11 @@ void render_present(void) {
     end_pass();
     ensure_cmd();
     void probe_present(id<MTLCommandBuffer> cb, id<MTLTexture> shown);
+#if NFS_GAME == NFS_GAME_MW
+    if (render_hdr_composition_headroom()>1 && bb_rt.ms.sampleCount==2 &&
+        backbuffer_tex.width==3840 && backbuffer_tex.height==2160)
+        rt_hdr_finish(cmd,bb_rt.ms,backbuffer_tex);
+#endif
     if (rt_scene_enabled() || rt_world_enabled() || rt_vehicles_enabled()) rt_scene_flush(cmd);
     if (rt_bounce_enabled()) rt_bounce_present(cmd);
     probe_present(cmd, backbuffer_tex);   // BOOT_DIAG_PROBE: what is shown, captured (probe.m)
@@ -709,10 +761,11 @@ void render_present(void) {
     if (due == 2) { postfx_ab_shot(shot_path, sizeof shot_path); carpaint_ab_shot(shot_path, sizeof shot_path); } // full-size front-end A/B sets
 #if NFS_GAME == NFS_GAME_MW
     if (diag_on && (strstr(shot_path, "_treeproofexact.png") || strstr(shot_path, "_treeproofbreak.png") ||
-                    strstr(shot_path, "_worldproof.png"))) {
+                    strstr(shot_path, "_nightproof.png") || strstr(shot_path, "_worldproof.png") || strstr(shot_path, "_hdrproof.png"))) {
         NSString *prefix = [@(shot_path) stringByDeletingPathExtension];
         uint32_t w = (uint32_t)backbuffer_tex.width, h = (uint32_t)backbuffer_tex.height;
-        rt_frame_comparison(cmd, backbuffer_tex, ^(NSArray<id<MTLBuffer>> *captures, uint32_t pitch) {
+        id<MTLTexture> comparison = (strstr(shot_path, "_hdrproof.png") || strstr(shot_path, "_nightproof.png")) ? hdr_shot_source(cmd,show) : backbuffer_tex;
+        rt_frame_comparison(cmd, comparison, ^(NSArray<id<MTLBuffer>> *captures, uint32_t pitch) {
             NSArray<NSString *> *labels = @[@"A0", @"A1", @"B", @"A2"];
             for (NSUInteger i = 0; i < labels.count; ++i) {
                 NSString *file = [NSString stringWithFormat:@"%@_%@.png", prefix, labels[i]];
@@ -855,7 +908,12 @@ void render_present(void) {
     });
     if (diag_on && sign_diag_on && sign_diag_active()) sign_diag_finish_present(cmd);
 #if NFS_GAME == NFS_GAME_MW
-    if (show == 2) {
+    if (show == HDR_DIRECT) {
+        id<MTLTexture> spare=hdr_present_tex;
+        hdr_present_tex=backbuffer_tex;
+        bb_rt.tex=backbuffer_tex=spare;
+        bb_rt.stale=1;
+    } else if (show == 2) {
         // The presenter retains the finished resolve. Its previous texture
         // becomes the next resolve target, in command-queue order.
         id<MTLTexture> spare = present_tex;

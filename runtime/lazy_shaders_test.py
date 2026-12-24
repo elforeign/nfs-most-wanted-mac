@@ -16,6 +16,7 @@
 
 
 
+
 """
 from pathlib import Path
 import hashlib
@@ -48,7 +49,7 @@ REVIEWED = {
 # Effect-first-use helpers (each decoded to a first-use frame) and the load-time warm that must call each.
 WARMED = {
     'render.m': ('render_lazy_warm', ['ssao_depth_warm', 'soft_depth_pipeline', 'soft_late_pipeline']),
-    'render_post.m': ('render_post_lazy_warm', ['x_contact_smoke_multiply', 'x_contact_smoke_half_multiply', 'x_contact_smoke_fold_multiply', 'x_view_pso', 'raindrops_library', 'post_cuts_curve_pipeline', 'x_vt_4k_pipeline']),
+    'render_post.m': ('render_post_lazy_warm', ['x_contact_smoke_multiply', 'x_contact_smoke_half_multiply', 'x_contact_smoke_fold_multiply', 'x_view_pso', 'raindrops_library', 'lens_pipeline', 'post_cuts_curve_pipeline', 'x_vt_fixed_pipeline']),
     'render_present.m': ('render_present_warm', ['gamma_library']),
 }
 OLD_SMOKE_SHA = '109d0fd826b03cab53120fd5fa3414ba2c7f3b0be72befd4c0c7c8eeabec50f8'

@@ -5,6 +5,7 @@ Oracle: 20/20 nonempty, pairwise distinct BGRA images; four independently
 specified face colour families each cover >=500 pixels. Default (unset) and on: 20/20; off/0: 0/20.
 Broken controls: PS family under Xbox names 0/4 families, missing glyph 0/20
 usable (all-or-nothing); both rejected. Complete X360 set: 20/20, 0 drawn.
+Xbox layout selects bank 1, or 0 if glyphs_xbox always returns false.
 """
 from pathlib import Path
 import os
@@ -28,7 +29,8 @@ uint8_t *G;
 int diag_on;
 const char *diag_dir;
 static unsigned next_data = 0x10000, drawn, assets;
-static int glyphs_xbox(void) { return 1; }
+int user32_pad_layout_xbox(void) { return 1; }
+int user32_pad_native(void) { return 0; }
 static int mode(void) { return 1; }
 void diag_event(const char *s, ...) { (void)s; }
 int diag_png(const char *p, const void *b, uint32_t w, uint32_t h, uint32_t stride, int bgra) {
@@ -59,10 +61,11 @@ int main(int argc, char **argv) {
     assets=atoi(argv[2]);
     G=calloc(1,16*1024*1024); Cpu c={0}; prompts_textures(&c);
     printf("drawn=%u usable=%d\n",drawn-20,have_art());
-    for(unsigned i=0;i<NGLYPH;++i)if(glyph_ti[1][i] && glyph_ti[1][i]!=0xF00000) {
+    if(art_layout!=1){fprintf(stderr,"Xbox layout selected bank %d\n",art_layout);return 1;}
+    for(unsigned i=0;i<NGLYPH;++i)if(glyph_ti[art_layout][i] && glyph_ti[art_layout][i]!=0xF00000) {
         char path[1024];snprintf(path,sizeof path,"%s/%s.bgra",argv[1],glyphs[i].name);
         FILE *f=fopen(path,"wb");if(!f)return 2;
-        fwrite(G+glyph_ti[1][i],1,S*S*4,f);fclose(f);
+        fwrite(G+glyph_ti[art_layout][i],1,S*S*4,f);fclose(f);
     }
     free(G);return 0;
 }
@@ -100,6 +103,7 @@ def oracle(folder):
 def main():
     source = (ROOT/'runtime/padprompts.c').read_text()
     body = source[source.index('enum { A_CROSS'):source.index('// ---------------- the hooks')]
+    body = source[source.index('static int glyphs_xbox('):].splitlines()[0] + '\n' + body
     wrong = body.replace('if (xb) draw_xbox_art(g, xb); else draw_art(g, art);',
                          'if (xb) { for(unsigned i=0;i<NGLYPH;++i) if(!strcmp(xb,glyphs[i].xb)) draw_art(g,glyphs[i].ps); } else draw_art(g, art);')
     missing = body.replace('return make_glyph(c, 0, xb, name, hash);',

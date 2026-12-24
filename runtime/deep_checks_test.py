@@ -197,6 +197,8 @@ race_launch() {
     mkdir -p "$out/race"
     for t in 011.50 012.00 025.00; do echo frame > "$out/race/simshot_$t.png"; done
 }
+full_launch() { :; }
+full_picture() { echo frame > "$out/full.png"; }
 capture "$PWD/refs"
 '''
     current = block('runtime/refs.sh', 'capture') + '\nsleep() { :; }\n' + race
@@ -234,6 +236,17 @@ finish_ui
     capture(current)
     assert not ui.exists() and not guard.exists()
     assert (tmp / 'refs' / 'menu.png').read_text() == 'frame\n'
+    # The 4K picture: a crash report beside a good frame fails and keeps the evidence; a good launch is reduced and cleaned.
+    full = tmp / 'refs' / 'full'
+    full.mkdir()
+    (full / 'simshot_012.00.png').write_text('frame\n')
+    (full / 'crash.txt').touch()
+    picture = block('runtime/refs.sh', 'capture') + '\nout="$PWD/refs"; py=fake_py\nfake_py() { cp "$4" "$5"; }\nfull_picture\n'
+    shell(picture, tmp, status=1, output='REFS FAIL: full: crash or hang report')
+    assert full.exists()
+    (full / 'crash.txt').unlink()
+    shell(picture, tmp)
+    assert not full.exists() and (tmp / 'refs' / 'full.png').read_text() == 'frame\n'
     print('UI references: 2 frames plus 1 stall report, old PASS with cleanup, current FAIL with diagnostics retained.')
 
 

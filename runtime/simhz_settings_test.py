@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
 
     Setting *rows[16], *row = NULL;
     int count = 0;
-    int n = settings_rows(SET_DISPLAY, rows, 16);
+    int n = settings_rows(NFS_GAME == NFS_GAME_MW ? SET_EFFECTS : SET_DISPLAY, rows, 16);
     for (int i = 0; i < n; i++) {
         if (rows[i]->env && !strcmp(rows[i]->env, "NFS_SIMHZ_PRESET")) {
             row = rows[i];

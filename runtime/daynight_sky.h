@@ -1,5 +1,6 @@
 // Optional sky texture blend, solar sprite suppression and diagnostics.
 #pragma once
+extern int sun_screen; // MW LensFlare submission, 2 on first colour draw, -1 for legacy diagnostics
 #include <stdint.h>
 #include "../host/shaders/sm_translate.h"
 

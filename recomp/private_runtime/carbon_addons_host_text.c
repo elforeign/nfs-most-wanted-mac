@@ -2,30 +2,76 @@
 #include "host.h"
 #include "onscreen_keyboard.h"
 #include "carbon_pad_layout.h"
+#include <pwd.h>
 #include <string.h>
+#include <unistd.h>
 
 enum { TEXT_HOST = 0x00A604B8u };
 enum { TEXT_ALIAS = 5 };   /* 005CD23C opens the alias dialog with type 5. */
+enum { ALIAS_FLOW = 0x00A97BD8u, CREATE_ALIAS = 0x1b };
 static uint64_t text_epoch;
 static uint64_t allowed_epoch = UINT64_MAX;
 static uint32_t allowed_field, allowed_type;
 static uint8_t allowed_characters[256];
+/* Closing the pad on the alias dialog only hides it: the native field and its
+ * draft stay, so Back, Enter and clicks keep their native meaning. */
+static uint32_t hidden_field;
+static uint64_t hidden_epoch;
 void carbon_addons_host_text_restart(void);
 uint32_t call_guest(Cpu *, uint32_t, int, const uint32_t *);
 
-/* 005C51B0 creates the edit field at +27C. Its paired native accept/cancel
- * methods clear it after publishing their normal frontend notifications. */
-void carbon_addons_host_text_begin(Cpu *c, void (*original)(Cpu *)) {
-    if (c->ecx == TEXT_HOST) {
-        ++text_epoch;
-        carbon_addons_host_text_restart();
-    }
-    original(c);
-}
 static uint32_t text_call(Cpu *c, uint32_t function, uint32_t self, unsigned n, const uint32_t *args) {
     Cpu copy = *c;
     copy.ecx = self;
     return call_guest(&copy, function, (int)n, args);
+}
+
+static void seed_alias(Cpu *c) {
+    /* 005CD120 state 1B opens the new-alias draft. State 1D commits the
+     * accepted text to the profile. Only the edit buffer is written here. */
+    uint32_t flow = M32(ALIAS_FLOW);
+    if (!flow || M32(flow + 4) != CREATE_ALIAS) return;
+    uint32_t field = M32(TEXT_HOST + 0x27C);
+    if (!field || M32(field + 4) != TEXT_ALIAS) return;
+    uint32_t wide = M32(field + 8);
+    unsigned capacity = M32(field + 0x0C), limit = M32(field + 0x10);
+    if (!wide || M16(wide) || capacity < 2 || !limit) return;
+    if (limit >= capacity) limit = capacity - 1;
+    if (limit > 155) limit = 155;
+
+    struct passwd account, *result = NULL;
+    char storage[4096];
+    const char *name = "PLAYER";
+    if (!getpwuid_r(getuid(), &account, storage, sizeof storage, &result) &&
+        result && result->pw_name)
+        name = result->pw_name;
+    unsigned length = 0;
+    for (; *name && length < limit; ++name) {
+        uint32_t ch = (unsigned char)*name;
+        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+        if (ch >= 32 && (text_call(c, 0x00570340u, field, 1, &ch) & 0xFF))
+            M16(wide + 2 * length++) = (uint16_t)ch;
+    }
+    if (!length) {
+        for (const char *fallback = "PLAYER"; *fallback && length < limit; ++fallback)
+            M16(wide + 2 * length++) = (unsigned char)*fallback;
+    }
+    M16(wide + 2 * length) = 0;
+    M32(field + 0x1C) = length;
+    /* Native initial text is replaced by the first edit. Keep that flag. */
+    text_call(c, 0x005AFF30u, field, 0, NULL);
+}
+
+/* 005C51B0 creates the edit field at +27C. Its paired native accept/cancel
+ * methods clear it after publishing their normal frontend notifications. */
+void carbon_addons_host_text_begin(Cpu *c, void (*original)(Cpu *)) {
+    int text_host = c->ecx == TEXT_HOST;
+    if (text_host) {
+        ++text_epoch;
+        carbon_addons_host_text_restart();
+    }
+    original(c);
+    if (text_host) seed_alias(c);
 }
 
 static void accept_alias(Cpu *c) {
@@ -50,9 +96,15 @@ static void accept_alias(Cpu *c) {
     text_call(c, 0x005F2960u, engine, 5, notify);
 }
 
+int carbon_addons_host_text_hidden(void) {
+    uint32_t field = M32(TEXT_HOST + 0x27C);
+    return field && field == hidden_field && hidden_epoch == text_epoch;
+}
+void carbon_addons_host_text_show(void) { hidden_field = 0; }
+
 int carbon_addons_host_text_snapshot(Cpu *c, OskCapture *out) {
     uint32_t field = M32(TEXT_HOST + 0x27C);
-    if (!field) return 0;
+    if (!field || carbon_addons_host_text_hidden()) return 0;
     memset(out, 0, sizeof *out);
     out->active = 1; out->target = field; out->generation = text_epoch;
     out->owner = osk_last_pad(); out->player = 0;
@@ -85,6 +137,11 @@ void carbon_addons_host_text_event(Cpu *c, uint32_t target, int action, unsigned
     if (!target || M32(TEXT_HOST + 0x27C) != target) return;
     if (action == OSK_ACCEPT && M32(target + 4) == TEXT_ALIAS) {
         accept_alias(c);
+        return;
+    }
+    if (action == OSK_CANCEL && M32(target + 4) == TEXT_ALIAS) {
+        hidden_field = target;
+        hidden_epoch = text_epoch;
         return;
     }
     if (action == OSK_ACCEPT || action == OSK_CANCEL) {

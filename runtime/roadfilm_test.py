@@ -266,7 +266,7 @@ def main():
     # Frozen independently of branch/HEAD; update only after reviewing Retail changes.
     retail_hashes = {
         'mat_replace': '090cc8b487bfc4667782ada08b4f0757ce78ae0f3f053d538510d3e8ea50a45c',
-        'mat_replace_profile': '2934e2540fbb90d18704ceff64e1988564a5f46979869d9d42c0f60092b51670',
+        'mat_replace_profile': '43016d2fab7abbdb5257632ced5dc7a1806d069e4b144cf787ac32b94781461e',
         'ripple_ps_patch': 'fbbf76c726eb97bc62f15ab1346cf4515b2ef73ffc7277e5519db56cc1dbb7c9',
         'ripple_vs_patch': 'cd797d941897840f75e188cf90858039412f77930a326fd424b7231386635c29',
     }
@@ -285,7 +285,7 @@ def main():
     assert 'roadfilm_draw(ps->tokens_hash, dev.psc[1][3])' in renderer
     assert 'MAT_VARIANT_ROAD_FILM ? mat_roadfilm_shader' in renderer
     row = re.search(r'static Setting s_roadfilm = .*?\n.*?\n.*?\n.*?;', (RUNTIME / 'settings_port.c').read_text(), re.S)[0]
-    assert all(x in row for x in ('.category = SET_PICTURE', '"Wet road reflection"', '.def = 0', '.apply = roadfilm_set'))
+    assert all(x in row for x in ('.category = SET_WORLD', '"Wet road reflection"', '.def = 0', '.apply = roadfilm_set'))
     assert '{"graphics.road_film", "0", "0"}' in (RUNTIME / 'settings.c').read_text()
     math_init = src.split('static const char roadfilm_math[] =', 1)[1].split('\n\nchar *roadfilm_patch', 1)[0]
     math_msl = ''.join(ast.literal_eval(x) for x in re.findall(r'"(?:[^"\\]|\\.)*"', math_init))

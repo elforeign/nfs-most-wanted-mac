@@ -72,6 +72,8 @@ void f_0056CB20(Cpu *c) {
 }
 void f_0056CD20(Cpu *c) { M32(c->ecx + 0x28) = M32(c->esp + 4); }
 void f_00574BC0(Cpu *c) { MF32(c->ecx + 0x84) += 0.01f; }
+void f_00524850(Cpu *c) { c->eax = 0; } // no calibration group in this fixture
+UNUSED_ORIG(f_00564BC0)
 void f_007696B0(Cpu *c) { M32(tod.object + 8) = M32(c->esp + 4); ++phase_writes; }
 void f_00588860(Cpu *c) {
     uint32_t widget = M32(c->esp + 4);

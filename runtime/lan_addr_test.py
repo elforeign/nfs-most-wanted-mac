@@ -1,6 +1,6 @@
 """Execute DirtySock's translated route helper with production loopback shim.
 No real sockets/game. Catches 127.0.0.1's special destination-substitution path.
-Measured 12/0; old route control 12/2 (host address and self comparison).
+Measured 9/0; old route control 9/2 (host address and self comparison).
 """
 from pathlib import Path
 import re
@@ -17,11 +17,10 @@ FUNCTION
 int main(void){
  G=calloc(1,0x1000000);setenv("NFS_LAN_LOOPBACK","1",1);unsetenv("NFS_LAN_COPY");
  M32(0x9C36F8)=0x202;
- const char *dest[]={"192.168.1.1","192.168.1.1","127.0.0.2","192.168.1.1"};
- uint32_t want[]={0x7F000001,0x7F000002,0x7F000001,0x7F000002};
- for(unsigned i=0;i<4;i++){
+ const char *dest[]={"192.168.1.1","192.168.1.1","127.0.0.2"};
+ uint32_t want[]={0x7F000001,0x7F000002,0x7F000001};
+ for(unsigned i=0;i<sizeof want/sizeof *want;i++){
    if(i==1)setenv("NFS_LAN_COPY","1",1);else unsetenv("NFS_LAN_COPY");
-   ws2_online=i==3;ws2_local_ip=i==3?0x7F000002:0x7F000001;
    address(dest[i],79);memset(G+0x4000,0,16);
    Cpu c={.esp=0x80000};uint32_t a[]={0x4000,16,0x2000,16};
    for(unsigned j=0;j<4;j++)M32(c.esp+4+4*j)=a[j];

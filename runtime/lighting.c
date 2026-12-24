@@ -57,7 +57,7 @@ static int wl_mode(void) {
 }
 
 static const char *const kTunnel[] = {"Original", "Keep", "Keep + sky light"}, *const kTunnelV[] = {"pc", "keep", "sky"};
-static Setting s_tunnel = {.id = "graphics.tunnel_shadows", .category = SET_WORLD, .order = 30, .label = "Tunnel shadows",
+static Setting s_tunnel = {.id = "graphics.tunnel_shadows", .category = SET_LIGHTING, .order = 30, .label = "Tunnel shadows",
     .help = "Original fades sun shadows out inside tunnels, while Keep retains the mapped shadows there (roof coverage still matters). "
             "Keep + sky light also lets a car in a cast shadow lose only the sun, keeping its two fill lights.",
     .type = SET_CHOICE, .choices = kTunnel, .values = kTunnelV, .nchoices = 3,

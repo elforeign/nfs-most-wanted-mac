@@ -70,7 +70,7 @@ void render_query_issue(Obj *q, uint32_t flags) {
     Obj *a = obj(q_active);
     if (a && (flags & 2)) render_query_issue(a, 1);      // one query counts at a time (D3D9 doesn't nest them either)
     if (flags & 2) {
-        q->q_state = 1; q->q_nseg = 0; q->q_cached = 0;
+        q->q_state = 1; q->q_nseg = 0; q->q_sun_area = 0; q->q_cached = 0;
         q_active = q->guest;
         ++stat_q_issued;
         if (enc) query_segment();                        // else the next pass starts counting (begin_pass)
@@ -146,6 +146,10 @@ int render_query_result(Obj *q, uint32_t *pixels, int sun) {
     if (in_flight(q->q_serial)) return 0;
     uint64_t n = 0;
     for (uint32_t i = 0; i < q->q_nseg; ++i) n += ((uint64_t *)vis_buf.contents)[q->q_slot[i]] / (q->q_samples[i] ? q->q_samples[i] : 1);
+    if (diag_on) diag_event("query samples serial=%llu passed=%llu disc_area=%u",
+                            (unsigned long long)q->q_serial, (unsigned long long)n, q->q_sun_area);
+    // Normalize before caching so deferred reads use the issuing viewport.
+    if (q->q_sun_area) n = (n * 1024 + q->q_sun_area / 2) / q->q_sun_area;
     q->q_result = n > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)n;
     q->q_cached = 1;
     ++stat_q_read;

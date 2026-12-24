@@ -1,3 +1,7 @@
+// Rival at zero direct light, no strip: 1.0000 with NFS_DUSK_GROUND=off, 0.2784 enabled.
+// Grounded partial pixels 15 -> 5. Bumper transmission .2471 with the old caster fixture, >.85 isolated.
+// Old edges -> filtered, parked contact .07528 -> .00000, 2x sky error .20088 -> .05186.
+// Car ramp 1/1 -> 3/5 pixels, dark pixels at (500,4550) over 16 headings 29952 -> 0.
 // Metal fixture luma: world .23922, vehicle .32157, open 1.00000.
 // With HDR active, 2/2 directional composite pipelines are ready at startup.
 // The former lazy composite path leaves 0/2 ready (exit 1).
@@ -15,9 +19,13 @@
 // Forward lighting keeps clear pixels at 1.00000 and a vehicle shadow at
 // .60000 in daylight or .90980 under overcast light; legacy gives .32157.
 // The directional mask keeps proxy-covered pixels at 1.00000 vs .25882.
-// Car contact alpha under/beside is .41176/.00000 with sun coverage and
-// .59216/.00000 with beam coverage. No contact gives .00000/.00000;
-// no fade leaves .83922/.83922. Both controls fail the same threshold.
+// A black decal over uniform shaded road leaves 1 - alpha of the open light.
+// At 0.59 m the old decal alpha was .92157, the fade gives .13333.
+// Zero sun at 4 m: 1.0000 open, .9490 under the airborne car.
+// Two metres up, the projected edge has 17 partial pixels (point light 1).
+// Without a decal, raised strip .6196 -> .0431, road .7137 -> .0353.
+// Under/open with ray sun: .58824 when contact replaces the decal, .07843 fixed.
+// No contact leaves the road bright, no fade darkens the road beside the car.
 // Inside one world shadow a right-angle ridge reads .32157 like its faces
 // (1.00000 when a pixel no cell agrees with takes the open value), and a
 // vehicle fold across the terminator reads .70980 like its face (.76863 when
@@ -25,6 +33,8 @@
 // A near face toward the eye in a world shadow reads .32157 at the world
 // origin and 4 km out (1.00000 out there when the normal comes from the
 // difference of two unprojected positions).
+// Side panel vs exposed road in 255 at 90 degrees: 0 vs 102 on the
+// original floor projection, 154 vs 0 with body clearance.
 #include "rt_sun.m"
 #include "car_shadow_msl.h"
 #include "hdrclip.h"
@@ -38,12 +48,22 @@ static const char *variant;
 static const SunLighting *lighting;
 static id<MTLBuffer> depth_image;
 static float zoom=1, origin;
+static int downward;
 uint64_t frame_serial;
 uint32_t q_active;
 uint8_t *G;
 int diag_on = 1, gpt_on;
 int car_shadow_enabled;
-RenderTex ad_rt;
+int car_shadow_roll = 1;
+RenderTex ad_rt, bb_rt;
+static simd_float4x4 wall_view;
+static simd_float3 sun={.6,0,-.8};
+static simd_float4 player;
+CarGround car_shadow_player(void) {
+    const char *ground=getenv("NFS_CAR_GROUND_SHADOW");
+    if (ground && !strcmp(ground,"off")) return (CarGround){0};
+    return (CarGround){player,{1,0,0,2},{0,1,0,.9f}};
+}
 
 int postfx_look_variant(const char *v) { return variant && !strcmp(variant,v); }
 int postfx_look_listed(const char *v) { return 0; }
@@ -72,11 +92,17 @@ void rt_native_encode(id<MTLCommandBuffer> buffer, RTNativeEncode fn, const void
 int rt_vehicles_has_cutouts(void) { return 0; }
 int rt_vehicles_prepare_shadows(id<MTLCommandBuffer> command) { return 1; }
 void car_shadow_prepare_sun(void) { abort(); }
-int daynight_bounce_live(void) { return 0; }
+static int dusk;
+int daynight_bounce_live(void) { return dusk; }
+static CarGround rolled_rival = {{0,0,-4.94f,1},{1,0,0,2},{0,1,0,.9f}};
+unsigned car_shadow_nearby(const CarGround **cars) {
+    *cars = &rolled_rival;
+    return 1;
+}
 float daynight_lamp_level(void) { return 0; }
 void lighting_particle_scene(float ambient[3], float sun[3], float direction[3]) { abort(); }
 void end_pass(void) {}
-void msaa_resolve(RenderTex *r) { if (r->ms) abort(); }
+void msaa_resolve(RenderTex *r) { if (r->stale) abort(); }
 void ensure_cmd(void) { if (!cmd) abort(); }
 Obj *obj(uint32_t a) { return NULL; }
 RenderTex *gpu_tex(Obj *o) { return NULL; }
@@ -155,11 +181,13 @@ static id<MTLTexture> texture(MTLPixelFormat format) {
 static void frame(RenderTex *scene, RenderTex *depth, id<MTLBuffer> result, float eye) {
     ++frame_serial;
     simd_float4x4 vp = {.columns={{zoom,0,0,0},{0,zoom,0,0},{0,0,1,1},{-eye-zoom*origin,0,-.5,0}}};
+    if (wall_view.columns[2].y) vp=wall_view;
+    if (downward) vp.columns[2] *= -1;
     memcpy(G+PLATFORM+0x80,&vp,sizeof vp);
     cmd = [queue commandBuffer];
     MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
     p.colorAttachments[0].texture = scene->tex;
-    p.colorAttachments[0].clearColor = MTLClearColorMake(1,1,1,1);
+    p.colorAttachments[0].clearColor = MTLClearColorMake(depth->ms?.59:1,1,1,1);
     p.colorAttachments[0].loadAction = MTLLoadActionClear;
     p.colorAttachments[0].storeAction = MTLStoreActionStore;
     p.depthAttachment.texture = depth->tex;
@@ -174,7 +202,7 @@ static void frame(RenderTex *scene, RenderTex *depth, id<MTLBuffer> result, floa
             destinationOrigin:MTLOriginMake(0,0,0)];
         [b endEncoding];
     }
-    CHECK(sun_post(scene,depth,surface,PLATFORM,(simd_float3){.6,0,-.8},.68f,lighting,0));
+    CHECK(sun_post(scene,depth,surface,PLATFORM,dusk==2?(simd_float3){.14f,0,.99f}:dusk?(simd_float3){1,0,0}:downward?(simd_float3){.6,0,.8}:sun,.68f,lighting,0));
     id<MTLBlitCommandEncoder> b = [cmd blitCommandEncoder];
     [b copyFromTexture:scene->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
         sourceSize:MTLSizeMake(WIDTH,HEIGHT,1) toBuffer:result destinationOffset:0
@@ -206,7 +234,7 @@ static void foliage_fixture(int raw) {
     id<MTLBuffer> result=[mtl newBufferWithLength:sizeof(input) options:MTLResourceStorageModeShared];
     foliage_mask=nil;
     cmd=[queue commandBuffer];
-    id<MTLTexture> filtered=raw?source:sun_foliage_mask(source);
+    id<MTLTexture> filtered=raw?source:sun_foliage_mask(source,1);
     id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
     [blit copyFromTexture:filtered sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
         sourceSize:MTLSizeMake(columns,rows,1) toBuffer:result destinationOffset:0
@@ -222,7 +250,7 @@ static void foliage_fixture(int raw) {
     foliage_mask=nil;
 }
 
-static void car_contact_fixture(int mode, int beam) {
+static void car_contact_fixture(int mode, int beam, float height) {
     static const char source[] =
         "struct In { float4 pos [[position]]; };\n"
         "struct Out { float4 c0 [[color(0)]]; };\n"
@@ -232,7 +260,7 @@ static void car_contact_fixture(int mode, int beam) {
         "static bool alpha_test(uint, float, float) { return true; }\n"
         "fragment Out sm_main(In pi [[stage_in]]) {\n"
         "    struct {uint alpha_func; float alpha_ref;} aux = {0,0};\n"
-        "    Out o = { float4(0,0,0,.84f) };\n"
+        "    Out o = { float4(0,0,0,.92f) };\n"
         "    if (aux.alpha_func && !alpha_test(aux.alpha_func, o.c0.w, aux.alpha_ref)) discard_fragment();\n"
         "    return { float4(o.c0.www,1) };\n"
         "}\n";
@@ -247,11 +275,11 @@ static void car_contact_fixture(int mode, int beam) {
     desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> pipeline = [mtl newRenderPipelineStateWithDescriptor:desc error:&error];
     if (!pipeline) { NSLog(@"car contact pipeline: %@",error); CHECK(pipeline); return; }
-    NSArray *car = blocker(0,1,.26f,0x7f);
+    NSArray *car = blocker(0,1,height,0x7f);
     id<MTLTexture> mask = texture(MTLPixelFormatRGBA8Unorm);
     id<MTLBuffer> readback = [mtl newBufferWithLength:WIDTH*HEIGHT*4 options:MTLResourceStorageModeShared];
     CarShadowParams params = {.inverse=matrix_identity_float4x4,
-        .viewport={2.f/WIDTH,-2.f/HEIGHT,-1,1}, .control={1,0,1,mode}};
+        .viewport={2.f/WIDTH,-2.f/HEIGHT,-1,1}, .control={mode==5?1:2,0,1,mode}};
     params.inverse.columns[0].x = 2;
     if (beam) {
         params.control.x = 0;
@@ -280,7 +308,12 @@ static void car_contact_fixture(int mode, int beam) {
     finish();
     float under = pixel(readback,WIDTH/2,HEIGHT/2), beside = pixel(readback,WIDTH-2,HEIGHT/2);
     printf("car contact mode %d: under %.5f beside %.5f beam %d\n",mode,under,beside,beam);
-    CHECK(under>.20f && under<.65f && beside<.05f);
+    if (height > .5f) {
+        CHECK(under > .01f && under < .35f);
+        return;
+    }
+    if (!beam) printf("under/open %.5f (limit < .12)\n",1.f-under);
+    CHECK((beam ? under>.20f && under<.65f : 1.f-under<.12f) && beside<.05f);
 }
 
 static float movement(RenderTex *scene, RenderTex *depth, id<MTLBuffer> result, const char *mode) {
@@ -298,6 +331,110 @@ static float movement(RenderTex *scene, RenderTex *depth, id<MTLBuffer> result, 
     return change/(32*16);
 }
 
+// Vertical wall ending at the centre of column 48. One sample each of .38 wall and .80 sky.
+static id<MTLTexture> edge_depth(void) {
+    MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+        width:WIDTH height:HEIGHT mipmapped:NO];
+    d.textureType=MTLTextureType2DMultisample;
+    d.sampleCount=2;
+    d.storageMode=MTLStorageModePrivate;
+    d.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
+    id<MTLTexture> z=[mtl newTextureWithDescriptor:d];
+    NSString *src=@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 vs(uint v[[vertex_id]]) {return float4(1.f/96-(v==1?4:0),v==2?3:-1,.9,1);}";
+    NSError *error=nil;
+    id<MTLLibrary> lib=[mtl newLibraryWithSource:src options:nil error:&error];
+    MTLRenderPipelineDescriptor *pipe=[MTLRenderPipelineDescriptor new];
+    pipe.vertexFunction=[lib newFunctionWithName:@"vs"];
+    pipe.rasterSampleCount=2;
+    pipe.depthAttachmentPixelFormat=d.pixelFormat;
+    id<MTLRenderPipelineState> ps=[mtl newRenderPipelineStateWithDescriptor:pipe error:&error];
+    MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];
+    ds.depthWriteEnabled=YES;
+    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    pass.depthAttachment.texture=z;
+    pass.depthAttachment.loadAction=MTLLoadActionClear;
+    pass.depthAttachment.clearDepth=1;
+    pass.depthAttachment.storeAction=MTLStoreActionStore;
+    cmd=[queue commandBuffer];
+    id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:ps];
+    [e setDepthStencilState:[mtl newDepthStencilStateWithDescriptor:ds]];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    finish();
+    return z;
+}
+
+static void shadow_edges(RenderTex *scene, RenderTex *depth, id<MTLBuffer> result) {
+    SunLighting terms={{0,0,0},{1,1,1}};
+    lighting=&terms;
+    variant=NULL;
+    world_scene=blocker(100,1,3,0xff);
+    vehicle_scene=blocker(0,2,4.6,0xbf);
+    float last[16],change=0;
+    for(int i=0;i<=32;i++) {
+        frame(scene,depth,result,0);
+        for(int j=0;j<16;j++) {
+            float a=pixel(result,57,24+j);
+            if(i) change+=fabsf(a-last[j]);
+            last[j]=a;
+        }
+    }
+    change/=512;
+    printf("parked contact change %.5f\n",change);
+    CHECK(change<=.01f);
+
+    terms=(SunLighting){{1,1,1},{.288f,.288f,.288f}};
+    vehicle_scene=blocker(100,1,3,0xff);
+    world_scene=blocker(1,12,2,0xff);
+    depth->ms=edge_depth();
+    frame(scene,depth,result,0);
+    float error=fabsf(pixel(result,48,32)-(.8f+.38f*.5f)*.5f);
+    printf("2x wall against sky error %.5f\n",error);
+    CHECK(error<.1f);
+    depth->ms=nil;
+
+    world_scene=blocker(100,1,3,0xff);
+    terms=(SunLighting){{1,1,1},{0,0,0}};
+    lighting=&terms;
+    zoom=24;
+    int width[2]={0};
+    for(int i=0;i<2;i++) {
+        float gap=i?2.f:.4f;
+        vehicle_scene=blocker(.5f+.75f*(gap-.035f),1,5-gap,0xff);
+        frame(scene,depth,result,0);
+        for(int x=32;x<64;x++) {
+            float a=pixel(result,x,32);
+            width[i]+=a>.39f && a<.93f;
+        }
+    }
+    printf("vehicle 10-90 ramp %d to %d pixels\n",width[0],width[1]);
+    CHECK(width[0]>=2 && width[0]<=4 && width[1]>width[0]);
+    zoom=1;
+
+    vehicle_scene=blocker(100,1,3,0xff);
+    depth_image=[mtl newBufferWithLength:WIDTH*HEIGHT*4 options:MTLResourceStorageModeShared];
+    int dark=0;
+    for(int i=0;i<16;i++) {
+        float c=cosf(i*.39f),s=sinf(i*.39f),w=-500*c-4550*s;
+        wall_view=(simd_float4x4){.columns={{-s,0,c,c},{c,0,s,s},{0,1,0,0},
+            {500*s-4550*c,0,w-.5f,w}}};
+        sun=(simd_float3){-c,-s,0};
+        float x=500+160*c,y=4550+160*s;
+        float a=x-400*s,b=y+400*c,h=x+400*s,k=y-400*c;
+        float wall[6][3]={{a,b,-400},{h,k,-400},{a,b,400},{a,b,400},{h,k,-400},{h,k,400}};
+        world_scene=mesh(wall,2,0xff);
+        for(int j=0;j<WIDTH*HEIGHT;j++) ((float *)depth_image.contents)[j]=1-.5f/160;
+        frame(scene,depth,result,0);
+        for(int j=0;j<WIDTH*HEIGHT;j++) dark+=pixel(result,j%WIDTH,j/WIDTH)<.93f;
+    }
+    printf("far wall dark pixels %d across 16 headings\n",dark);
+    CHECK(!dark);
+    depth_image=nil;
+    lighting=NULL;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     mtl = MTLCreateSystemDefaultDevice();
     if (!mtl.supportsRaytracingFromRender) {
@@ -306,13 +443,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     CHECK(rt_sun_requested());                 // Most Wanted default On (owner 12-05); the fixture builds MW
     queue = [mtl newCommandQueue];
+    const char *look = getenv("BOOT_DIAG_LOOK_AB");
+    car_shadow_roll = !look || strcmp(look,"rollbaseline") != 0;
     if (argc > 1 && atoi(argv[1]) == 4) {
         foliage_fixture(1);
         return failures != 0;
     }
-    car_contact_fixture(argc > 1 ? atoi(argv[1]) : 1,0);
+    car_contact_fixture(argc > 1 ? atoi(argv[1]) : 1,0,.26f);
+    car_contact_fixture(argc > 1 ? atoi(argv[1]) : 1,0,.59f);
     if (argc > 1) return failures != 0;
-    car_contact_fixture(1,1);
+    car_contact_fixture(1,1,.26f);
     G = calloc(1,1024);
     float_scene_on = 1;
     rt_sun_warm();
@@ -487,7 +627,148 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK(flat[1]<flat[0]+.04f);
     depth_image=nil;
     origin=0;
+    // Project a caster two metres above the road. Count partial coverage at
+    // a magnification where the original point light spans just one grid cell.
+    world_scene=blocker(100,1,2,0xff);
+    vehicle_scene=blocker(2,1,3,0xbf);
+    zoom=12;
+    int partial[2]={0};
+    for (int on=0;on<2;++on) {
+        player=(simd_float4){2,0,3,on};
+        frame(&scene,&depth,result,0);
+        for(unsigned x=0;x<WIDTH;++x) {
+            float v=pixel(result,x,32);
+            partial[on]+=v>.36f && v<.96f;
+        }
+        CHECK(pixel(result,80,32)<.4f && pixel(result,10,32)>.98f);
+    }
+    printf("airborne edge pixels old %d new %d\n",partial[0],partial[1]);
+    CHECK(partial[1]>partial[0]+2);
+
+    // Same caster, but the player's lower face now lies on the receiver.
+    // Offset it sideways so the contact footprint misses the scan line.
+    player=(simd_float4){2,2,5,1};
+    frame(&scene,&depth,result,0);
+    int grounded=0;
+    for(unsigned x=0;x<WIDTH;++x) {
+        float v=pixel(result,x,32);
+        grounded+=v>.36f && v<.96f;
+    }
+    printf("grounded partial pixels %d vs filter %d\n",grounded,partial[0]);
+    CHECK(grounded==partial[0]);
+
+    // No strip is submitted. A 10 cm raised strip crosses the road beneath
+    // the car. In shade, even a frame without direct light needs contact.
+    downward=1;
+    zoom=4;
+    depth_image=[mtl newBufferWithLength:WIDTH*HEIGHT*4 options:MTLResourceStorageModeShared];
+    zbuf=depth_image.contents;
+    for(int y=0;y<HEIGHT;++y) for(int x=0;x<WIDTH;++x)
+        zbuf[y*WIDTH+x]=1.f-.5f/(x>=42 && x<54 ? 4.9f : 5.f);
+    vehicle_scene=blocker(0,1.8f,-4.68f,0xbf);
+    float kerb[2],road[2];
+    variant="rtsuncontact";
+    for(int on=0;on<2;++on) {
+        player=(simd_float4){0,0,-4.94f,on};
+        frame(&scene,&depth,result,0);
+        kerb[on]=pixel(result,48,32);
+        road[on]=pixel(result,36,32);
+    }
+    printf("kerb %.4f -> %.4f road without strip %.4f -> %.4f\n",kerb[0],kerb[1],road[0],road[1]);
+    CHECK(kerb[0]>.5f && kerb[1]<.15f);
+    CHECK(road[0]>.5f && road[1]<.15f);
+    CHECK(fabsf(kerb[1]-road[1])<.05f);
+    vehicle_scene=blocker(100,1,-2,0xbf);
+    player.x=2.05f;
+    frame(&scene,&depth,result,0);
+    float bumper=pixel(result,48,32);
+    printf("bumper %.4f\n",bumper);
+    CHECK(bumper>.85f);
+    vehicle_scene=blocker(0,1.8f,-4.68f,0xbf);
+    player=(simd_float4){0,0,-4.25f,1};
+    frame(&scene,&depth,result,0);
+    float landing=pixel(result,48,32);
+    player.z=-3.5f;
+    frame(&scene,&depth,result,0);
+    float flight=pixel(result,48,32);
+    printf("flight %.4f landing %.4f grounded %.4f\n",flight,landing,kerb[1]);
+    CHECK(flight>landing+.1f && landing>kerb[1]+.1f);
+    // An airborne car blocks sky even with zero direct light. Remove the
+    // mesh so the old short contact ray cannot masquerade as sky occlusion.
+    vehicle_scene=blocker(100,1,-2,0xbf);
+    player=(simd_float4){0,0,-.9f,0};
+    frame(&scene,&depth,result,0);
+    float open_sky=pixel(result,48,32);
+    player.w=1;
+    frame(&scene,&depth,result,0);
+    float blocked_sky=pixel(result,48,32);
+    printf("sky at 4 m %.4f -> %.4f\n",open_sky,blocked_sky);
+    CHECK(blocked_sky<open_sky-.03f && blocked_sky>open_sky-.15f);
+    // With the player away, a rival still blocks sky at the horizon.
+    // No strip, direct light or mesh contact can darken this receiver.
+    player=(simd_float4){10,0,-4.94f,1};
+    lighting=&daylight;
+    dusk=1;
+    frame(&scene,&depth,result,0);
+    float rival=pixel(result,36,32);
+    printf("dusk rival %.4f\n",rival);
+    CHECK(rival<.4f);
+    // Moon or shaded noon: the light is high and gives this road nothing. The sky the car blocks is the same as at
+    // dusk (it was dropped above 43 degrees, which left cars floating at night). Half of it is blocked at the bumper.
+    const SunLighting moonlit={.direct={0,0,0},.ambient={.6f,.6f,.6f}};
+    float high[3];
+    lighting=&moonlit; dusk=2;
+    frame(&scene,&depth,result,0); high[0]=pixel(result,36,32);
+    CarGround upright=rolled_rival;
+    rolled_rival.center.x=100.f;
+    frame(&scene,&depth,result,0); high[2]=pixel(result,36,32);
+    rolled_rival=upright;
+    variant="contactlow"; frame(&scene,&depth,result,0); high[1]=pixel(result,36,32); variant="rtsuncontact";
+    printf("high light rival %.4f, only at low sun %.4f, no car %.4f\n",high[0],high[1],high[2]);
+    CHECK(high[0]<.4f && high[1]>.9f && high[2]>.9f);
+    // The same by day. In the shade of a wall the road has sky light only, so the car darkens it by the same share as
+    // under the moon. In the sun the direct light stays whole: only the sky's part goes.
+    float day[4];
+    lighting=&daylight; variant=NULL;
+    frame(&scene,&depth,result,0); day[0]=pixel(result,36,32);
+    world_scene=blocker(0,12,-1,0xff);
+    frame(&scene,&depth,result,0); day[1]=pixel(result,36,32);
+    rolled_rival.center.x=100.f;
+    frame(&scene,&depth,result,0); day[3]=pixel(result,36,32);
+    world_scene=blocker(100,1,2,0xff);
+    frame(&scene,&depth,result,0); day[2]=pixel(result,36,32);
+    rolled_rival=upright; variant="rtsuncontact";
+    printf("day rival: sun %.4f of %.4f, shade %.4f of %.4f\n",day[0],day[2],day[1],day[3]);
+    CHECK(day[3]<day[2]-.2f && fabsf(day[1]/day[3]-high[0]/high[2])<.03f);
+    CHECK(day[0]>day[2]-day[3]);
+    lighting=&daylight; dusk=1;
+    // Flat road, no mesh or decal. Roll about -Y. Move the two probes
+    // over the same receiver so raster phase and clearance are identical.
+    depth_image=nil;
+    for (int angle=0; angle<=180; angle+=45) {
+        float s=sinf(angle*M_PI/180), c=cosf(angle*M_PI/180);
+        for (int h=0; h<3; ++h) {
+            float lift=h==0 ? 0 : h==1 ? .3f : 1.f;
+            int dark[2];
+            for (int side=0; side<2; ++side) {
+                float x=angle==90 ? (side ? .55f : -.625f) :
+                    (side ? .7f : -.7f)*c - (angle>90 ? 1.25f*s : 0);
+                float z=lift+.9f*s+1.25f*fmaxf(-c,0);
+                rolled_rival=(CarGround){{-x,0,z-5,angle ? 2.25f : 1},{0,-1,0,2},{c,0,s,.9f}};
+                frame(&scene,&depth,result,0);
+                dark[side]=255-lroundf(127.5f*(pixel(result,47,32)+pixel(result,48,32)));
+            }
+            printf("roll %d lift %.1f near %d far %d\n",angle,lift,dark[0],dark[1]);
+            if (angle==90 && !h) CHECK(dark[0]>dark[1]+50);
+        }
+    }
+    dusk=0;
+    lighting=NULL;
+    player=(simd_float4){0};
     zoom=1;
+    downward=0;
+    depth_image=nil;
+    shadow_edges(&scene,&depth,result);
     free(G);
     return failures!=0;
 } }

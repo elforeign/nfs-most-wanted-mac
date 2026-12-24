@@ -22,7 +22,7 @@ typedef struct {
 
                                                                                   
 extern int car_locallight_on;
-extern int car_lamp_reflections_on;
+extern int car_lamp_reflections_on, car_light_sum_on;
 int car_lamp_reflections_active(void);
 static inline int car_locallight_enabled(void) { return car_locallight_on; }
 // Entry points leave feature state and output buffers untouched while Off.

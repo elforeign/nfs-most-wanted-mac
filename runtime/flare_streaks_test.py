@@ -11,6 +11,7 @@ Broken runs (exit 1 each): the per-frame delta without the frame-time scale fail
 the earlier offset (quad centred mid-streak) fails the gap check (core 0.6934 m from the lamp); the earlier
 edge mapping (the billboard's own spun texture axes) samples outside the texture on a 45-degree billboard (UV
 -0.1923..1.1923, a hard edge where it clamps) where the fix stays at 0..1 with the long edges on the border.
+Bypassing streaks in the polygon hook changes 0/3 frames instead of 2/3.
 Default: with NFS_FLARE_STREAKS unset (day-night on, night) the hook changes 2 of 3 frames; the old Off default
 (unset reads as off) changes 0 and fails (exit 1); an explicit off still changes 0.
 With NFS_FLARE_SOFT_HEAD=on, the added streak's normalized luma jump at the texture core is 0.0000 (limit 1/255).
@@ -33,6 +34,7 @@ HARNESS = r'''
 #include <string.h>
 uint8_t *G;
 int diag_on=0;
+void daynight_head_poly(Cpu *c) { (void)c; abort(); }
 uint64_t frame_serial=10;
 static float level=1;
 float daynight_lamp_level(void) { return level; }
@@ -53,6 +55,8 @@ uint32_t call_guest(Cpu *c,uint32_t fn,int n,const uint32_t *args) {
 static int fake_clock(int id,struct timespec *ts) { (void)id; ts->tv_sec=0; ts->tv_nsec=(long)(frame_serial%60)*16666667L; return 0; }
 #define clock_gettime fake_clock
 #include TEST_SOURCE
+static void f_006BE750_orig(Cpu *c) { (void)c; }
+#include "polygon.inc"
 #define CHECK(x) do { if(!(x)) { ++failures; printf("FAIL line %d: %s\n",__LINE__,#x); } } while(0)
 static const float LAMP[3]={6,4,20};
 static void camera(StreakCamera *s,float z,double t,uint64_t serial) {
@@ -103,7 +107,7 @@ static int hook_changes(const char *on,const char *dn,float lv) {
         uint8_t before[0x90]; memcpy(before,G+poly,0x90);
         Cpu c={.esp=esp,.ebp=ebp,.ecx=view};
         submits=0;
-        flare_streaks_poly(&c);
+        f_006BE750(&c);
         if (submits) {
             CHECK(submits <= 2 && !memcmp(submitted[0], before, sizeof before));
             // At the centre of the leading edge the texture is at its peak. Normalize to untapered luma.
@@ -152,6 +156,11 @@ def run():
     with tempfile.TemporaryDirectory(prefix='flarestreaks-') as tmp:
         temp = Path(tmp)
         (temp / 'harness.c').write_text(HARNESS)
+        # Exercise the game's actual entry through the diagnostics-off return.
+        sky = (RUNTIME / 'daynight_sky.c').read_text()
+        start = sky.index('void f_006BE750(Cpu *c) {')
+        end = sky.index('    int flare =', start)
+        (temp / 'polygon.inc').write_text(sky[start:end] + '    abort();\n}\n')
         text = SOURCE.read_text()
         rate = text.replace('EXPOSURE / (float)dt', 'EXPOSURE * 60')
         offset = text.replace('float sa[4] = {0, 0, len, len}, sb[4] = {-w, w, w, -w};',

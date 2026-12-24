@@ -11,4 +11,5 @@ char *particles_physical_shader(char *source);
 void particles_physical_constants(MatConsts *out, unsigned view_id, const uint32_t viewport[4]);
 void particles_physical_lamp(Cpu *cpu);
 void particles_physical_lamps(ParticleLamps *out);
+void particles_physical_sky(const uint8_t *data, const float up[6][3]);
 void lighting_particle_scene(float ambient[3], float sun[3], float direction[3]);

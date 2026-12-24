@@ -5,6 +5,7 @@ Scratch (including ten-second WAVs, float responses and failure logs) is retaine
 The three deliberately broken production merges must exit nonzero. See README for measured results.
 Environment-switch proof: Off -16.901/-15.401 dB swap blocks (PC/X360), On
 -1.206..+0.149/-0.686..+0.277 dB against the authored steady-level fade envelope.
+Bypassing the fade in the diagnostics-off FX hook: 1132 swap failures vs 0.
 Fade removed: continuity FAIL -16.933 dB. Each source survives 100 swaps with all
 retiring allocations freed at 0.5 s and two infrastructure allocations after Reset.
 Stopped-send tail RMS 0 -> 0.021949668 (active-tail oracle identical).
@@ -117,6 +118,13 @@ def build(scratch, original, label='good', source=None, fade_source=None):
     # Include the production loader in the harness, as x360music_test.c does. Mutations
     # change that same source at the actual merge point, leaving reference assets intact.
     harness = (ROOT / 'runtime/x360reverb_test.c').read_text()
+    # X360AUDIO_TEST excludes guest hooks. Restore the real FX entry so the
+    # continuity measurement also covers dispatch with diagnostics disabled.
+    audio = source if source is not None else (ROOT / 'runtime/x360audio.c').read_text()
+    reader = audio.index('static uint32_t g32(')
+    fx = audio.index('void f_00820DA3(Cpu *c) {')
+    (scratch / 'fx_renderer.inc').write_text(audio[reader:audio.index('\n', reader) + 1]
+                                             + audio[fx:audio.index('\n}', fx) + 2])
     if fade_source is not None:
         fade = scratch / f'{label}_fade.c'
         fade.write_text(fade_source)

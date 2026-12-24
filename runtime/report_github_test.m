@@ -112,6 +112,7 @@ void osk_note_begin(char *s, size_t n, int p) { (void)s; (void)n; (void)p; }
 void osk_note_end(int cancel) { (void)cancel; }
 int osk_last_pad(void) { return 0; }
 void osk_pass(Cpu *c) { (void)c; }
+void overlay_notice(const char *text) { (void)text; }
 int guide_active(void) { return 0; }
 void guide_open(int testing) { (void)testing; }
 void guide_close(void) {}

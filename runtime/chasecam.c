@@ -7,9 +7,9 @@
 #include "settings.h"
 
 static const char *const kValues[] = {"off", "on"};
-static Setting h_camera = {.id = "controls.h_camera", .category = SET_CONTROLS, .order = 135,
-    .label = "Camera", .help = "How the chase camera follows the car.", .type = SET_HEADING};
-static Setting s_chase = {.id = "controls.chase_camera", .category = SET_CONTROLS, .order = 140,
+static Setting h_camera = {.id = "controls.h_camera", .category = SET_GAMEPLAY, .order = 91,
+    .label = "Driving", .help = "Chase camera and automatic headlights.", .type = SET_HEADING};
+static Setting s_chase = {.id = "controls.chase_camera", .category = SET_GAMEPLAY, .order = 92,
     .label = "Speed-reactive chase camera",
     .help = "Widens the chase view and adjusts its distance, height and turning lag as speed rises.",
     .type = SET_TOGGLE, .values = kValues, .nchoices = 2, .def = 0, .env = "NFS_CHASE_CAM"};

@@ -7,6 +7,8 @@ blank startup, while the timed join reports progress at 500 ms. The warm
 
 The skewed compile fixture finishes in 21 units with longest-first dispatch.
 Without sorting it takes 25 units, which fails the same 21-unit limit.
+Grouping the final sources dispatches 3 groups and publishes 4 entries.
+The ungrouped control dispatches 4 groups and fails.
 """
 
 import argparse
@@ -128,7 +130,8 @@ int main(void) {
     order_startup_shaders();
     size_t finish[4] = {0};
     unsigned count = 0;
-    for (ShaderCompile *job; (job = take_startup_shader()); ++count) {
+    for (unsigned index; (index = take_startup_shader_index()) < startup_shader_count; ++count) {
+        ShaderCompile *job = &startup_shaders[index];
         unsigned idle = 0;
         for (unsigned i = 1; i < 4; ++i)
             if (finish[i] < finish[idle]) idle = i;
@@ -159,6 +162,52 @@ def test_order(source):
             assert subprocess.run([str(binary)], check=False).returncode == expected
 
 
+GROUP_FIXTURE = r"""
+#import <Foundation/Foundation.h>
+typedef struct { const char *translated_source, *replacement; int translated, index; } ShaderCompile;
+static ShaderCompile startup_shaders[] = {
+    {"base A", "shared", 1, 0}, {"other", NULL, 1, 1},
+    {"base B", "shared", 1, 2}, {NULL, NULL, 0, 3},
+};
+static unsigned startup_shader_count = sizeof startup_shaders / sizeof *startup_shaders;
+static int hdrclip_on;
+static unsigned published;
+static NSString *shader_primary_source(ShaderCompile job) {
+    return @(job.replacement ?: job.translated_source);
+}
+static void compile_metal(ShaderCompile job, NSString *source) {
+    if ((job.translated && ![source isEqual:shader_primary_source(job)]) ||
+        (published & (1u << job.index))) abort();
+    published |= 1u << job.index;
+}
+"""
+
+GROUP_MAIN = r"""
+int main(void) { @autoreleasepool {
+    NSArray<dispatch_block_t> *groups = group_startup_shaders();
+    for (dispatch_block_t run in groups) run();
+    printf("startup source groups: %lu, published entries: %d\n",
+           (unsigned long)groups.count, __builtin_popcount(published));
+    return groups.count != 3 || published != 15;
+}}
+"""
+
+
+def test_source_groups(source):
+    grouping = source[source.index("static NSArray<dispatch_block_t> *group_startup_shaders(void)"):]
+    grouping = grouping.split("static dispatch_group_t submit_startup_shaders(void)", 1)[0]
+    ungrouped = grouping.replace("source ? followers[source] : nil", "nil")
+    assert ungrouped != grouping
+    with tempfile.TemporaryDirectory(prefix="coldstart-groups-") as temp:
+        fixture = Path(temp) / "groups.m"
+        binary = fixture.with_suffix("")
+        for code, expected in ((ungrouped, 1), (grouping, 0)):
+            fixture.write_text(GROUP_FIXTURE + code + GROUP_MAIN)
+            subprocess.run(["clang", "-fobjc-arc", str(fixture), "-framework", "Foundation",
+                            "-o", str(binary)], check=True)
+            assert subprocess.run([str(binary)], check=False).returncode == expected
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=argparse.FileType(), help="run the cold check against this render.m")
@@ -170,3 +219,4 @@ if __name__ == "__main__":
     render = RENDER.read_text()
     assert test_wait(render) == 0
     test_order(render)
+    test_source_groups(render)

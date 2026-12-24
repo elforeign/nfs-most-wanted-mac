@@ -31,7 +31,7 @@ def run(args, expected=0):
 src = mw_source(ROOT / 'runtime/render.m')
 key = src.split('    int a2c = alpha_to_coverage_draw(rs,', 1)[1]
 key = ('    id<MTLFunction> sign_direct = nil, car_fragment = nil;\n'
-       '    int side = 0;\n'
+       '    int side = 0, sun_probe = 0;\n'
        '    int a2c = alpha_to_coverage_draw(rs,' + key.split('    static typeof(pk) last_pk;', 1)[0])
 descriptor = src.split('static MTLRenderPipelineDescriptor *draw_pipeline_descriptor(', 1)[1].split('\n}\n', 1)[0]
 flag = '    pd.alphaToCoverageEnabled = a2c;'

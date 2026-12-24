@@ -270,7 +270,8 @@ def main():
         print('PASS PC zero / switch-off zero / diagnostics-off X360 positive')
         print(run([exe, 'background-off']), end='')
         print(run([exe, 'stress']), end='')
-        if '--background' in sys.argv or os.environ.get('NFS_GPU_SANDBOX') == '1':
+        if ('--background' in sys.argv or os.environ.get('CODEX_GPU_CHECK') == '1'
+                or os.environ.get('NFS_GPU_SANDBOX') == '1'):
             output = run([exe, 'background'])
             dest = RT.parent / '.metal-cache' / 'slowlog-latest.txt'
             dest.parent.mkdir(parents=True, exist_ok=True)

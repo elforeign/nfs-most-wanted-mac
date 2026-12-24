@@ -6,6 +6,7 @@
  * stay native. Neutral D65 opens the bypass in every treatment view and hour.
  * This is a code-value LUT bypass, separate from the presenter sRGB decode;
  * it does not establish a float scene composition contract.
+ * Palmont daylight (On unless NFS_CARBON_DAYLIGHT=off, owner 12-23) adds a neutral midtone lift.
  * Weight 0 keeps the grade exactly. */
 static float carbon_compat_day(void);
 
@@ -20,6 +21,95 @@ static int carbon_dn_grade_on(void) {
 }
 
 #include "carbon_mw_grade.h"
+
+/* Startup choice. Keep the original programs for Off, Neutral D65 and
+ * the optional source treatment, which has its own luminance contract. */
+static int carbon_daylight_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("NFS_CARBON_DAYLIGHT");
+        enabled = !(value && (!strcasecmp(value,"off") || !strcmp(value,"0"))) &&
+            carbon_dn_grade_on() && !lighting_mode_d65() && !carbon_mw_grade_on();
+    }
+    return enabled;
+}
+
+float carbon_daylight_weight(void) {
+    if (!carbon_daylight_enabled() || carbon_dn_imported_view) return 0;
+    if (carbon_compat_day() <= 0) return 0;
+    // The clock still mixes night colour after the sun has set. End at the horizon.
+    double hour = carbon_dn_clock.hour;
+    float x = (float)fmin(1, fmin(hour-6,18-hour));
+    return x > 0 ? x*x*(3-2*x) : 0;
+}
+
+static void carbon_daylight_ambient(float ambient[3]) {
+    // Keep the clock's direct sun. Open the shade and reduce its cast
+    // only in the native world upload, leaving the shared record intact.
+    float daylight = carbon_daylight_weight();
+    if (daylight > 0) {
+        lighting_colour_desaturate(ambient, .70f*daylight);
+        for (int k=0; k<3; ++k) ambient[k] *= 1 + .25f*daylight;
+    }
+}
+
+/* The pinned shaders use r0..2 / r0..5 respectively. rT is their
+ * saturated LUT input. Lift midtones with x + gain*x*(1-x)^2, fixing
+ * black and white and retaining a positive slope (gain < 3). Scale the
+ * filtered bloom before the ordinary grade or after enhanced desaturation.
+ * c31 = (one, gain, bypass, bloom). No new fetch or render pass. */
+static uint32_t *carbon_daylight_variant(const uint32_t *tokens, uint32_t count,
+        uint32_t *patched_count, uint32_t insert, uint32_t temp, const uint32_t *extra) {
+    const uint32_t plain[] = {0x04000004u,0x80270000u,0xa0000001u,0x80e40001u,0x80e40000u};
+    const uint32_t enhanced[] = {0x03000005u,0x80270002u,0x80e40002u,0xa0000002u};
+    unsigned bloom = temp == 3 ? 1 : 2;
+    unsigned bytes = bloom == 1 ? sizeof plain : sizeof enhanced;
+    const uint32_t *pattern = bloom == 1 ? plain : enhanced;
+    unsigned at = 0;
+    for (unsigned i=1; i+bytes/4<count; ++i)
+        if (!memcmp(tokens+i,pattern,bytes)) {
+            if (at) return NULL;
+            at = i;
+        }
+    if (!at) return NULL;
+    uint32_t src = 0x80e40000u | temp;
+    const uint32_t curve[] = {
+        0x03000002u,0x80070007u,0xa000001fu,src|0x01000000u, /* 1-x */
+        0x03000005u,0x80070007u,0x80e40007u,0x80e40007u,
+        0x03000005u,0x80070007u,0x80e40007u,src,
+        0x04000004u,0x80070000u|temp,0xa055001fu,0x80e40007u,src
+    };
+    const uint32_t scale[] = {0x03000005u,0x80070000u|bloom,0x80e40000u|bloom,0xa0ff001fu};
+    uint32_t *out = (uint32_t *)malloc(count*4 + 8*4 + sizeof curve + sizeof scale);
+    if (!out) return NULL;
+    unsigned n = 0;
+    for (unsigned i=0; i<count; ++i) {
+        if (i == at) { memcpy(out+n,scale,sizeof scale); n+=sizeof scale/4; }
+        if (i == insert) {
+            memcpy(out+n,extra,3*4); n+=3;
+            memcpy(out+n,curve,sizeof curve); n+=sizeof curve/4;
+            memcpy(out+n,extra+3,5*4); n+=5;
+        }
+        out[n++] = tokens[i];
+    }
+    *patched_count = n;
+    return out;
+}
+
+static void carbon_daylight_constants(float weight[4]) {
+    float daylight = carbon_daylight_weight();
+    if (daylight > 0) {
+        weight[0] = 1;
+        // Neutralise the lookup over the twilight hour, but bring up
+        // exposure gradually as the sun climbs. A full lift in that same
+        // hour causes a second, much steeper rise in frame brightness.
+        float elevation = 6 - fabsf((float)carbon_dn_clock.hour-12);
+        float lift = fminf(1, fmaxf(.05f, (elevation-.6f)/5));
+        weight[1] = 2.05f*lift;
+        weight[2] = daylight;
+    }
+    if (carbon_daylight_enabled()) weight[3] = 1 - .8f*daylight;
+}
 
 /* The ordinary visual treatment samples its colour LUT after bloom, then applies vignette and exposure.
  * The enhanced visual treatment blends its two colour LUTs, then applies
@@ -49,6 +139,7 @@ static uint32_t *carbon_dn_grade_variant(const uint32_t *tokens, uint32_t count,
         0x02000001u, (lighting_mode_d65() ? 0x80070000u : 0x80170000u) | temp, 0x80e40000u, /* mov[_sat] rT.rgb, r0 */
         0x04000012u, 0x80070000u | grade, 0xa0aa001fu, 0x80e40000u | temp, 0x80e40000u | grade, /* lrp */
     };
+    if (carbon_daylight_enabled()) return carbon_daylight_variant(tokens,count,patched_count,insert,temp,extra);
     uint32_t n = sizeof extra / 4;
     uint32_t *out = (uint32_t *)malloc((size_t)(count+n)*4);
     if (!out) return NULL;
@@ -72,7 +163,7 @@ static float carbon_dn_grade_weight(void) {
 /* 0071D4E0(this, technique, effect) sets the final treatment's parameters; its
  * only caller, 00726AF0, then draws the full-screen pass with that effect
  * (B42FE8, the visual treatment) and no other draw in between. The program
- * declares only c0/c1, so PS c31 = (0, 0, weight, 0) set here reaches it. */
+ * leaves PS c31 free for the treatment constants set here. */
 void carbon_daynight_grade_draw(Cpu *c, void (*original)(Cpu *)) {
     uint32_t effect = M32(c->esp+8);
     original(c);
@@ -80,6 +171,7 @@ void carbon_daynight_grade_draw(Cpu *c, void (*original)(Cpu *)) {
     uint32_t device = M32(0x00AB0ABCu), vt = device ? M32(device) : 0;
     if (!vt) return;
     float weight[4] = {0,0,carbon_dn_grade_weight(),0};
+    carbon_daylight_constants(weight);
     if (carbon_mw_grade_on() && !carbon_mw_grade_bind(c,device,vt)) weight[2]=0;
     if (diag_on) {
         static unsigned long long day, zero;

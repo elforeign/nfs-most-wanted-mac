@@ -826,7 +826,10 @@ static BOOL rtw_directional_proxy(RTWPlacement placement) {
     // Panorama terrain can cross the local road. Race barriers and reflection
     // blockers can cover the same ground without a visible caster there.
     RTWSpan name = {(const uint8_t *)placement.name,sizeof placement.name,0};
+    // MW also spells out Panorama. Its reflection meshes can cut across
+    // the driving surface under overpasses without a visible wall there.
     return rtw_named(name,"PAN_") ||
+        (!RTW_LATER && (rtw_named(name,"Panorama_") || rtw_named(name,"RFL_"))) ||
         (RTW_LATER && (rtw_named(name,"TRN_PANO_") ||
                        rtw_named(name,"XO_TrackBarrierPlayer_") ||
                        rtw_named(name,"XOu_RefBlocker_")));
@@ -1134,8 +1137,12 @@ static void rtw_build_catalog(RTWCatalog *c, id<MTLDevice> device, RTWOmission o
     for (NSUInteger i = 0; i < placements; ++i) @autoreleasepool {
         const RTWPlacement p = list[i];
         unsigned lod = c->lod_offset;
+        // MW streams both sections (0072C85F). World-space terrain can
+        // supply unique decks (942 above 902). Keep alternate props and
+        // trees out, or distant duplicates shadow the near road.
         if (lod && p.section%100 >= lod && p.section%100 < 2*lod &&
-            full_section[p.section-lod]) continue; // alternate far-detail header
+            full_section[p.section-lod] &&
+            (RTW_LATER || !(p.flags & 0x200) || strncasecmp(p.name,"TRN_",4))) continue;
         if ((p.flags&RTW_DISABLED) && p.override == UINT32_MAX) continue;
         if (rtw_race_barrier(p)) continue;
         RTWSpan found = rtw_resolve(c,p);
@@ -1163,6 +1170,7 @@ static void rtw_build_catalog(RTWCatalog *c, id<MTLDevice> device, RTWOmission o
     BOOL split_proxies = rt_sun_requested();
 #if NFS_GAME == NFS_GAME_MW
     BOOL lamp_shadows = rt_shadow_requested();
+    split_proxies |= lamp_shadows;
 #endif
     for (NSUInteger k = 0; k < c->sections.length/sizeof *sections; ++k) @autoreleasepool {
         RTWSection s = sections[k];
@@ -1276,8 +1284,18 @@ static BOOL rtw_membership_changed(RTWCatalog *c, NSData *before, NSData *after)
     if (!before) return YES;
     const RTWPlacement *p = c->placements.bytes;
     const NSUInteger *lookup = c->unit_by_placement.bytes;
-    for (NSUInteger i = 0; i < c->placements.length/sizeof *p; ++i) {
-        if (p[i].override == UINT32_MAX || lookup[i] == NSUIntegerMax ||
+    // Only resolve changed rows. Catalog loading validates each binding
+    // against the original section and zero-based placement ordinal.
+    const RTWSection *sections = c->sections.bytes;
+    const RTWOverride *rows = c->overrides.bytes, *old = before.bytes, *now = after.bytes;
+    size_t count = c->overrides.length/sizeof *rows;
+    for (size_t j = 0; j < count; ++j) {
+        if (!memcmp(old+j,now+j,sizeof *rows)) continue;
+        unsigned section = rows[j].section, ordinal = rows[j].ordinal;
+        int index = section < RTW_MAX_SECTIONS ? c->section_index[section] : -1;
+        if (index < 0 || ordinal >= sections[index].count) continue;
+        NSUInteger i = sections[index].first + ordinal;
+        if (p[i].override != j || lookup[i] == NSUIntegerMax ||
             !c->units[lookup[i]]->blas) continue;
         uint32_t a = rtw_active_flags(p[i],before,c->overrides);
         uint32_t b = rtw_active_flags(p[i],after,c->overrides);
@@ -1490,7 +1508,12 @@ static NSData *rtw_requested_flags, *rtw_file_identity;
 static uint64_t rtw_mount_ticket, rtw_requested_generation, rtw_hook_ns, rtw_native_serial;
 static uint64_t rtw_next_override_check;
 static BOOL rtw_generation_pending;
+#if NFS_GAME == NFS_GAME_MW
+// A change starts a build at once; a burst of hits shares one per quarter second (3-4 ms GPU each).
+static const uint64_t rtw_override_interval_ns = 250000000ull;
+#else
 static const uint64_t rtw_override_interval_ns = 1000000000ull;
+#endif
 static uint32_t rtw_override_address, rtw_override_bytes;
 static uint32_t rtw_loaded[RTW_MAX_SECTIONS];
 static FILE *rtw_log;
@@ -1822,6 +1845,16 @@ static void rtw_encode_probe(id<MTLCommandBuffer> command, const void *bytes, si
     }];
 }
 
+static NSData *rtw_changed_flags(RTWCatalog *c, BOOL control) {
+    const void *flags = rtw_flag_bytes(c);
+    size_t size = c->overrides.length;
+    if (!control && rtw_requested_flags && (!size || !memcmp(flags,rtw_requested_flags.bytes,size))) return nil;
+    NSData *next = [NSData dataWithBytes:flags length:size];
+    BOOL changed = control || rtw_membership_changed(c,rtw_requested_flags,next);
+    rtw_requested_flags = next;
+    return changed ? next : nil;
+}
+
 void rt_world_reset(void) {
     rtw_current_generation = nil;
     rtw_requested_flags = nil;
@@ -1965,22 +1998,25 @@ void rt_world_flush(id<MTLCommandBuffer> command, int racing) {
             }
         }
     }
+    // Keep one build in flight. On publication compare the live table
+    // against the submitted snapshot, skipping intermediate prop states.
     if (c && !c->error && !rtw_generation_pending && start >= rtw_next_override_check) {
-        // Sample the latest state once per interval. Changes that cancel
-        // between samples need no new acceleration structure.
+#if NFS_GAME != NFS_GAME_MW
         if (!rtw_uncached) rtw_next_override_check = start + rtw_override_interval_ns;
-        const void *flags = rtw_flag_bytes(c);
-        size_t size = c->overrides.length;
+#endif
         BOOL control = rtw_uncached && racing && rtw_current_generation && !rtw_current_generation->error;
-        if (!rtw_requested_flags || (size && memcmp(flags,rtw_requested_flags.bytes,size)) || control) {
-            NSData *next = [NSData dataWithBytes:flags length:size];
-            BOOL changed = control || rtw_membership_changed(c,rtw_requested_flags,next);
-            rtw_requested_flags = next;
-            if (changed) {
-                if (control) rtw_current_generation = nil;
-                rtw_generation_pending = YES;
-                rtw_schedule_generation(c,next,++rtw_requested_generation);
-            }
+        uint64_t check = diag_on ? host_ticks() : 0;
+        NSData *next = rtw_changed_flags(c,control);
+        if (next) {
+#if NFS_GAME == NFS_GAME_MW
+            if (!rtw_uncached) rtw_next_override_check = start + rtw_override_interval_ns;
+#endif
+            if (control) rtw_current_generation = nil;
+            rtw_generation_pending = YES;
+            rtw_schedule_generation(c,next,++rtw_requested_generation);
+            if (diag_on && rtw_log && rtw_current_generation)
+                fprintf(rtw_log,"override serial=%llu frame=%llu render_us=%.3f\n",
+                        rtw_requested_generation,dev.frames,(host_ticks()-check)/1e3);
         }
     }
     uint64_t elapsed = host_ticks()-start+rtw_hook_ns;

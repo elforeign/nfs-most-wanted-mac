@@ -641,7 +641,7 @@ static void compressed(void *context, void *, OSStatus status, VTEncodeInfoFlags
     int64_t pts=llround((t-epoch)*60000);
     // A frame presented before the last held one is already covered by it.
     if(liveSentPTS>=0 && pts<=liveSentPTS) return;
-    liveEncoder->encode(pixel,CMTimeMake(pts,60000),CMTimeMake(1,held?30:60));
+    if(!liveEncoder->encode(pixel,CMTimeMake(pts,60000),CMTimeMake(1,held?30:60))) return;
     double now=clipNow();
     liveSent=t; liveSentPTS=pts; liveSentWall=now;
     // Live's sound runs to the video end; held frames extend it so the segmenter's audio watermark keeps up.
@@ -670,6 +670,8 @@ static void compressed(void *context, void *, OSStatus status, VTEncodeInfoFlags
         segments.reason?segments.reason:"none",(unsigned long long)segments.segments);
 }
 - (void)detachLive {
+    if(liveEncoder && liveEncoder->failure().source==live::EncoderFailure::Source::pendingLimit)
+        dispatch_async(dispatch_get_main_queue(),^{ portmenu_status("Live stream stopped: video encoder overloaded"); });
     if(liveEncoder) liveEncoder->complete();
     [self noteLiveEncoder];
     liveEncoder.reset();
@@ -1101,6 +1103,8 @@ static __attribute__((noinline)) void present_active(id<MTLCommandBuffer> cb, id
         dispatch_async(s->work, ^{ f->shown = true; f->time = t; [s consume:f]; });
     }];
 }
+
+int cliprec_active(void) { return active.load(std::memory_order_acquire); }
 
 void cliprec_present(id<MTLCommandBuffer> __unsafe_unretained cb, id<MTLTexture> __unsafe_unretained src, id<CAMetalDrawable> __unsafe_unretained drawable, float headroom) {
     if (!active.load(std::memory_order_acquire)) return;

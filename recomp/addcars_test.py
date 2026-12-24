@@ -1,4 +1,6 @@
-"""Ordered manifest proof. Good 0/1/2: 200/260/316 checks, 0 failures.
+"""Ordered manifest proof. Good 0/1/2: 201/260/316 checks, 0 failures.
+64 disabled probes (empty manifest): profile reads 64 -> 0, lot switch reads
+0 -> 1, proof menu switch reads including DB setup 65 -> 1.
 Mapped manifest: 326/326; omitted solid loader: 320/326, 6 failures.
 Distinct paint keys: 326/326; old constant-purple write: 324/326, 2 failures.
 Omitted paint loader: 322/326, 4 failures (metadata and cloned stock key).
@@ -19,6 +21,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import car85_test as base
 
 HARNESS = base.HARNESS[:base.HARNESS.index('int main(int argc, char **argv)')]
+HARNESS = HARNESS.replace('#include "car85.c"', r'''
+#include <string.h>
+static unsigned lot_reads, proof_reads, profile_reads;
+static char *count_env(const char *name) {
+    lot_reads += !strcmp(name,"NFS_TEST_ADDCARS_CARLOT");
+    proof_reads += !strcmp(name,"NFS_TEST_ADDCARS_PROOF");
+    profile_reads += !strcmp(name,"BOOT_USERDATA");
+    return getenv(name);
+}
+#define getenv count_env
+#include "car85.c"
+#undef getenv
+''')
 # Stub the same guest contracts for multiple explicitly known fixture identities.
 KEYS = {name: base.hash32(name.lower()) for name in ("CAR85", "R8", "CCX", "911TURBO", "997S")}
 MODEL_KEYS = {name: base.hash32(name) for name in KEYS}
@@ -72,6 +87,9 @@ int main(int argc, char **argv) {
     assert(argc==2); unsigned expected=(unsigned)atoi(argv[1]);
     G=calloc(1,0x4000000); assert(G);
     Cpu c={0}; c.esp=0x800000;
+    if(expected) setenv("NFS_TEST_ADDCARS_CARLOT","1",1);
+    else unsetenv("NFS_TEST_ADDCARS_CARLOT");
+    unsetenv("NFS_TEST_ADDCARS_PROOF");
     uint32_t chunk=0x200000; M32(chunk)=0x34600; M32(chunk+4)=0x4448;
     load("TABLE_PATH",chunk+16,84*208);
     uint8_t original[84*208]; memcpy(original,G+chunk+16,sizeof original);
@@ -199,8 +217,7 @@ int main(int argc, char **argv) {
         uint32_t profile=gmalloc(0xA000); M32(fedb+0x10)=profile;
         M32(profile+0xB4)=10000; setenv("NFS_TEST_ADDCARS_PURCHASE","1",1);
         M32(0x925E90)=6; M32(fedb+0x12C)=1; M32(row+0xC)=2;
-        unsetenv("NFS_TEST_ADDCARS_CARLOT"); car_lot_probe(&c,row); CHECK(lot_calls==0);
-        setenv("NFS_TEST_ADDCARS_CARLOT","1",1);
+        CHECK(lot_calls==0);
         diag_on=0; car_lot_probe(&c,row); CHECK(lot_calls==0); diag_on=1;
         M32(0x925E90)=3; car_lot_probe(&c,row); CHECK(lot_calls==0); M32(0x925E90)=6;
         M32(fedb+0x12C)=0; car_lot_probe(&c,row); CHECK(lot_calls==0); M32(fedb+0x12C)=1;
@@ -210,6 +227,11 @@ int main(int argc, char **argv) {
         CHECK(M32(profile+0xB4)==200000);
         car_lot_probe(&c,row); CHECK(lot_calls==1); unsetenv("NFS_TEST_ADDCARS_CARLOT");
         unsetenv("NFS_TEST_ADDCARS_PURCHASE");
+    } else {
+        profile_reads=0;
+        for(unsigned i=0;i<64;++i) { car_lot_probe(&c,0); proof_menu(db); }
+        printf("probes off: profile=%u lot=%u proof=%u\n",profile_reads,lot_reads,proof_reads);
+        CHECK(!lot_calls && !profile_reads && lot_reads==1 && proof_reads==1);
     }
     printf("%s additions=%u types=%u checks=%u failures=%u constructors=%u\n", failures?"FAIL":"PASS", expected,car85_count(),checks,failures,constructor_count);
     return failures?1:0;

@@ -1,5 +1,9 @@
 """Production lamp/receiver Metal proof; no game launch.
 
+Near road, low/high half-metre steps as a percentage of the Off peak
+40.312/39.957 without fill, 9.250/9.169 with it. The previous fade
+gives 7.564/7.497 but fails the loss check at 97.149% darker than Off.
+
 Runs headlights.m's actual main-view preparation, current-frame draw admission,
 shader construction and resource binding against the translated world/car
 programs. Mock guest calls provide only the bounded scene graph/queue; all
@@ -47,7 +51,7 @@ sheltered receiver; the fixed slots compile every composition.
 Cache warming: valid / HL_RECEIVER|CLEARCOAT / valid records warm 2 shaders;
 deliberately restoring the invalid-variant break warms 1 (On and Off alike).
 Absolute-coordinate control:
-1/248 failures, grazing-road visibility 0 versus 1; resident BVH selections 5/5.
+1/248 failures, grazing-road visibility 0 versus 1; resident BVH selections 6/6 including both single-lamp damage cases.
 The translated visibility and TreeCull functions run, including a blocker outside
 main-camera clipping. Runtime integration is checked independently
 of the optical helper, including the pre-opaque hook, composite variant keys,
@@ -71,6 +75,8 @@ Night pool colour: three road texels 10 m ahead (asphalt code .35, paint .9,
 leaf .75/.5/.25). Production paint/asphalt 2.571 (minimum 2) and leaf red/blue
 3.000 (maximum 3.05), the texture's own code ratios; the held earlier curve
 (`night-colour-old`) gives 1.280 and 10.270 and fails both.
+Road reach default: unset and on prepare optics.y -1, off and 0 prepare .85;
+a binary with the earlier default prepares .85 when unset and fails.
 """
 from pathlib import Path
 import hashlib
@@ -90,8 +96,8 @@ ORIGINAL_LAMP_PACK = '    for(int i=0;i<2;++i){headlights_pack_lamp(&lamps[i],&p
 ORIGINAL_LAMP_PACK_SHA256 = '55bf0a8b99b83913dbabf94bb023c40e03e34e3fcc1c253ae592bfd0549fca38'
 ORIGINAL_COOKIE_RETURN = '" return mix(mix(hl_cd[y*HL_NX+x],hl_cd[y*HL_NX+x+1],u),mix(hl_cd[(y+1)*HL_NX+x],hl_cd[(y+1)*HL_NX+x+1],u),t);\\n"'
 ORIGINAL_COOKIE_SHA256 = '36733f1eba9c24704e6290693a1be455e597b7f8e14b14d1892c39392c9628e3'
-ORIGINAL_WORLD_PACK = '    for(int i=0;i<4;++i)for(int j=0;j<4;++j) {\n        world[i][j]=0;for(int k=0;k<4;++k)world[i][j]+=dev.vsc[wvp+k][i]*inverse_vp[k][j];\n        out->world[j][i]=world[i][j];\n    }\n    if(!hl_inverse(world,inverse)){headlights_missed();return 0;}\n'
-ORIGINAL_WORLD_SHA256 = '049ff58b853b291c6cada25b1e72e57ce61cbe21bea62332ce4dcae0a7f0e260'
+ORIGINAL_WORLD_PACK = '    hl_object_world(&dev.vsc[wvp],world);\n    for(int i=0;i<4;++i)for(int j=0;j<4;++j)out->world[j][i]=world[i][j];\n    if(!hl_inverse(world,inverse)){headlights_missed();return 0;}\n'  # no lamp-origin subtraction
+ORIGINAL_WORLD_SHA256 = '273b443eb60ba0b540c349ea26358ceac73a3795f8b141b213c2358de634de0e'
 def switch_registry(root):
     """runtime/switches.tsv, or None in a public copy. The registry is dev-only (tools/publish/denylist.txt keeps it out
     of the public repos), so only a tree without tools/publish may lack it; in the dev repo a missing file still fails."""
@@ -139,12 +145,16 @@ def compatibility_header(tmp):
     text += '#include "gen/pc_shader_lits.inc"\n#include "gen/car_shadow_off.inc"\n#include "gen/x360_shader_lits.inc"\n'
     text += re.search(r'^#define CAR_PAINT_POW_MSL .*?(?=\n\n)', material, re.M | re.S)[0] + '\n'
     text += initializer(material, 'car_paint_msl')
+    text += '#include "lighting_colour.h"\n#include "night_lamps.h"\n'
+    text += 'int car_light_sum_on, car_lamp_reflections_on=1, car_locallight_on=1;\n#include "car_locallight.h"\n'
+    for name in ('car_local_math', 'car_lamp_radiance_msl'):
+        text += initializer(material, name)
     text += '#include \"gen/port_rain_ripples.inc\"\nstatic int ripple_provider = 1;\n'
     for name in ('ripple_ps_helpers', 'port_ripple_ps_helpers', 'parallax_ps_helpers'):
         text += initializer(material, name)
     text += 'static int car_light_hdr(void){return 1;}\n'
     for name in ('edit', 'count', 'dup_replace', 'car_vs_patch', 'car_vs_nm_patch', 'car_t0_ps_patch',
-                 'ripple_vs_patch', 'ripple_ps_patch', 'parallax_ps_patch'):
+                 'car_lamp_radiance_shader', 'car_local_shader', 'ripple_vs_patch', 'ripple_ps_patch', 'parallax_ps_patch'):
         text += function(material, name)
     text += initializer(real, 'optics')
     for name in ('replace', 'realworld_materials_vertex', 'realworld_materials_pixel'):
@@ -404,6 +414,7 @@ def main():
             print(normal.stdout[-1000:]); return 3
         if normal.returncode:
             raise AssertionError(f'production exit {normal.returncode}\n{normal.stdout[-6500:]}')
+        assert 'paint sum=0' in normal.stdout and 'paint sum=1' in normal.stdout
         evidence = [normal.stdout]
         print(normal.stdout.strip(), flush=True)
         for mutation in ('projection', 'shadows', 'falloff', 'absolute'):
@@ -457,6 +468,18 @@ def main():
             path.write_text(source.replace(before, after, 1))
             return compile_fixture(name, path)
 
+        # Restore the first foreground attempt on the original projection.
+        anchor = '" float3 code=saturate(albedo),reflectance=hl_linear(code);'
+        fade = control('beam-near-fade', anchor,
+                       r'" if(k.optics.w==.5f)e*=smoothstep(2.5f,13.0f,distance(p,.5f*(k.lamps[0].position.xyz+k.lamps[1].position.xyz)));\n"'
+                       + '\n' + anchor)
+        for binary, setting, expected in ((executable, 'on', 0), (executable, 'off', 1), (fade, 'off', 1)):
+            result = run([binary, data, 'beam-near', cookie_file, surfaces], expected=expected,
+                         env=dict(night_env, NFS_BEAM_NEAR=setting))
+            if binary == fade:
+                assert 'loss<=.03f' in result, result
+            print(result.strip(), flush=True)
+            evidence.append(result)
         old_capacity = control('autobeam-old-capacity', 'high_rows=24000', 'high_rows=5000')
         cull_small = run([old_capacity, data, 'autobeam-cull'], expected=1, env=cull_env)
         no_fallback = control('autobeam-no-fallback', 'if(blend>0&&!valid) {', 'if(0) {')
@@ -480,6 +503,27 @@ def main():
         for output in (cull, cull_small, cull_broken, reach, reach_broken):
             print('\n'.join(line for line in output.splitlines() if line.startswith(('A4 cull', 'C1:'))), flush=True)
         evidence += [cull, cull_small, cull_broken, reach, reach_broken]
+        # Realistic reach is the default. The shader source is one for both
+        # choices, so the prepared constants decide the picture; the control
+        # binary has the earlier default and must give the earlier constants.
+        def road_reach(binary, value):
+            chosen = dict(night_env)
+            chosen.pop('NFS_REALISTIC_REACH', None)
+            if value is not None:
+                chosen['NFS_REALISTIC_REACH'] = value
+            output = run([binary, data, 'road-reach'], env=chosen)
+            return re.search(r'road reach constants:[^\n]+', output)[0]
+        old_default = control('road-reach-old-default',
+                              'realistic=!(s&&(!strcmp(s,"0")||!strcasecmp(s,"off")));',
+                              'realistic=s&&(!strcmp(s,"1")||!strcasecmp(s,"on"));')
+        unset, off, zero = (road_reach(executable, value) for value in (None, 'off', '0'))
+        was_on, was_default = road_reach(old_default, 'on'), road_reach(old_default, None)
+        assert unset == was_on == road_reach(executable, 'on') and ' -1 ' in unset, (unset, was_on)
+        assert off == zero == was_default and ' 0.85 ' in off, (off, zero, was_default)
+        assert unset != was_default, 'the earlier default must fail this check'
+        for label, output in (('default', unset), ('off', off), ('earlier default (fails)', was_default)):
+            print(label, output, flush=True)
+        evidence += [unset, off, was_default]
         a1_old = run([executable, data, 'night-a1-old', cookie_file, surfaces], expected=1, env=night_env)
         a1_new = run([executable, data, 'night-a1', cookie_file, surfaces], env=night_env)
         for output in (a1_old, a1_new):
@@ -525,7 +569,7 @@ def main():
         assert hashlib.sha256(ORIGINAL_WORLD_PACK.encode()).hexdigest() == ORIGINAL_WORLD_SHA256
         broken = source.replace('u),t)*edge;', 'u),t);', 1)
         assert ORIGINAL_COOKIE_RETURN in broken
-        start = broken.index('    for(int i=0;i<4;++i)for(int j=0;j<4;++j) {', broken.index('int headlights_draw('))
+        start = broken.index('    hl_object_world(', broken.index('int headlights_draw('))
         end = broken.index('    for(int i=0;i<3;++i)for(int j=0;j<3;++j)out->normal', start)
         broken = broken[:start] + ORIGINAL_WORLD_PACK + broken[end:]
         original = tmp / 'original-wall.m'

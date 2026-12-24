@@ -571,6 +571,7 @@ static int private_car_path(const char *guest, char *host, size_t n) {
 #endif
 // Interrupted replacement: old 8 bytes survive; in-place negative: old bytes lost. Completed close replaces.
 static int fds[256];
+#include "local_prelight.h"
 static int handle_fd(uint32_t h) { uint32_t k = (h - HANDLE_BASE) / 4; return (h >= HANDLE_BASE && k < 256 && fds[k] > 0) ? fds[k] - 1 : -1; }   // -1: an in-memory X360 audio handle
 typedef struct {
     char dest[4096], temp[4096];
@@ -581,7 +582,7 @@ typedef struct {
 // result and clears its own error state right after the writes, so the hook below reads this to report the failure.
 static unsigned save_fail_seq;
 static unsigned save_commit_seq;
-static struct { char *path; uint32_t access, share; SaveFile *save; int snapshot; off_t position; } file_info[256];
+static struct { char *path; uint32_t access, share; SaveFile *save; int snapshot, prelight; off_t position; } file_info[256];
 
 static int file_is_save(const char *path) {
     const char *root = userdata_dir();
@@ -730,11 +731,15 @@ static uint32_t file_open(const char *win, const char *host, uint32_t access, ui
     }
     fds[k] = fd + 1;
     file_info[k].path = path; file_info[k].access = access; file_info[k].share = share; file_info[k].save = s;
+    // Use the existing per-handle cursor for scenery too. The correction
+    // needs the stream offset even when a read spans only part of a solid.
+    file_info[k].prelight = !s && fl == O_RDONLY && local_prelight_stream(win);
+    file_info[k].snapshot = file_info[k].prelight;
+    file_info[k].position = 0;
 #if defined(NFS_PUBLIC) && NFS_PUBLIC
     /* Verified descriptor paths share a kernel offset. Each guest handle owns
      * its logical position, so overlapping/repeated pack reads stay independent. */
-    file_info[k].snapshot=!s && fl==O_RDONLY && !strncmp(host,"/dev/fd/",8);
-    file_info[k].position=0;
+    file_info[k].snapshot |= !s && fl==O_RDONLY && !strncmp(host,"/dev/fd/",8);
 #endif
     if (s) { ++s->refs; if (access & 0x40000000) ++s->writers; }
     return HANDLE_BASE + 4 * k;
@@ -762,6 +767,7 @@ static ssize_t file_read(uint32_t h,void *buf,size_t n) {
     if ((file_info[k].access & 0xC0000000u)==0x40000000u) { errno=EACCES; return -1; }   // write-only handle: ERROR_ACCESS_DENIED
     if (!file_info[k].snapshot) return read(fd,buf,n);
     ssize_t got=pread(fd,buf,n,file_info[k].position);
+    if (got>0 && file_info[k].prelight) local_prelight_read(fd,file_info[k].position,buf,got);
     if (got>0) file_info[k].position+=got;
     return got;
 }
@@ -1786,66 +1792,6 @@ static void race_setup(void) {
 static void race_setup(void) {  }
 #endif
 
-// BOOT_ONLINE=host|client: a 2-player race through the game's own client/server code (stage A1), entered by the
-// developer SkipFE-online route: StartSkipFERace calls RaceStarter::InitSkipFEOnline (0056C3E0) when OnlineEnabled is
-// set, which starts DirtySock, hosts or connects, and waits for NUMCLIENTCARS remote players. The OnlineCfg globals
-// (OnlineCfg::ProcessSetting 0078A900 stores; retail never reads online.cfg) are written here like the SkipFE ones.
-// BOOT_ONLINE_PEER=ip[:port]: the client's host (default 127.0.0.1:3658). The race is the BOOT_RACE one (default
-// 15.1.1, 1 lap, no AI). Two copies on one Mac: the client's binds move one port up (ws2_port_shift) when the peer is
-// a loopback address. Off by default: nothing here runs without BOOT_ONLINE.
-extern uint32_t ws2_local_ip;
-extern int ws2_port_shift;
-extern uint8_t ws2_mac_last;
-extern int ws2_online;
-#if NFS_GAME == NFS_GAME_MW
-static void online_setup(void) {
-    const char *role = getenv("BOOT_ONLINE");
-    if (!role || !*role || !strcmp(role, "0")) return;
-    int host = !strcmp(role, "host");
-    if (!host && strcmp(role, "client")) { fprintf(stderr, "boot: BOOT_ONLINE must be host or client, not \"%s\"\n", role); exit(2); }
-    const char *peer = getenv("BOOT_ONLINE_PEER") ? getenv("BOOT_ONLINE_PEER") : "127.0.0.1";
-    unsigned a = 127, b = 0, cc = 0, d = 1, port = 3658;
-    if (sscanf(peer, "%u.%u.%u.%u:%u", &a, &b, &cc, &d, &port) < 4 || a > 255 || b > 255 || cc > 255 || d > 255 || !port || port > 65535) {
-        fprintf(stderr, "boot: BOOT_ONLINE_PEER \"%s\" is not ip[:port]\n", peer);
-        exit(2);
-    }
-    uint32_t peer_ip = a << 24 | b << 16 | cc << 8 | d;   // host order, as SocketInTextGetAddr returns it
-    // This copy's address: the one that routes to the peer (loopback peer -> 127.0.0.1).
-    uint32_t local = 0x7F000001;
-    if (a != 127) {
-        int fd = socket(AF_INET, SOCK_DGRAM, 0);
-        struct sockaddr_in to = {sizeof to, AF_INET, htons(9), {htonl(peer_ip)}}, me;
-        socklen_t ml = sizeof me;
-        if (fd >= 0 && !connect(fd, (struct sockaddr *)&to, sizeof to) && !getsockname(fd, (struct sockaddr *)&me, &ml)) local = ntohl(me.sin_addr.s_addr);
-        if (fd >= 0) close(fd);
-    }
-    ws2_local_ip = local;
-    ws2_online = 1;
-    ws2_mac_last = host ? 1 : 2;
-    if (!host && a == 127) ws2_port_shift = getenv("BOOT_ONLINE_PORTSHIFT") ? atoi(getenv("BOOT_ONLINE_PORTSHIFT")) : 1;
-    setenv("BOOT_RACE", "15.1.1", 0);
-    setenv("BOOT_RACE_LAPS", "1", 0);
-    setenv("BOOT_RACE_AI", "0", 0);
-    M32(0x00926110) = 1;                                       // OnlineEnabled
-    M32(0x009B416C) = host;                                    // OnlineIsServer
-    M32(0x00905D98) = 1;                                       // SkipFEOnlineNumExpectedRemotePlayers (NUMCLIENTCARS)
-    M32(0x009B3E98) = host ? local : peer_ip;                  // SkipFEOnlineHostAddr (SERVERIP)
-    *(uint16_t *)(G + 0x00905DF8) = (uint16_t)port;            // NetworkHostPort (SERVERPORT)
-    M32(0x009B417C) = local;                                   // local address: read at 9 places, written by nothing in
-                                                               // the exe; InitSkipFEOnline spins until it is nonzero
-    M32(0x009B4174) = 0;                                       // NetworkUseLobbies: no EA lobby
-    M32(0x00926094) = 1;                                       // SkipFEDisableTraffic: the online race manager
-                                                               // (FUN_00761B30 state 5) ends the race at the first
-                                                               // vehicle without an IOnlinePlayer
-    if (host) M32(0x009B40F8) = peer_ip;                      // SkipFEOnlineClientAddr[0] (CLIENTIP0): the host
-                                                               // links to each listed client (InitSkipFEOnline 0056C493)
-    printf("boot: online %s, peer %u.%u.%u.%u:%u, local %u.%u.%u.%u, port shift %d\n", role, a, b, cc, d, port,
-           local >> 24, local >> 16 & 255, local >> 8 & 255, local & 255, ws2_port_shift);
-}
-#else
-static void online_setup(void) {  }
-#endif
-
 // BOOT_SKIPINTRO=1: a new career skips the prologue (the D-Day races) and starts in the safehouse with the career
 // cars, through the game's own SkipCareerIntro switch (bytes 0 and 1, as EasterEggs::ActivateEasterEgg sets them).
 // BOOT_UNLOCKALL=1 sets UnlockAllThings (every car, part and Challenge Series event). For scripted playability runs.
@@ -1939,6 +1885,13 @@ int main(int argc, char **argv) {
     settings_register_simulation();
     settings_init();                       // settings.c: the F10 menu's saved values, before anything reads its switch
     lighting_mode_load();
+#if NFS_GAME == NFS_GAME_MW
+    // Their constructors read these rows' switches before the saved menu choices were exported: read them again.
+    void daynight_configure(void), daynight_sky_configure(void), car_locallight_configure(void);
+    daynight_configure();
+    daynight_sky_configure();
+    car_locallight_configure();
+#endif
 #if NFS_GAME == NFS_GAME_PRIVATE
     private_track_overlay_init();
     private_world_init();
@@ -1991,7 +1944,6 @@ int main(int argc, char **argv) {
     }
 #if NFS_GAME == NFS_GAME_MW
     for (unsigned i = 0; i < speed_import_count; ++i) M32(speed_imports[i].slot) = THUNK_BASE + 4 * i;
-    online_setup();
     race_setup();
     split_car_pool();
     dev_switches();
@@ -2001,7 +1953,6 @@ int main(int argc, char **argv) {
         uint32_t data = private_import_data(speed_imports[i].name);
         M32(speed_imports[i].slot) = data ? data : THUNK_BASE + 4 * i;
     }
-    /* private image: MW startup disabled: online_setup(); */
     /* private image: MW startup disabled: race_setup(); */
     private_carbon_skipfe_setup();
     private_carbon_resolution_setup();

@@ -1,6 +1,7 @@
 """Render thread start failure: production render_thread.m with pthread_create forced to fail must hand out direct
 queue buffers (rt_on 0). The original (result ignored) keeps recording for a thread that never started, so Present
 would wait forever: that control prints recorder=1 rt_on=1 and exits 1; the fixed source prints recorder=0 rt_on=0, exit 0.
+The old unconditional replay draws six unused filters (exit 7). The cut draws zero and keeps six for a later reader.
 The resolve fixture verifies a redirect, sample discard, a later reader and a nested texture bind. Removing the
 alias check exits 5 because the destination can then be both sampled and resolved to in one pass.
 """
@@ -42,6 +43,9 @@ with tempfile.TemporaryDirectory(prefix='rt-start-') as d:
     d = Path(d)
     build_run(d, 'fixed', production, 0, resolve_result=0)
     build_run(d, 'original', production.replace(FIXED, ORIGINAL), 1)
+    cut = 'size_t filter_end=cuts ? unused_filters(c) : 0;'
+    assert production.count(cut) == 1
+    build_run(d, 'uncut-filters', production.replace(cut, 'size_t filter_end=0;'), 0, resolve_result=7)
     alias_check = 'rt_render_binds_texture(c, c->last_render_start, destination)'
     assert production.count(alias_check) == 1
     build_run(d, 'missing-resolve-alias-check', production.replace(alias_check, '0'), 0, resolve_result=5)

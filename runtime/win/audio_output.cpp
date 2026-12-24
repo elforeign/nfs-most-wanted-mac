@@ -125,5 +125,6 @@ uint64_t output_devices_generation() { return 0; }
 uint32_t default_output_device() { return 1; }
 bool device_alive(uint32_t dev) { return dev == 1; }
 std::string device_name(uint32_t) { return "default PCM endpoint"; }
+bool realtime_audio_thread() { return false; }
 void fail_next_opens(int) {}
 }

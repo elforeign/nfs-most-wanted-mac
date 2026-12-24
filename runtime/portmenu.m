@@ -1,8 +1,7 @@
 #include "game_select.h"
 // portmenu.m - the port's settings menu: F10 (Fn-F10 on Mac keyboards), the controller's touchpad click.
 //
-// What it shows: the settings registry (settings.h) by category, Picture / World / Cars & cutscenes / Mirror / Display &
-// performance / Audio / Controls / Gameplay / Help, one row per setting with its value, in each setting's order
+// The settings registry (settings.h) by category, one row per setting with its value, in each setting's order
 // key, with section headings; a one-sentence description of the selected row and the controls of the device in use
 // (keys, or the layout's console buttons) below. Locked rows (an NFS_* switch is set) show the switch; rows that need a
 // restart carry a ⟳ after the value (amber once a change is waiting for it).
@@ -13,8 +12,8 @@
 //   mouse     hover, click a tab, click a value to change it (left arrow: back), drag a slider, scroll; a click
 //             outside the panel closes
 //   pad       the touchpad click (default; Controls > "Controller: open this menu": PS/Guide, L3+R3 held, Create/View
-//             held) opens and closes; D-pad or left stick choose/change, Cross select, Circle back (closes),
-//             L1/R1 category, Triangle default. Xbox: A, B, LB/RB, Y. Options stays the game's pause.
+//             held) opens and closes; D-pad or left stick choose/change, Cross select, Triangle back (closes),
+//             L1/R1 category, Circle default. Xbox: A, B, LB/RB, Y. Options stays the game's pause.
 // Pause: in a race (game-flow 6) the menu freezes the game: pacing.c's AdvanceRealTime hook holds the real-time clock
 // (portmenu_hold, as the probe hold does), so RealTimer, the Scheduler's target, stops: no sim ticks, sim time, race
 // clock, AI and pursuit timers stand still while frames keep rendering (live graphics changes show on the frozen
@@ -96,16 +95,26 @@ void portmenu_open_folder(const char *path) {
     @autoreleasepool { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path]]]; }
 }
 
+// Reuse the Display action so every path has the same confirmation and warning.
+static Setting *local_restart, *restart_after;
 // The rows of a category, in menu order (each setting's order key; settings.c).
 static int rows(int cat, Setting **out, int cap) {
     if (cat == SET_DIAGNOSTICS) guide_refresh();
-    return settings_rows(cat, out, cap);
+    int n = settings_rows(cat, out, cap);
+    if (local_restart && restart_after && cat == restart_after->category && cat != local_restart->category && n && n < cap) {
+        int at = n;
+        for (int i = 0; i < n; ++i) if (out[i] == restart_after) at = i + 1;
+        memmove(out + at + 1, out + at, (n - at) * sizeof *out);
+        out[at] = local_restart;
+        ++n;
+    }
+    return n;
 }
 static int tab_has_rows(int cat) {
     Setting *r[128];
     return rows(cat, r, 128) > 0;
 }
-static int selectable(const Setting *s) { return s->type != SET_HEADING && s->type != SET_INFO; }
+static int selectable(const Setting *s) { return s->type != SET_HEADING; }
 static int value_of(const Setting *s) { return s->get ? s->get() : s->value; }
 static int visible_rows(void) { return (int)(LIST_H / ROW); }
 static void clamp_sel(void) {
@@ -162,6 +171,25 @@ static Setting *current(void) {
     return sel >= 0 && sel < n ? r[sel] : NULL;
 }
 static void changed(Setting *s) {
+    if (s->restart || !strcmp(s->id, "graphics.look_preset")) {
+        local_restart = NULL;
+        for (int i = 0; i < settings_count(); ++i) {
+            Setting *r = settings_at(i);
+            if (r->restart && value_of(r) != r->boot_value) {
+                local_restart = settings_find("diag.restart_game");
+                break;
+            }
+        }
+        restart_after = s;
+        // Moving or removing the action must not move focus off the edited row.
+        Setting *list[128];
+        int n = rows(tab, list, 128);
+        for (int i = 0; i < n; ++i) if (list[i] == s) sel = i;
+        if (dragging >= 0) dragging = sel;
+        clamp_sel();
+        if (local_restart && sel + 1 < n && list[sel + 1] == local_restart &&
+            sel + 1 == top + visible_rows()) ++top;
+    }
     char b[96];
     if (diag_on) diag_event("menu: %s = %s", s->id, settings_value_name(s, value_of(s), b, sizeof b));
     dirty = 1;
@@ -201,7 +229,12 @@ static void paste_text(void) {
 }
 static void activate(Setting *s) {
     if (!s || stream_key_editing()) return;
-    if (s->type == SET_ACTION) { if (s->apply) s->apply(0); if (diag_on) diag_event("menu: run %s", s->id); dirty = 1; }
+    if (s->type == SET_INFO) {
+        char value[256] = "";
+        if (s->value_text) s->value_text(value, sizeof value);
+        portmenu_status("%s", *value ? value : s->help ? s->help : s->label);
+    }
+    else if (s->type == SET_ACTION) { if (s->apply) s->apply(0); if (diag_on) diag_event("menu: run %s", s->id); dirty = 1; }
     else if (s->type == SET_TEXT) {
         editing = !editing; dirty = 1;
         if (editing) osk_note_begin(s->text, sizeof s->text, osk_last_pad());
@@ -385,7 +418,7 @@ int portmenu_key(uint8_t vk, int down, int repeat) {
     case 0x09: set_tab(tab + (shift ? -1 : 1)); break;      // Tab
     case 'Q': set_tab(tab - 1); break;
     case 'E': set_tab(tab + 1); break;
-    case 0x08: if (s && !s->locked) { settings_reset(s); changed(s); } break;   // Backspace: default
+    case 0x08: if (s && s->type != SET_INFO && !s->locked) { settings_reset(s); changed(s); } break;   // Backspace: default
     case 0x21: for (int i = 0; i < visible_rows(); ++i) move(-1); break;       // PgUp
     case 0x22: for (int i = 0; i < visible_rows(); ++i) move(1); break;        // PgDn
     case 0x24: sel = 0; clamp_sel(); dirty = 1; break;      // Home
@@ -412,9 +445,10 @@ int portmenu_char(uint32_t ch) {
 
 // ---------------- geometry (design points, top-left origin) ----------------
 static double fit_scale(CGSize view) {
-    double f = fmin((view.width - 24) / PW, (view.height - 24) / PH);
-    double cap = guide_scale_cap();
-    return f > cap ? cap : f < 0.3 ? 0.3 : f;
+    double margin = fmin(24, fmin(view.width, view.height) / 2);
+    double f = fmin((view.width - margin) / PW, (view.height - margin) / PH);
+    double cap = report_github_active() ? 1 : guide_scale_cap();
+    return fmin(f, cap);
 }
 static void panel_origin(CGSize view, double f, double *ox, double *oy) { *ox = (view.width - PW * f) / 2; *oy = (view.height - PH * f) / 2; }
 static double tab_x[SET_NCATEGORIES + 1];  // tab i spans tab_x[i]..tab_x[i+1] (set while drawing)
@@ -476,7 +510,7 @@ int portmenu_mouse(int kind, double vx, double vy, double dy) {
         if (s->type == SET_SLIDER && !s->locked) { dragging = row; return portmenu_mouse(3, vx, vy, 0); }
         if (s->type == SET_CHOICE && x < VX + 20) change(s, -1);
         else activate(s);
-    } else if (s->type == SET_ACTION || s->type == SET_TEXT) activate(s);
+    } else if (s->type == SET_ACTION || s->type == SET_TEXT || s->type == SET_INFO) activate(s);
     return 1;
 }
 
@@ -485,24 +519,54 @@ int portmenu_mouse(int kind, double vx, double vy, double dy) {
 // stick, PS/Guide (home) and touchpad click. Returns the physical buttons the game must not see (~0: everything);
 // *inject gets buttons to send to the game anyway (a Create/View tap that wasn't a hold).
 enum { B_CROSS = 1, B_CIRCLE = 2, B_SQUARE = 4, B_TRIANGLE = 8, B_L1 = 16, B_R1 = 32, B_CREATE = 64, B_OPTIONS = 128, B_L3 = 256, B_R3 = 512 };
+static int pad_has_touchpad;
+static const char *pad_shortcut(int opening) {
+    int xb = user32_pad_layout_xbox();
+    switch (settings_get("controls.menu_button")) {
+    case 1: return xb ? "Guide" : "PS";
+    case 2: return "Hold L3+R3";
+    case 0: if (pad_has_touchpad) return "Touchpad"; break;
+    }
+    if (opening) return xb ? "Hold View" : "Hold Create";
+    return xb ? "View" : "Create";
+}
 uint32_t portmenu_pad(uint32_t phys, int up, int down, int left, int right, float lx, float ly, int home, int touchpad, int has_touchpad,
                       uint32_t *inject) {
     *inject = 0;
     double now = host_ticks() / 1e9;
     static uint32_t last_phys, hold_after_close;
-    if(stream_key_editing()) { last_phys=phys; hold_after_close=phys; return ~0u; }
+    if (stream_key_editing()) {
+        // Only a fresh Circle cancels. Keep Cross and held buttons out of the menu.
+        if (phys & ~last_phys & B_CIRCLE) stream_key_close();
+        last_phys = hold_after_close = phys;
+        return ~0u;
+    }
     static GuideShortcut shortcut;
     ReplayPad replayPad=replay_input_pad(&replayInput,now,phys,settings_get("controls.replay_pad"),
         replay_game_blocked() || home || touchpad);
     if(replayPad.save) replay_save_action(0);
     // Consume the chord before menu/guide recognition and career remapping.
     phys &= ~replayPad.hide;
+    pad_has_touchpad = has_touchpad;
+#if NFS_GAME == NFS_GAME_MW
+    static int prompted;
+    if (!prompted && !is_open && M32(GAMEFLOW_STATE) == 3) {
+        prompted = 1;
+        if (!app_pref("controls.menu_hint_seen")) {
+            char hint[64];
+            snprintf(hint, sizeof hint, "%s for more settings", pad_shortcut(1));
+            overlay_notice(hint);
+            app_pref_set("controls.menu_hint_seen", "1");
+        }
+    }
+#endif
     GuideShortcutResult input = guide_shortcut(&shortcut, now, phys, home, touchpad, has_touchpad,
         settings_get("controls.menu_button"), settings_get("controls.guide_button") == 0, is_open);
     uint32_t hide = input.hide | replayPad.hide;
     *inject = input.inject | replayPad.inject;
     int trig = input.action != 0;
     if (trig && diag_on) diag_event("pad: %s shortcut", input.action == 2 ? "guide" : "menu");
+    if (trig) device = 2;
     if (input.action == 2) {
         set_tab(SET_DIAGNOSTICS);
         set_open(1);
@@ -536,8 +600,10 @@ uint32_t portmenu_pad(uint32_t phys, int up, int down, int left, int right, floa
     last_phys = phys;
     if ((edge || dir) && device != 2) { device = 2; dirty = 1; }
     if (report_github_active()) { report_github_pad_release(phys); report_github_pad(0, edge); if (edge) dirty = 1; return ~0u; }
+    int xb = user32_pad_layout_xbox();
+    uint32_t back = xb ? B_CIRCLE : B_TRIANGLE;
     if (guide_active()) {
-        if (edge & B_CIRCLE) guide_command(GUIDE_BACK);
+        if (edge & back) guide_command(GUIDE_BACK);
         if (edge & B_L1) guide_command(GUIDE_PAGE_UP);
         if (edge & B_R1) guide_command(GUIDE_PAGE_DOWN);
         if (edge) dirty = 1;
@@ -545,8 +611,14 @@ uint32_t portmenu_pad(uint32_t phys, int up, int down, int left, int right, floa
     }
     Setting *s = current();
     if (edge & B_CROSS) activate(s);
-    if (edge & B_CIRCLE) { if (editing) { editing = 0; dirty = 1; } else { set_open(0); hold_after_close = phys; } }
-    if (edge & B_TRIANGLE) { if (s && !s->locked) { settings_reset(s); changed(s); } }
+    if (edge & back) { if (editing) { editing = 0; dirty = 1; } else { set_open(0); hold_after_close = phys; } }
+    else if ((edge & (xb ? B_TRIANGLE : B_CIRCLE)) && s && !s->locked &&
+             (s->type == SET_CHOICE || s->type == SET_TOGGLE || s->type == SET_SLIDER)) {
+        char value[96];
+        settings_reset(s);
+        changed(s);
+        portmenu_status("Reset to %s", settings_value_name(s, value_of(s), value, sizeof value));
+    }
     if (edge & B_L1) set_tab(tab - 1);
     if (edge & B_R1) set_tab(tab + 1);
     return ~0u;
@@ -601,6 +673,18 @@ static double text(CGContextRef ctx, const char *s, double x, double y, CTFontRe
     if (!line) return 0;
     double w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
     double px = align == 1 ? x - w : align == 2 ? x - w / 2 : x;
+    // Dynamic readouts (device names, replay shortcuts, paths) can be arbitrarily long.
+    __attribute__((objc_precise_lifetime)) id shortened = nil;
+    double limit = align ? (align == 1 ? x : 2 * fmin(x, PW - x)) : PW - 20 - x;
+    if (w > limit) {
+        if (limit <= 0) return 0;
+        CTLineRef dots = (__bridge CTLineRef)cached_layout("…", f, col, 0);
+        shortened = CFBridgingRelease(CTLineCreateTruncatedLine(line, limit, kCTLineTruncationEnd, dots));
+        if (!shortened) return 0;
+        line = (__bridge CTLineRef)shortened;
+        w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+        px = align == 1 ? x - w : align == 2 ? x - w / 2 : x;
+    }
     CGContextSetTextPosition(ctx, px, PH - (y + CTFontGetAscent(f)));
     CTLineDraw(line, ctx);
     return w;
@@ -624,19 +708,11 @@ static void fill(CGContextRef ctx, double x, double y, double w, double h, doubl
     else CGContextFillRect(ctx, rc);
 }
 
-static const char *pad_close_name(void) {
-    switch (settings_get("controls.menu_button")) {
-    case 1: return user32_pad_layout_xbox() ? "Guide" : "PS";
-    case 2: return "L3+R3";
-    case 3: return user32_pad_layout_xbox() ? "View" : "Create";
-    default: return "Touchpad";
-    }
-}
 static void help_line(char *buf, size_t n) {
     if (device == 2) {
         int xb = user32_pad_layout_xbox();
         snprintf(buf, n, "D-pad  choose / change      %s  select      %s  back      %s  category      %s  default      %s  close",
-                 xb ? "A" : "✕", xb ? "B" : "○", xb ? "LB RB" : "L1 R1", xb ? "Y" : "△", pad_close_name());
+                 xb ? "A" : "✕", xb ? "B" : "△", xb ? "LB RB" : "L1 R1", xb ? "Y" : "○", pad_shortcut(0));
     } else if (device == 1) {
         snprintf(buf, n, "Click  select / change      Drag  sliders      Scroll  list      Click outside or F10  close");
     } else {
@@ -696,7 +772,13 @@ static int render(void) {
         text(ctx, "Back to Help", PW - 36, 62, fnt(0, 18), c_accent, 1);
     } else {
     // title
-    text(ctx, "Settings", 28, 20, fnt(1, 22), c_text, 0);
+    const char *title = "Settings";
+#if NFS_GAME == NFS_GAME_MW
+    if (tab <= SET_GAMEPLAY) title = "Everyday";
+    else if (tab <= SET_RAYS) title = "Advanced graphics";
+    else title = settings_category_names[tab];
+#endif
+    text(ctx, title, 28, 20, fnt(1, 22), c_text, 0);
     char b[512];
 #if NFS_GAME == NFS_GAME_MW
     snprintf(b, sizeof b, "NFSMW Mac port  ·  %s", port_build_id());
@@ -711,16 +793,17 @@ static int render(void) {
     double x = 28;
     const char *prev = device == 2 ? (user32_pad_layout_xbox() ? "LB" : "L1") : "Q", *next = device == 2 ? (user32_pad_layout_xbox() ? "RB" : "R1") : "E";
     x += text(ctx, prev, x, TAB_Y + 5, fnt(0, 12), c_faint, 0) + 12;
+    const double pad = NFS_GAME == NFS_GAME_MW ? 4 : 8;
     for (int t = 0; t < SET_NCATEGORIES; ++t) {
         tab_x[t] = x;
         if (!tab_has_rows(t)) { tab_x[t + 1] = x; continue; }
         CTFontRef tf = fnt(t == tab ? 1 : 0, 14);
         CTLineRef line = (__bridge CTLineRef)cached_layout(settings_category_names[t], tf, c_text, 0);
         double w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
-        if (t == tab) fill(ctx, x, TAB_Y - 4, w + 16, 30, 15, c_accent);
-        else if (t == hover_tab) fill(ctx, x, TAB_Y - 4, w + 16, 30, 15, c_hover);
-        text(ctx, settings_category_names[t], x + 8, TAB_Y + 1, tf, t == tab ? c_tab : c_text, 0);
-        x += w + 20;
+        if (t == tab) fill(ctx, x, TAB_Y - 4, w + 2 * pad, 30, 15, c_accent);
+        else if (t == hover_tab) fill(ctx, x, TAB_Y - 4, w + 2 * pad, 30, 15, c_hover);
+        text(ctx, settings_category_names[t], x + pad, TAB_Y + 1, tf, t == tab ? c_tab : c_text, 0);
+        x += w + 2 * pad + 4;
         tab_x[t + 1] = x - 6;
     }
     text(ctx, next, x + 6, TAB_Y + 5, fnt(0, 12), c_faint, 0);
@@ -914,7 +997,8 @@ static void keyboard_update(void) {
     CGSize view = layer.bounds.size;
     id v = layer.delegate;
     CGFloat backing = [v isKindOfClass:NSView.class] && ((NSView *)v).window ? ((NSView *)v).window.backingScaleFactor : 2;
-    double f = fmin(fit_scale(view), fmax(0.3, (view.height * 0.46 - 12) / (PH - 298)));
+    // The standalone keyboard keeps its original size even on a large display.
+    double f = fmin(1, fmin(fit_scale(view), fmax(0.3, (view.height * 0.46 - 12) / (PH - 298))));
     KeyboardPixels pixels = {0};
     pixels.W = (size_t)ceil(PW * f * backing); pixels.H = (size_t)ceil(PH * f * backing);
     pixels.xbox = osk_xbox();

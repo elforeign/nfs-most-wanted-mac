@@ -50,6 +50,12 @@ static void native_hold_until_completed(id<MTLCommandBuffer> buffer, RTNative *o
     MTLRenderPassDescriptor *last_render;
     MTLRenderPassDescriptor *redirected_resolve;
     size_t last_render_start;
+    MTLRenderPassDescriptor *seed, *seed_world, *hud;
+    MTLClearColor seed_color;
+    size_t filter_start[6];
+    unsigned filters;
+    id<MTLTexture> scratch[3];
+    int treated;
     MTLRenderPassDescriptor *world_compare_clear, *world_compare_resolve, *world_compare_copy;
     id<MTLTexture> world_compare_original;
     int compact;
@@ -123,6 +129,8 @@ static inline uint64_t index_w(__unsafe_unretained RTCmd *c, __unsafe_unretained
 - (id<MTLDevice>)device { return mtl; }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     MTLRenderPassDescriptor *k = [d copy];
+    if (seed && !seed_world && last_render!=seed &&
+        last_render.colorAttachments[0].texture==seed.colorAttachments[0].texture) seed=nil;
     if (redirected_resolve) {
         id<MTLTexture> samples = redirected_resolve.colorAttachments[0].texture;
         for (NSUInteger i = 0; i < 8; ++i) {
@@ -186,6 +194,7 @@ void rt_native_encode(id<MTLCommandBuffer> buffer, RTNativeEncode encode,
     if ([(id)buffer isKindOfClass:[RTCmd class]]) {
         RTCmd *c = (RTCmd *)buffer;
         if (c->state) abort();
+        if (!c->seed_world) c->seed = nil;
         c->redirected_resolve = nil;  // Native encoders can load the sample storage.
         [c->owned addObject:entry];
         op(c, OP_NATIVE, 1)[0] = (uint64_t)(uintptr_t)(__bridge void *)entry;
@@ -270,12 +279,14 @@ void rt_signal_frame_end(id<MTLCommandBuffer> buffer, id<MTLEvent> event, uint64
 - (NSString *)label { return lab; }
 - (void)endEncoding { op(c, OP_END, 0); }
 - (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
+    if (c->seed && !c->seed_world && c->seed.colorAttachments[0].texture == s) c->seed = nil;
     if (c->redirected_resolve && c->redirected_resolve.colorAttachments[0].texture == s)
         c->redirected_resolve = nil;
     REC(OP_COPY_TT, 2); a[0] = obj_w(c, s); a[1] = obj_w(c, d);
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dorg {
+    if (c->seed && !c->seed_world && c->seed.colorAttachments[0].texture == s) c->seed = nil;
     if (c->redirected_resolve && c->redirected_resolve.colorAttachments[0].texture == s)
         c->redirected_resolve = nil;
     REC(OP_COPY_TTR, 15); a[0] = obj_w(c, s); a[1] = ss; a[2] = sl; memcpy(a + 3, &so, 24); memcpy(a + 6, &sz, 24);
@@ -284,6 +295,7 @@ void rt_signal_frame_end(id<MTLCommandBuffer> buffer, id<MTLEvent> event, uint64
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
                toBuffer:(id<MTLBuffer>)b destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)bpr
 destinationBytesPerImage:(NSUInteger)bpi options:(MTLBlitOption)opt {
+    if (c->seed && !c->seed_world && c->seed.colorAttachments[0].texture == s) c->seed = nil;
     if (c->redirected_resolve && c->redirected_resolve.colorAttachments[0].texture == s)
         c->redirected_resolve = nil;
     REC(OP_COPY_TB, 14); a[0] = obj_w(c, s); a[1] = ss; a[2] = sl; memcpy(a + 3, &so, 24); memcpy(a + 6, &sz, 24);
@@ -433,6 +445,10 @@ static int rt_render_binds_texture(RTCmd *c, size_t first, id<MTLTexture> textur
         switch (w[0] & 255) {
         case OP_FTEX:
         case OP_VTEX:
+        case OP_COPY_TT:
+        case OP_COPY_TTR:
+        case OP_COPY_TB:
+        case OP_MIPMAPS:
             if (O(w[1]) == texture) return 1;
             break;
         case OP_RLIST:
@@ -451,6 +467,65 @@ static int rt_render_binds_texture(RTCmd *c, size_t first, id<MTLTexture> textur
     return 0;
 }
 
+// Only fold a draw-free BGRA clear followed by the explicit HDR seed quad.
+// The FP16 world is private render-target-only storage. Its first use must
+// be a load in the redirected world pass. Preserve FE drawing and fallbacks.
+void rt_hdr_seed(id<MTLCommandBuffer> cb, id<MTLTexture> source) {
+    if (![(id)cb isKindOfClass:[RTCmd class]]) return;
+    RTCmd *c = (RTCmd *)cb;
+    if (!c->n || (c->w[0]&255)!=OP_RENC || !source) return;
+    MTLRenderPassDescriptor *clear = O(c->w[1]);
+    MTLRenderPassColorAttachmentDescriptor *a = clear.colorAttachments[0];
+    if (a.resolveTexture!=source || a.loadAction!=MTLLoadActionClear) return;
+    size_t i = c->w[0]>>8;
+    while (i<c->n && (c->w[i]&255)==OP_LABEL) i+=c->w[i]>>8;
+    if (i>=c->n || (c->w[i]&255)!=OP_END || i+3!=c->last_render_start) return;
+    c->seed = c->last_render;
+    c->seed_color = a.clearColor;
+}
+
+// Require the full downsample, mask and two horizontal/vertical blur pairs.
+// A later bind of any scratch texture keeps the entire dependency chain.
+void rt_pc_filter(id<MTLCommandBuffer> cb, unsigned slot) {
+    if (![(id)cb isKindOfClass:[RTCmd class]]) return;
+    RTCmd *c = (RTCmd *)cb;
+    static const unsigned order[] = {1,3,2,1,2,1};
+    if (!c->redirected_resolve || c->filters>=6 || slot!=order[c->filters]) return;
+    c->filter_start[c->filters]=c->last_render_start-2;
+    c->scratch[slot-1]=c->last_render.colorAttachments[0].texture;
+    ++c->filters;
+}
+
+// The next HDR composition starts with a full treatment or a preserving
+// world copy. Only the resolved texture leaves the composition pass.
+void rt_hdr_finish(id<MTLCommandBuffer> cb, id<MTLTexture> samples, id<MTLTexture> resolved) {
+    if (![(id)cb isKindOfClass:[RTCmd class]]) return;
+    RTCmd *c = (RTCmd *)cb;
+    MTLRenderPassColorAttachmentDescriptor *a=c->last_render.colorAttachments[0];
+    if (c->treated && samples && resolved && a.texture==samples && a.resolveTexture==resolved &&
+        a.storeAction==MTLStoreActionStoreAndMultisampleResolve) c->hud=c->last_render;
+}
+
+static size_t unused_filters(RTCmd *c) {
+    if (!c->treated || c->filters!=6) return 0;
+    size_t i=c->filter_start[0];
+    for (unsigned j=0;j<6;++j) {
+        if (i!=c->filter_start[j] || i>=c->n || (c->w[i]&255)!=OP_RENC) return 0;
+        unsigned draws=0;
+        for (i+=2;i<c->n;i+=c->w[i]>>8) {
+            unsigned k=c->w[i]&255;
+            if (k==OP_END) break;
+            if (k==OP_DRAW || k==OP_DRAWI || k==OP_DRAWIX) ++draws;
+            if (k==OP_VIS || k==OP_RLIST || k==OP_RLIST_X || k==OP_RLIST_CHOICE) return 0;
+        }
+        if (draws!=1 || i>=c->n) return 0;
+        ++i;
+    }
+    for (unsigned j=0;j<3;++j)
+        if (rt_render_binds_texture(c,i,c->scratch[j])) return 0;
+    return i;
+}
+
 int rt_redirect_color_resolve(id<MTLCommandBuffer> cb, id<MTLTexture> samples,
                               id<MTLTexture> original, id<MTLTexture> destination) {
     if (![(id)cb isKindOfClass:[RTCmd class]]) return 0;
@@ -467,6 +542,8 @@ int rt_redirect_color_resolve(id<MTLCommandBuffer> cb, id<MTLTexture> samples,
         if (other.texture == destination || other.resolveTexture == destination) return 0;
     }
     color.resolveTexture = destination;
+    if (c->seed && c->seed.colorAttachments[0].texture==samples && color.loadAction==MTLLoadActionLoad)
+        c->seed_world=c->last_render;
     c->redirected_resolve = c->last_render;
     return 1;
 }
@@ -476,6 +553,7 @@ void rt_discard_resolved_samples(id<MTLCommandBuffer> cb, id<MTLTexture> samples
     RTCmd *c = (RTCmd *)cb;
     MTLRenderPassColorAttachmentDescriptor *color = c->redirected_resolve.colorAttachments[0];
     if (samples && color.texture == samples) {
+        c->treated=1;
         color.storeAction = MTLStoreActionMultisampleResolve;
         c->redirected_resolve = nil;
     }
@@ -540,6 +618,9 @@ void rt_render_list_replay_scaled(id list,id<MTLRenderCommandEncoder> encoder,co
 
 static void replay_commands(RTCmd *c, id<MTLCommandBuffer> real, int candidate) {
     id<MTLRenderCommandEncoder> r = nil;
+    const char *e=diag_on ? getenv("BOOT_DIAG_POST_WORK") : NULL;
+    int cuts=candidate && !(e && !strcmp(e,"reference"));
+    size_t filter_end=cuts ? unused_filters(c) : 0;
     id<MTLBlitCommandEncoder> b = nil;
     for (size_t i = 0; i < c->n;) {
         const uint64_t *w = c->w + i;
@@ -550,6 +631,24 @@ static void replay_commands(RTCmd *c, id<MTLCommandBuffer> real, int candidate) 
         case OP_RENC: {
             MTLRenderPassDescriptor *pass = O(a[0]);
             if (candidate && pass == c->world_compare_copy) break;
+            if ((filter_end && i>c->filter_start[0] && i<=filter_end) ||
+                (cuts && c->seed_world && pass==c->seed)) {
+                // Keep profiler slots valid even when their draws disappear.
+                if (pass.sampleBufferAttachments[0].sampleBuffer)
+                    [[real renderCommandEncoderWithDescriptor:pass] endEncoding];
+                while ((c->w[i]&255)!=OP_END) i+=c->w[i]>>8;
+                ++i;
+                break;
+            }
+            if (cuts && pass==c->seed_world) {
+                pass=[pass copy];
+                pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+                pass.colorAttachments[0].clearColor=c->seed_color;
+            }
+            if (cuts && pass==c->hud) {
+                pass=[pass copy];
+                pass.colorAttachments[0].storeAction=MTLStoreActionMultisampleResolve;
+            }
             if (!candidate) pass = world_reference_pass(c, real, pass);
             r = [real renderCommandEncoderWithDescriptor:pass];
             break;
@@ -587,6 +686,11 @@ static void replay_commands(RTCmd *c, id<MTLCommandBuffer> real, int candidate) 
 
 static int replay_comparison(RTCmd *c, id<MTLCommandBuffer> real) {
     id<MTLTexture> image = c->comparison_image;
+    if (!c->comparison_choices && (c->treated || c->seed_world || c->hud)) {
+        diag_event("post work: filters=%u skip=%d seed=%d fold=%d hud=%d treated=%d",c->filters,
+                   unused_filters(c)!=0,c->seed!=nil,c->seed_world!=nil,c->hud!=nil,c->treated);
+        ++c->comparison_choices;
+    }
     if (!c->comparison_choices) {
         diag_event("frame comparison: no alternate draws recorded");
         return 0;

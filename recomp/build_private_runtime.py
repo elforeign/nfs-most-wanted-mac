@@ -31,6 +31,7 @@ sys.path.insert(0, str(HERE))
 from build_private import ignored_output
 sys.path.insert(0, str(HERE / "private_runtime"))
 from quarantine import checked_engine_initializers
+from private_water_shore import source as water_shore_source
 from layers import audit_preparations, verify_staged, load_manifest, stage_sources, disabled_exports, check_disabled_boundary, check_audits
 from unit_cache import RuntimeObjects
 import recomp
@@ -140,6 +141,8 @@ def prepare(out, tables):
     if (dst / 'gen').exists():
         shutil.rmtree(dst / 'gen')
     shutil.copytree(tables, dst / 'gen')
+    write_if_changed(dst / 'gen/carbon_water_shore.inc',
+                     water_shore_source(Path(image['exe']).parent / 'TRACKS'))
     shutil.copy2(out / 'imports.c', dst / 'imports.c')
     # Coverage is a reviewable inventory, not a claim of boot reachability.
     crt_source = (dst / 'private_crt.c').read_text()

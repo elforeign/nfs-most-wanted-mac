@@ -359,6 +359,10 @@ static void hooks(void) {
         double w=fmin(1,fabs(s.sun[2])/DAYNIGHT_SUN_HEIGHT);
         for(int i=0;i<3;i++) equal(read_float(tod+0x180+4*i),s.light[i],1e-7,"raw direction unchanged");
         DaynightRecord night,expected,got; daynight_night_record(&night); expected=authored;
+        if(h==6 || h==18) {
+            const float fill=1.4f*(304.f/729)*(2-304.f/729);
+            expected.ambient[0]+=.52f*fill; expected.ambient[1]+=.36f*fill; expected.ambient[2]+=.22f*fill;
+        }
         daynight_mix(&expected,&night,s.night);
         for(int i=0;i<3;i++) { expected.diffuse[i]*=w; expected.specular[i]*=w; }
         for(int view=0;view<3;view++) {
