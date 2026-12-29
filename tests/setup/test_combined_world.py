@@ -84,7 +84,7 @@ class PreparationTests(unittest.TestCase):
         self.calls.append(name)
         out = Path(args[args.index('--out')+1])
         if name == "c1_world.py":
-            self.assertEqual(args[args.index('--shift')+1:args.index('--shift')+3], ['5056', '-1728'])
+            self.assertEqual(args[args.index('--shift')+1:args.index('--shift')+3], list(map(str, c._mode()['shift'])))
             self.assertIn('--street-lamps', args)
             self.assertNotIn('--zones', args)
             for p in c.REQUIRED:
@@ -94,8 +94,12 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(args[args.index('--layout')+1], 'shared')
             self.assertEqual(Path(args[args.index('--world')+1]), out / 'TRACKS')
             for p in c.REQUIRED:
-                if '/L5RA/' in p or p == 'calibration.json':
+                if 'MINI_MAP_' in p or p == 'calibration.json':
                     write(out / p, b'atlas')
+        elif name == "worldmap_pack.py":
+            for p in c.REQUIRED:
+                if p.endswith('/TrackMaps.bin'):
+                    write(out / p, b'world map')
         else:
             write(out, b'gameplay')
             write(out.with_suffix('.LZC'), b'companion')
@@ -106,7 +110,7 @@ class PreparationTests(unittest.TestCase):
     def test_reuse_and_each_input_byte_invalidation(self):
         first = self.prepare()
         self.assertFalse(first['reused'])
-        conversions = ['c1_world.py', 'gameplay.py', 'minimap.py', 'check']
+        conversions = ['c1_world.py', 'gameplay.py', 'minimap.py', 'worldmap_pack.py', 'check']
         self.assertEqual(self.calls, conversions)
         shutil.rmtree(self.out)
         self.calls.clear()
@@ -131,6 +135,21 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(self.calls, conversions)
             second = result
 
+    def test_old_bridge_uses_distinct_cache_and_coast_remains_default(self):
+        with mock.patch.dict(os.environ, NFS_COMBINED_ROUTE="coast"):
+            coast = self.prepare()
+        self.calls.clear()
+        with mock.patch.dict(os.environ, NFS_COMBINED_ROUTE="old-bridge"):
+            bridge = self.prepare()
+            self.assertFalse(bridge['reused'])
+            self.assertNotEqual(bridge['key'], coast['key'])
+            self.assertTrue(self.prepare()['reused'])
+        with mock.patch.dict(os.environ, NFS_COMBINED_ROUTE="coast"):
+            self.assertEqual(self.prepare()['key'], coast['key'])
+        with mock.patch.dict(os.environ, NFS_COMBINED_ROUTE="invalid"):
+            with self.assertRaisesRegex(b.SetupError, 'NFS_COMBINED_ROUTE'):
+                self.prepare()
+
     def test_sources_and_mode_are_in_key(self):
         write(self.source / 'runtime/huff.h', b'fixture native decoder header')
         original = self.prepare()['key']
@@ -143,7 +162,7 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(self.calls, [])
         changed = self.prepare()['key']
         self.assertNotEqual(original, changed)
-        self.assertEqual(self.calls, ['c1_world.py', 'gameplay.py', 'minimap.py', 'check'])
+        self.assertEqual(self.calls, ['c1_world.py', 'gameplay.py', 'minimap.py', 'worldmap_pack.py', 'check'])
         write(self.source / 'runtime/huff.h', b'changed native decoder header')
         header_changed = self.prepare()['key']
         self.assertNotEqual(changed, header_changed)
@@ -335,7 +354,7 @@ class PreparationTests(unittest.TestCase):
         with mock.patch.object(c, 'INPUT_CHECK', unchecked):
             self.assertEqual(self.setup_check(), 0)
         self.assertTrue((self.root / 'work/stage/data/combined').is_dir())
-        self.assertEqual(len([name for name in self.calls if name.endswith('.py')]), 3)
+        self.assertEqual(len([name for name in self.calls if name.endswith('.py')]), 4)
 
 
 sys.path.insert(0, str(ROOT / 'tools_snapshot/worldmerge'))
@@ -377,6 +396,11 @@ class PrivateProofTests(unittest.TestCase):
             return {p.relative_to(root).as_posix(): b.sha_file(p) for p in root.rglob('*')
                     if p.is_file() and p != root / c.MARKER}
         actual, expected = hashes(self.prepared), hashes(self.reference)
+        overlays = ("TRACKS/L5RA/TrackMaps.bin", "TRACKS/L2RA/TrackMaps.bin")
+        self.assertEqual(actual[overlays[0]], actual[overlays[1]])
+        for path in overlays:
+            actual.pop(path)
+            expected.pop(path, None)
         self.assertEqual(set(actual), set(expected))
         self.assertEqual(len(expected), 11)
         proof, old_proof = (json.loads((root / 'proof.json').read_text())

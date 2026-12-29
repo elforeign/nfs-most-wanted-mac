@@ -54,7 +54,7 @@ class CombinedRunner(fixtures.CarbonRunner):
         if args[0] == "codesign":
             return RealRunner.run(self, args, cwd=cwd, capture=capture)
         if ("-c" in args and c.OUTPUT_CHECK in args) or any(
-                Path(arg).name in ("c1_world.py", "gameplay.py", "minimap.py") for arg in args):
+                Path(arg).name in ("c1_world.py", "gameplay.py", "minimap.py", "worldmap_pack.py") for arg in args):
             world_fixture.PreparationTests.runner(self.fixture, argv)
             return ""
         return super().run(argv, cwd, capture)

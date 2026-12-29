@@ -23,9 +23,20 @@ MODE = {"schema": 2, "zones": False, "shift": (5056, -1728),
 REFERENCE_INSTALL_SECONDS = 720
 REFERENCE_INSTALL_BYTES = 6_500_000_000 + 33_255_424
 MARKER = ".setup-combined.json"
+ROUTES = {"coast": (5056, -1728), "old-bridge": (0, 8192)}
+
+
+def _mode():
+    # Do not relocate existing careers on an ordinary setup run.
+    route = os.environ.get("NFS_COMBINED_ROUTE", "coast")
+    if route not in ROUTES:
+        raise _error("NFS_COMBINED_ROUTE must be coast or old-bridge")
+    return dict(MODE, shift=ROUTES[route])
+
 REQUIRED = ("TRACKS/L5RA.BUN", "TRACKS/STREAML5RA.BUN",
             "TRACKS/L5RA/MINI_MAP_CASINOTOWN_LOCKED.bin",
             "TRACKS/L5RA/MINI_MAP_CASINOTOWN_UNLOCKED.bin",
+            "TRACKS/L5RA/TrackMaps.bin", "TRACKS/L2RA/TrackMaps.bin",
             "GLOBAL/ATTRIBUTES.BIN", "GLOBAL/gameplay.bin", "GLOBAL/gameplay.LZC",
             "proof.json", "calibration.json")
 # The world tools also reach these Setup modules through car_convert, x360_tex
@@ -55,7 +66,7 @@ import sys, struct
 from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path[:0] = [sys.argv[1], str(Path(sys.argv[1]).parent), str(Path(sys.argv[1]).parents[1]/'tools')]
-import c1_world, minimap, gameplay
+import c1_world, minimap, gameplay, worldmap_pack
 from formats import FormatError
 out, mw, carbon = map(Path, sys.argv[2:5])
 physics = tuple(map(float, sys.argv[5:]))
@@ -63,11 +74,12 @@ path = out/'GLOBAL/gameplay.bin'
 try:
     c1_world.require_current(out)
     shift = gameplay.world_shift(path)
-    assert shift == (physics[1], -physics[0]), 'world proof does not describe the coast shift'
+    assert shift == (physics[1], -physics[0]), 'world proof does not describe the selected shift'
     c1_world.check(out, mw/'TRACKS', carbon/'TRACKS', shift=physics, street_lamps=True)
 except (FormatError, AssertionError) as error:
     sys.exit(str(error))
 assert minimap.check(out)['layout'] == 'shared'
+worldmap_pack.check(mw, carbon, out)
 raw = path.read_bytes()
 assert path.with_suffix('.LZC').read_bytes() == gameplay.startup_companion(raw)
 source = gameplay.Pack((mw/'GLOBAL/gameplay.bin').read_bytes()).core(False)
@@ -80,7 +92,7 @@ for _, before in records:
     new = next(f[3] for f in after.fields if f[0] == gameplay.POSITION)
     x, y, z = struct.unpack('<3f', old)
     assert new == struct.pack('<3f', x+shift[0], y+shift[1], z), 'trigger position shift missing'
-print('combined serialized proof: 54/54 shifted triggers; world and shared atlas checked')
+print('combined serialized proof: 54/54 shifted triggers; world, shared atlas and world-map textures checked')
 """
 
 
@@ -225,7 +237,7 @@ def required_bytes(mw, carbon):
     return total * 3 + 256 * 1024**2
 
 
-def _identity(mw, carbon, source):
+def _identity(mw, carbon, source, mode=None):
     from . import backend as b
     # Include transitive converter helpers too; no mtime/size-only shortcuts.
     files = {}
@@ -244,7 +256,7 @@ def _identity(mw, carbon, source):
             files[name] = b.sha_file(path)
     # The converter also uses the authored tunnel lights when this archive is present.
     aux = source.parent / "x360/files/TRACKS/STREAML2RA_PERM.BUN"
-    return {"mode": dict(MODE), "mw": b.digest_tree(mw), "carbon": b.digest_tree(carbon),
+    return {"mode": dict(MODE if mode is None else mode), "mw": b.digest_tree(mw), "carbon": b.digest_tree(carbon),
             "sources": files, "tunnel_lights": b.sha_file(aux) if aux.is_file() else None}
 
 
@@ -305,7 +317,8 @@ def prepare(mw, carbon, output, cache, source, run=None, retained=None, events=N
     if b.overlaps(output, cache):
         raise _error("staging and retained output overlap")
     converter = source / "tools_snapshot/worldmerge"
-    identity = _identity(mw, carbon, source)
+    mode = _mode()
+    identity = _identity(mw, carbon, source, mode)
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     fog = _fog_inputs(mw, source)
     run = run or _run
@@ -331,17 +344,19 @@ def prepare(mw, carbon, output, cache, source, run=None, retained=None, events=N
                 titles = {"c1_world.py": "Building the joined world", "gameplay.py": "Joining gameplay",
                           "minimap.py": "Drawing the map"}
                 steps = {name: i for i, name in enumerate(titles)}
-                shift = tuple(map(str, MODE["shift"]))
+                shift = tuple(map(str, mode["shift"]))
                 convert("c1_world.py", "--mw-root", smw / "TRACKS", "--carbon-root", sc / "TRACKS",
                         "--shift", *shift, "--street-lamps", "--out", world)
                 convert("gameplay.py", "--mw", smw / "GLOBAL/gameplay.bin", "--carbon", sc / "GLOBAL/gameplay.bin",
                         "--out", world / "GLOBAL/gameplay.bin")
-                convert("minimap.py", "--mw", smw, "--carbon", sc, "--layout", MODE["layout"],
+                convert("minimap.py", "--mw", smw, "--carbon", sc, "--layout", mode["layout"],
                         "--world", world / "TRACKS", "--out", world)
+                run([sys.executable, "-I", "-B", converter / "worldmap_pack.py",
+                     "--mw", smw, "--carbon", sc, "--out", world])
                 _step(events, stage_id, "Verifying the world", 3)
                 run(_python(OUTPUT_CHECK, converter, world, smw, sc, *shift))
                 files = _snapshot(world)
-                if _identity(mw, carbon, source) != identity:
+                if _identity(mw, carbon, source, mode) != identity:
                     raise _error("PC inputs or converter sources changed during preparation")
                 record = {"key": key, "schema": MODE["schema"], "files": files, "c3_fog": fog}
                 (world / MARKER).write_text(json.dumps(record, sort_keys=True)+"\n")
@@ -349,7 +364,7 @@ def prepare(mw, carbon, output, cache, source, run=None, retained=None, events=N
         _step(events, stage_id, "Using the saved world" if reused else "Copying game files", 4)
         if output.exists():
             if _matches(output, key, fog):
-                if reused and _identity(mw, carbon, source) != identity:
+                if reused and _identity(mw, carbon, source, mode) != identity:
                     raise _error("PC inputs or converter sources changed during reuse")
                 return {"key": key, "reused": reused, "root": output}
             if (output / MARKER).is_symlink() or not (output / MARKER).is_file():
@@ -360,7 +375,7 @@ def prepare(mw, carbon, output, cache, source, run=None, retained=None, events=N
             shutil.copytree(entry, pending, dirs_exist_ok=True)
             if not _matches(pending, key, fog):
                 raise _error("retained output changed while staging")
-            if reused and _identity(mw, carbon, source) != identity:
+            if reused and _identity(mw, carbon, source, mode) != identity:
                 raise _error("PC inputs or converter sources changed during reuse")
             if output.exists():
                 exchange(pending, output)
