@@ -75,6 +75,10 @@ SHORE_SECTION, LANDMARK_SECTION = 1908, 1916
 COAST_ROWS = (*LINK_ROWS, 1835, 1838)
 OCEAN_SECTION, PALMONT_SHORE = 1940, 1989
 PALMONT_HORIZON_ROWS = (1337, 1636)
+# Scenes the next row draws. A section in a row is only loaded: its scenes are drawn when their own numbers are
+# in the row too, so without these the far shore appears at once at the row change.
+NEXT_ROW_SCENES = {2014: (292, 1591, 1592, 1594, 1595, 1799, 1833, 1839, 1879, 925, 938),
+                   **{n: (292, 1591, 1592, 1594) for n in (924, 925, 913)}}
 # Only these native panorama/ocean instances belong in the borrowed skyline.
 PANORAMAS = {1591: (1980, (0, 1, 2)), 1592: (1982, (0, 1)),
              1594: (1983, (0, 1, 2, 3, 4)), 1595: (1984, (0, 1, 2, 4, 5)),
@@ -275,7 +279,7 @@ def borrowed_scenery(index, stream):
             solids.setdefault(link.solid_key(solid), solid)
     template = next(s for s in index.sections if s.number == 999)
     replacements = {}
-    selections = [(999, OCEAN_SECTION, (2, 3, 4, 5)),
+    selections = [(999, OCEAN_SECTION, (3, 5)),  # buoy and fog; the crossing's one sea is Rockport's (1986)
                   *((source, dest, keep) for source, (dest, keep) in PANORAMAS.items())]
     for source, dest, keep in selections:
         require(dest not in scenes and dest not in {s.number for s in index.sections},
@@ -318,8 +322,11 @@ def split_far_scenery(index, stream):
     import c1_world as w
     from merge import read_section
     replacements = borrowed_scenery(index, stream)
+    # 1097's PAN_Muscle_Landmarks02 is 37 flat building fronts whose feet end 14-43 m above the sea. Carbon shows them
+    # only over nearer buildings; from the bridge nothing hides the feet, so they hang in the air (seen 2026-12-24).
     for source, destination, excluded in ((1597, SHORE_SECTION, {3: 'PAN_CP_FishVillage_01'}),
-                                           (1097, LANDMARK_SECTION, {0: 'PAN_Muscle_Docklights'})):
+                                           (1097, LANDMARK_SECTION, {0: 'PAN_Muscle_Docklights',
+                                                                     1: 'PAN_Muscle_Landmarks02'})):
         require(destination not in {s.number for s in index.sections}, 'far subset identity occupied')
         section = next(s for s in index.sections if s.number == source)
         out = Builder(0)
@@ -345,18 +352,24 @@ def corridor_nodes(index):
     return roads._reader(raw)[2]
 
 
-def open_far_precull(index, stream):
-    """Retain the far shore across the corridor's camera cells on the native torus."""
-    import c1_world as w
-    from merge import read_section
+def corridor_cells(index, start=-32):
+    """Precull camera cells (32 m, on the native 1024 m torus) from a station to past Rockport's end."""
     origin, length, along, across = frame(corridor_nodes(index))
     cells = set()
     # Cover the full road width, chase-camera displacement and end-camera overhang.
-    for station in range(-32, math.ceil(length)+33):
+    for station in range(start, math.ceil(length)+33):
         for lateral in range(-40, 41):
             px = origin[0]+along[0]*station+across[0]*lateral
             pz = origin[2]+along[2]*station+across[2]*lateral
             cells.add(((int(-px) >> 5) & 31)*32+((int(pz) >> 5) & 31))
+    return cells
+
+
+def open_far_precull(index, stream):
+    """Retain the far shore across the corridor's camera cells on the native torus."""
+    import c1_world as w
+    from merge import read_section
+    cells = corridor_cells(index)
     section = next(s for s in index.sections if s.number == 1597)
     out = Builder(0)
     for root in chunks(read_section(stream, section)):
@@ -456,9 +469,10 @@ def far_view(tracks, step=3):
                 if row.number == 1833:
                     entries.discard(HOST)
             if step >= 3:
-                entries.difference_update({1597, 999, *CARBON_FAR})
+                entries.difference_update({1597, 999, 1888, *CARBON_FAR})  # 1888 is the same sheet as 1986
                 required = far_scenes(row.number)
                 entries.update(required)
+                entries.update(NEXT_ROW_SCENES.get(row.number, ()))
             closed = dependency_closure(entries, required, inventory, sizes)
             if row.number in (1833, 1835, 1838):
                 # Close known dependencies of incidental provider scenes too.
@@ -486,8 +500,95 @@ def far_view(tracks, step=3):
             require(sum(sizes.get(n, 0) for n in closed | {2400, 2600}) <= w.POOL_BYTES,
                     f'far row {row.number}: exceeds world pool')
             changes[row.number] = closed
-    link.rewrite(tracks, index, stream, {},
+    replacements = {}
+    if step >= 3:
+        replacements, entries = far_beach(index, stream, inventory, sizes, changes[2014])
+        changes[2014] = entries
+        for number in (924, 925, 913):
+            changes[number] = changes[number] | {FAR_BEACH}
+            require(sum(sizes.get(n, 0) for n in changes[number] | {2400, 2600})+len(replacements[FAR_BEACH])
+                    <= w.POOL_BYTES, f'far row {number}: exceeds world pool')
+    link.rewrite(tracks, index, stream, replacements,
                  {w.vis.CONTAINER: rows_replaced(w.vis.payload_of(index), changes)})
+
+
+# Palmont's shore as seen from mid-bridge: row 2014 has no room for its archives (about 11 MB), so without this the
+# beach appears 200 m ahead at the row change. Street furniture is left out.
+FAR_BEACH, FAR_BEACH_SCENES = 1990, (908, 913, 915, 920, 924, 928, 948, 953, 955, 960, 964, 968)
+FAR_BEACH_SKIP, FAR_BEACH_MARGIN, FAR_BEACH_END = ('XO', 'XS'), 120000, 130
+
+
+def far_beach(index, stream, inventory, sizes, entries):
+    """Lowest-LOD copy of the shore whose textures the row already loads, largest shapes per byte first."""
+    import c1_world as w
+    from merge import read_section
+    textures, providers, _ = inventory
+    require(FAR_BEACH not in {s.number for s in index.sections}, 'far beach identity occupied')
+    have = set(entries) | {2400, 2500, 2600}
+    scenes, solids, weight = {}, {}, {}
+    for section in index.sections:
+        roots = chunks(read_section(stream, section))
+        for root in roots:
+            if root.kind == w.SCENE:
+                sc = w.scene_data(root)
+                if sc.number in FAR_BEACH_SCENES:
+                    scenes[sc.number] = sc
+        for solid in link.solids(roots):
+            key = link.solid_key(solid)
+            solids.setdefault(key, solid)
+            weight.setdefault(key, len(solid.payload)+160)
+    def closed(key):
+        maps = next(iter(providers[key].values()))
+        return all(textures.get(t, set()) & have for t in maps)
+    choice, extent = {}, {}
+    for number, sc in scenes.items():
+        for i in range(len(sc.instances)//96):
+            m = struct.unpack_from('<h', sc.instances, i*96+84)[0]
+            keys = [k for k in struct.unpack_from('<4I', sc.models, m*72+24) if k in solids]
+            if not keys or model_name(sc, i).upper().startswith(FAR_BEACH_SKIP):
+                continue
+            low = min(keys, key=lambda k: weight[k])
+            if closed(low):
+                box = struct.unpack_from('<6f', sc.instances, i*96)
+                choice[number, i] = low
+                extent[low] = extent.get(low, 0.)+math.dist(box[:3], box[3:])
+    room = w.POOL_BYTES-sum(sizes.get(n, 0) for n in (set(entries) | {2400, 2600}))-FAR_BEACH_MARGIN
+    taken = set()
+    for key in sorted(extent, key=lambda k: (-extent[k]/weight[k], k)):
+        cost = weight[key]+sum(200 for k in choice.values() if k == key)
+        if cost <= room:
+            taken.add(key)
+            room -= cost
+    parts = []
+    for number in FAR_BEACH_SCENES:
+        keep = {i for (n, i), key in choice.items() if n == number and key in taken}
+        if not keep:
+            continue
+        sc = scene_subset(scenes[number], keep, FAR_BEACH)
+        models = bytearray(sc.models)
+        for p in range(0, len(models), 72):
+            low = min((k for k in struct.unpack_from('<4I', models, p+24) if k in solids), key=lambda k: weight[k])
+            struct.pack_into('<4I', models, p+24, low, low, low, low)
+        instances = bytearray(sc.instances)
+        for p in range(0, len(instances), 96):
+            struct.pack_into('<I', instances, p+92, 0)  # no per-instance lighting sidecar on this copy
+        parts.append(replace(sc, models=bytes(models), instances=bytes(instances), extras=()))
+    while len(parts) > 1:
+        parts = [w.scene_data(w.combine_scenes(parts[i:i+5], FAR_BEACH, 0)) for i in range(0, len(parts), 5)]
+    # The next row (from station 194) needs about half a second to load the real shore. The copy stays drawn until
+    # FAR_BEACH_END, then is hidden for every other camera cell so the two never overlap close up.
+    mask = bytearray(b'\xff'*128)
+    for cell in corridor_cells(index, FAR_BEACH_END):
+        mask[cell//8] &= ~(1 << (cell & 7))
+    scene = replace(parts[0], precull=bytes(mask)*(len(parts[0].precull)//128))
+    data = subset_section([scene], solids)
+    template = next(s for s in index.sections if s.number == 999)
+    index.sections.append(template.replace(number=FAR_BEACH, size=len(data)))
+    entries = set(entries) | {FAR_BEACH}
+    cost = sum(sizes.get(n, 0) for n in entries | {2400, 2600})+len(data)
+    require(cost <= w.POOL_BYTES, f'far beach: {cost} exceeds world pool')
+    print(f'COAST far beach: {len(scene.instances)//96} of {len(choice)} instances, {len(taken)} models, {len(data)} bytes, row {cost}')
+    return {FAR_BEACH: data}, entries
 
 
 def rows_replaced(payload, changes):
@@ -513,6 +614,32 @@ def rows_replaced(payload, changes):
         else:
             out.add(part.kind, b''.join(rows) if part.kind == vis.ROWS else part.payload)
     return bytes(out.data)
+
+
+def check_next_rows(index):
+    """A scene first listed in the next row pops up at the row change."""
+    import c1_world as w
+    rows = {r.number: set(r.entries) for r in w.vis.read(w.vis.payload_of(index)).rows}
+    drawn = {2014: {292, 1591, 1592, 1594, 1595, 1799, 1833, 1839, 1879, 925, 938},
+             **{n: {292, 1591, 1592, 1594} for n in (924, 925, 913)}}
+    for number, wanted in drawn.items():
+        require(wanted <= rows[number], f'far row {number}: scenes appear at the row change {sorted(wanted-rows[number])}')
+
+
+def check_one_sea(index, stream):
+    """Two sea sheets at one height show as two tones of water with an edge between them."""
+    import c1_world as w
+    from merge import read_section
+    seas = {}
+    for section in index.sections:
+        for root in chunks(read_section(stream, section)):
+            if root.kind == w.SCENE:
+                sc = w.scene_data(root)
+                seas[sc.number] = sum('_Ocean_' in model_name(sc, i) for i in range(len(sc.instances)//96))
+    rows = {r.number: set(r.entries) for r in w.vis.read(w.vis.payload_of(index)).rows}
+    for number in (924, 925, 913, 2014, 1833, 1835, 1838):
+        count = sum(seas.get(n, 0) for n in rows[number])
+        require(count == 1, f'far row {number}: {count} seas drawn')
 
 
 def check_far_rows(index, stream):
@@ -773,6 +900,46 @@ def collision_mapper(deck, donor, start, step, vertices):
     return move
 
 
+def close_edges(lists, near=.002):
+    """Give each triangle every other vertex that lies on its edges.
+
+    A triangle that refines on its own error leaves its neighbour's edge straight. Once bent onto the
+    deck that is a slit (28 mm at worst), through which the sea shows as a blue line on the road.
+    """
+    cells = {}
+    for v in {v[:3] for tris in lists for tri in tris for v in tri}:
+        cells.setdefault((math.floor(v[0]), math.floor(v[1])), []).append(v)
+    def on_edge(a, b):
+        d = [b[k]-a[k] for k in range(3)]
+        length = math.hypot(*d)
+        if length < 2*near:
+            return []
+        steps = math.ceil(length*2)
+        around = {(math.floor(a[0]+d[0]*i/steps)+x, math.floor(a[1]+d[1]*i/steps)+y)
+                  for i in range(steps+1) for x in (-1, 0, 1) for y in (-1, 0, 1)}
+        found = {}
+        for v in (v for cell in around for v in cells.get(cell, ())):
+            t = sum((v[k]-a[k])*d[k] for k in range(3))/length**2
+            if near < t*length < length-near and math.dist(v, [a[k]+d[k]*t for k in range(3)]) < near:
+                found[round(t*length/near)] = (t, v)
+        # This triangle's own attributes, at exactly the neighbour's position.
+        return [(*v, *(p+(q-p)*t for p, q in zip(a[3:], b[3:]))) for t, v in sorted(found.values())]
+    result = []
+    for tris in lists:
+        out = []
+        for tri in tris:
+            ring = []
+            for i in range(3):
+                ring += [tri[i], *on_edge(tri[i], tri[(i+1)%3])]
+            if len(ring) == 3:
+                out.append(tri)
+                continue
+            centre = tuple(sum(v[k] for v in tri)/3 for k in range(len(tri[0])))
+            out += [(ring[i], ring[(i+1) % len(ring)], centre) for i in range(len(ring))]
+        result.append(out)
+    return result
+
+
 def refine_mesh(parts, row, move):
     """Split the donor's long triangles until the mapped surface differs by at most 1 cm.
 
@@ -784,7 +951,7 @@ def refine_mesh(parts, row, move):
     records = bytearray(aligned_payload(one(parts, 0x134b02)))
     indices = struct.unpack_from(f'<{u32(header, 44)}H', aligned_payload(one(parts, 0x134b03)))
     buffers = iter(aligned_payload(p) for p in parts if p.kind == 0x134b01)
-    output, groups, previous = [], [], None
+    output, groups, previous, refined = [], [], None, []
     for off in range(0, len(records), 144):
         effect = u32(records, off+48)
         require(effect == 0x10001, 'coast donor vertex declaration changed')
@@ -812,24 +979,27 @@ def refine_mesh(parts, row, move):
             a, b, c = tri[i], tri[(i+1)%3], tri[(i+2)%3]
             yield from split((a, mids[i], c), depth+1)
             yield from split((mids[i], b, c), depth+1)
-        first = len(output)
-        base = len(groups[-1])//stride
-        cache = {}
+        first = u32(records, off+100)
+        tris = []
         for k in range(u32(records, off+96)):
-            tri = [vertex(i) for i in indices[u32(records, off+100)+3*k:u32(records, off+100)+3*k+3]]
+            tri = [vertex(i) for i in indices[first+3*k:first+3*k+3]]
             polygons = lateral_slices(tri, lambda v: move.lateral(physics(v[:3], row))) if hasattr(move, 'lateral') else [tri]
-            refined = (t for poly in polygons for j in range(1, len(poly)-1)
-                       for t in split((poly[0], poly[j], poly[j+1])))
-            for tri in refined:
-                for v in tri:
-                    raw = (struct.pack('<6f4B', *v[:6], *(max(0, min(255, round(x))) for x in v[6:10]))
-                           + struct.pack('<6f', *v[10:]))
-                    if raw not in cache:
-                        cache[raw] = len(groups[-1])//stride
-                        groups[-1] += raw
-                    output.append(cache[raw])
-        count = len(groups[-1])//stride-base
-        struct.pack_into('<I', records, off+64, count)
+            tris += (t for poly in polygons for j in range(1, len(poly)-1)
+                     for t in split((poly[0], poly[j], poly[j+1])))
+        refined.append((off, groups[-1], stride, tris))
+    # Every material together: neighbours split apart, so close their shared edges before writing.
+    closed = iter(close_edges([tris for *_, tris in refined]))
+    for off, group, stride, _ in refined:
+        first, base, cache = len(output), len(group)//stride, {}
+        for tri in next(closed):
+            for v in tri:
+                raw = (struct.pack('<6f4B', *v[:6], *(max(0, min(255, round(x))) for x in v[6:10]))
+                       + struct.pack('<6f', *v[10:]))
+                if raw not in cache:
+                    cache[raw] = len(group)//stride
+                    group += raw
+                output.append(cache[raw])
+        struct.pack_into('<I', records, off+64, len(group)//stride-base)
         struct.pack_into('<2I', records, off+96, (len(output)-first)//3, first)
         struct.pack_into('<I', records, off+124, len(output)-first)
     require(max(output) < 65536, 'coast refined vertex index width')
@@ -840,6 +1010,46 @@ def refine_mesh(parts, row, move):
     return [Chunk(p.kind, b'\x11'*(-(p.offset+8)%16)+(bytes(header) if p.kind == 0x134900 else bytes(records) if p.kind == 0x134b02
                   else ib+bytes(-len(ib)%4) if p.kind == 0x134b03 else bytes(next(groups))), p.offset)
             if p.kind in (0x134900, 0x134b02, 0x134b03, 0x134b01) else p for p in parts]
+
+
+# One bent under the middle of each 39 m deck piece: a cap beam on two square columns that end below the sea bed.
+BENT_MIN_HEIGHT, BENT_FOOT = 7., -8.
+BENT_COLUMN, BENT_LATERAL = 1.3, 9.5          # half width; distance from the centreline
+CAP_HALF, CAP_LENGTH, CAP_DEPTH = 1.6, 14., 2.2
+
+
+def deck_supports(deck, centre):
+    """Render-space quads (four corners, outward normal) of a deck piece's underside and its bent."""
+    middle = _sl(deck, (-centre[1], centre[2], centre[0]))[0]
+    half = (deck.s1-deck.s0)/len(pieces(deck)[0])/2
+    def at(s, l, h=0.):
+        return render(deck.point(min(deck.s1, max(deck.s0, s)), l, h))
+    quads, count = [], 10
+    for i in range(count):
+        a, b = middle-half+2*half*i/count, middle-half+2*half*(i+1)/count
+        quads.append(((at(a, -16., -1.2), at(b, -16., -1.2), at(b, 16., -1.2), at(a, 16., -1.2)), (0., 0., -1.)))
+    if at(middle, 0.)[2] < BENT_MIN_HEIGHT:
+        return quads
+    along = unit(tuple(q-p for p, q in zip(at(middle-1, 0.)[:2]+(0.,), at(middle+1, 0.)[:2]+(0.,))))
+    across = (-along[1], along[0], 0.)
+    origin = at(middle, 0.)
+    low, high = at(middle, -CAP_LENGTH), at(middle, CAP_LENGTH)
+    side = 1. if sum(a*(q-p) for a, p, q in zip(across, low, high)) > 0 else -1.
+    def under(v):
+        # The deck is banked: the cap beam follows it, or daylight shows over its high side.
+        return at(middle, side*v)[2]-1.
+    def box(l, hs, hl, high, low):
+        def p(u, v, z):
+            return tuple(origin[k]+along[k]*u+across[k]*(l+v) for k in (0, 1))+(z(l+v),)
+        ring = [(-hs, -hl), (hs, -hl), (hs, hl), (-hs, hl)]
+        for i, n in enumerate((tuple(-v for v in across), along, across, tuple(-v for v in along))):
+            (a, b), (c, d) = ring[i], ring[(i+1) % 4]
+            quads.append(((p(a, b, high), p(c, d, high), p(c, d, low), p(a, b, low)), n))
+        quads.append((tuple(p(u, v, low) for u, v in ring), (0., 0., -1.)))
+    box(0., CAP_HALF, CAP_LENGTH, under, lambda v: under(v)-CAP_DEPTH)
+    for l in (-BENT_LATERAL, BENT_LATERAL):
+        box(l, BENT_COLUMN, BENT_COLUMN, lambda v: under(v)-CAP_DEPTH+.1, lambda v: BENT_FOOT)
+    return quads
 
 
 def deck_sides(records, buffers, indices, centre, deck):
@@ -894,6 +1104,25 @@ def deck_sides(records, buffers, indices, centre, deck):
                 new.extend(raw)
             a0, b0, a1, b1 = skin
             output.extend((b0, a0, a1, b0, a1, b1))
+        if exposed and off == max(exposed, key=lambda o: len(exposed[o])):
+            template = vb[exposed[off][0][0]*52:exposed[off][0][0]*52+52]
+            for corners, normal in deck_supports(deck, centre):
+                corners = [tuple(c[k]-centre[k] for k in range(3)) for c in corners]
+                u, v = (tuple(b-a for a, b in zip(corners[0], corners[i])) for i in (1, 3))
+                face = (u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
+                if sum(a*b for a, b in zip(face, normal)) < 0:
+                    corners = corners[::-1]
+                quad = len(new)//52
+                for c in corners:
+                    raw = bytearray(template)
+                    struct.pack_into('<6f', raw, 0, *c, *normal)
+                    flat = abs(normal[2]) > .5
+                    # A narrow patch of the pavement picture beside the edge: its full width has seams that read as stripes.
+                    u, v = struct.unpack_from('<2f', template, 28)
+                    struct.pack_into('<2f', raw, 28, u+(c[0] if flat or abs(normal[1]) > .7 else c[1])/400,
+                                     v+(c[1] if flat else c[2])/400)
+                    new.extend(raw)
+                output.extend((quad, quad+1, quad+2, quad, quad+2, quad+3))
         struct.pack_into('<I', records, off+64, len(new)//52-base)
         struct.pack_into('<2I', records, off+96, (len(output)-first)//3, first)
         struct.pack_into('<I', records, off+124, len(output)-first)
@@ -2449,9 +2678,11 @@ def check(directory, mw_root, carbon_root):
         measured = measure(index, stream, base, base_stream)
         measured['road_index'] = road_index(index, stream, base)
     require(set(changed) >= {HOST, DECK_SECTION, SHORE_SECTION, LANDMARK_SECTION, 1597, 2600, *DROP_SECTIONS}
-            and len(changed) <= 20,
+            and len(changed) <= 21,
             f'link changed other sections: {changed}')
     measured['far_rows'] = check_far_rows(index, stream)
+    check_next_rows(index)
+    check_one_sea(index, stream)
     measured['far_precull'] = check_far_precull(index, stream)
     # Unread meshes may only be panorama sea planes (effect 26 has no decoded stride).
     require(not measured['props_in_deck'] and measured['overrides_moved'] == 0 and

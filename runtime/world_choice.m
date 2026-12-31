@@ -176,8 +176,37 @@ static int read_c3_fog(id fog) {
     return 1;
 }
 
+// Original atlas overlays without calibration retain their crossing placement.
+static CarbonMapRect map_rect = {1.089223904, -.145743989, 2.146260734, .911292841};
+
+CarbonMapRect world_choice_map_rect(void) { return map_rect; }
+
+static void read_map_rect(const char *root) {
+    FILE *file = open_world_file(root, "calibration.json");
+    if (!file) return;
+    char bytes[64 * 1024];
+    size_t n = fread(bytes, 1, sizeof bytes, file);
+    int ok = feof(file) && !ferror(file);
+    fclose(file);
+    if (!ok) return;
+    id atlas = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:n]
+                                            options:0 error:NULL];
+    if (![atlas isKindOfClass:NSDictionary.class] || ![atlas[@"layout"] isEqual:@"shared"]) return;
+    id shift = atlas[@"shift_physics_xz"];
+    if (![shift isKindOfClass:NSArray.class] || [shift count] != 2 ||
+        ![shift[0] isKindOfClass:NSNumber.class] || ![shift[1] isKindOfClass:NSNumber.class]) return;
+    double x = [shift[0] doubleValue], z = [shift[1] doubleValue];
+    // TrackInfo +AC/+B0/+B4 = 105/-4150/6300. Physics Z goes right, X goes down.
+    const double side = 6659.33203125;
+    double left = (-1224.889404296875 + z - 105) / 6300;
+    double top = (1591.1448974609375 - side + x + 4150) / 6300;
+    if (isfinite(left) && isfinite(top) && fabs(left) < 4 && fabs(top) < 4)
+        map_rect = (CarbonMapRect){left, top, left + side/6300, top + side/6300};
+}
+
 static int prepared_world(const char *root, int combined) {
     @autoreleasepool {
+        read_map_rect(root);
         FILE *marker = open_world_file(root, ".setup-combined.json");
         if (!marker) return combined ? reject("Combined preparation record missing or unreadable") : 0;
         char buffer[64 * 1024];

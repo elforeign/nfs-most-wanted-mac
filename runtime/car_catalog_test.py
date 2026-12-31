@@ -492,6 +492,7 @@ class NativeCatalogTests(unittest.TestCase):
                        cc.PRE_PROSTREET_F1_AUDIO_POLICY_SHA256,
                        cc.PRE_UC_COLLISION_POLICY_SHA256,
                        cc.PRE_COMBINED_CAR_REFRESH_POLICY_SHA256,
+                       cc.PRE_SHARED_MW_POLICY_SHA256,
                        cc.PRE_SOURCE_DIAGNOSTICS_POLICY_SHA256):
             self.rewrite(lambda doc: doc.update(policy_sha256=digest))
             self.good_result()

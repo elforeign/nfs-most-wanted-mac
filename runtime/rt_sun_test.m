@@ -5,6 +5,7 @@
 // Metal fixture luma: world .23922, vehicle .32157, open 1.00000.
 // With HDR active, 2/2 directional composite pipelines are ready at startup.
 // The former lazy composite path leaves 0/2 ready (exit 1).
+// Penumbra of a 100 m caster on a vehicle body: 5 partial pixels, 1 with the one fixed ray (old edges).
 // A vehicle-surface receiver reads .32157 under the world caster (no contact
 // term) and 1.00000 under a vehicle caster; without the receiver test it
 // reads .23529 and .32157.
@@ -499,6 +500,23 @@ int main(int argc, char **argv) { @autoreleasepool {
     float body_world=pixel(result,27,32), body_vehicle=pixel(result,53,32);
     printf("vehicle receiver: world caster %.5f vehicle caster %.5f\n",body_world,body_vehicle);
     CHECK(body_world>.30f && body_world<.34f && body_vehicle>.99f);
+
+    // A caster 100 m up the light softens over 1.2 m on the body. One fixed ray gives a hard edge.
+    NSArray *near_casters = world_scene;
+    world_scene = blocker(68,16,-75,0xff);
+    vehicle_scene = planes((const float[1][3]){{-40,80,5}},1,0xff);
+    rt_sun_reset();
+    frame(&scene,&depth,result,0);
+    unsigned soft=0; float body_dark=1, body_lit=0;
+    for (unsigned x=4; x<WIDTH-4; ++x) {
+        float v=pixel(result,x,32);
+        body_dark=fminf(body_dark,v); body_lit=fmaxf(body_lit,v);
+        soft+=v>.40f && v<.94f;
+    }
+    printf("vehicle receiver penumbra: %u partial pixels, %.5f to %.5f\n",soft,body_dark,body_lit);
+    CHECK(body_dark<.34f && body_lit>.99f);
+    CHECK(soft>=4);
+    world_scene = near_casters;
     vehicle_scene = casters;
     float smooth=movement(&scene,&depth,result,NULL), raw=movement(&scene,&depth,result,"rtsunraw");
     printf("contact motion mean absolute change: history %.6f raw %.6f\n",smooth,raw);

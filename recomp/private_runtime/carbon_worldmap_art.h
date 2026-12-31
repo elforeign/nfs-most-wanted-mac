@@ -1,5 +1,6 @@
 /* Reuse the retained world-map image for one resident atlas draw. */
 #include "host.h"
+#include "world_choice.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,22 +45,27 @@ void carbon_worldmap_art_release(Cpu *c, void (*original)(Cpu *)) {
     original(c);
 }
 
-/* Carbon's right map-edge veil (solid 75C4ABD4 + fade A5CA44F5, one mirrored map-space group) starts its
- * fade at u 1.370850, inside Rockport's rect. Move it to start at Rockport's right edge u 2.146261:
- * 0.775411 u x 1024 local units per u, negative because the group is mirrored. Draw-time only. */
-#define CARBON_ART_VEIL_SHIFT (-794.0f)
-
-static int carbon_art_veil(uint32_t object) {
+/* WorldMapMain's mirrored right group fades from u=1.37085. The left
+ * group is unmirrored, centred at -1084 with a 150-unit fade at +137.
+ * Move only the side overhung by the atlas, for this draw alone. */
+static float carbon_art_veil(uint32_t object, CarbonMapRect rect) {
     uint32_t hash = M32(object + 0x10);
-    return hash == 0x75C4ABD4u || hash == 0xA5CA44F5u;
+    if (hash == 0x75C4ABD4u || hash == 0xA5CA44F5u)
+        return -round(fmax(0, rect.right * 1024 - 1403.75));
+    if (hash == 0x321D3B81u || hash == 0x3B53B482u)
+        return round(fmin(0, rect.left * 1024 - (512 - 1084 + 137 + 75)));
+    return 0;
 }
 
 void carbon_worldmap_art_draw(Cpu *c, void (*original)(Cpu *)) {
     uint32_t renderer = c->ecx, image = M32(c->esp + 4);
-    uint32_t veil = carbon_art_active() && carbon_art_owner && carbon_art_veil(image) ? M32(image + 0x2C) : 0;
+    if (!carbon_art_active() || !carbon_art_owner) { original(c); return; }
+    CarbonMapRect rect = world_choice_map_rect();
+    float offset = carbon_art_veil(image, rect);
+    uint32_t veil = offset ? M32(image + 0x2C) : 0;
     if (veil) {
         float x = MF32(veil + 0x1C);
-        MF32(veil + 0x1C) = x + CARBON_ART_VEIL_SHIFT;
+        MF32(veil + 0x1C) = x + offset;
         M32(image + 0x1C) |= 0x02400000u;
         original(c);
         MF32(veil + 0x1C) = x;
@@ -67,15 +73,15 @@ void carbon_worldmap_art_draw(Cpu *c, void (*original)(Cpu *)) {
         return;
     }
     original(c);
-    if (!carbon_art_active() || !carbon_art_owner || image != carbon_art_image) return;
+    if (image != carbon_art_image) return;
     uint32_t t = M32(image + 0x2C), cache = M32(image + 0x58);
     if (!t || !cache) return;
     double ul[2] = {MF32(t + 0x44), MF32(t + 0x48)};
     double lr[2] = {MF32(t + 0x4C), MF32(t + 0x50)};
     double centre[2] = {MF32(t + 0x1C), MF32(t + 0x20)};
     double size[2] = {MF32(t + 0x38), MF32(t + 0x3C)};
-    const double lo[2] = {1.089223904, -0.145743989};
-    const double hi[2] = {2.146260734, 0.911292841};
+    const double lo[2] = {rect.left, rect.top};
+    const double hi[2] = {rect.right, rect.bottom};
     float new_centre[2], new_size[2];
     for (unsigned i = 0; i < 2; ++i) {
         double span = lr[i] - ul[i];

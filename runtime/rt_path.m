@@ -421,6 +421,8 @@ NIGHT_LAMP_RADIANCE_MSL
 " if(lane==0u)sums[i/width]=float4(reduced,0);\n"
 "}\n";
 
+#include "old_kit.h"
+
 static id<MTLFXTemporalDenoisedScaler> scaler;
 static id<MTLTexture> textures[PATH_TEXTURES];
 static id<MTLComputePipelineState> trace_pso, compose_pso, error_pso;
@@ -446,7 +448,7 @@ int rt_menu_ray_tracing(void) {
 int rt_menu_path_tracing(void) {
     if (@available(macOS 26.0,*)) {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        return rt_menu_ray_tracing() && [MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device];
+        return rt_menu_ray_tracing() && [metalfx_denoiser_class() supportsDevice:device];
     }
     return 0;
 }
@@ -518,8 +520,8 @@ static id<MTLTexture> path_texture(MTLPixelFormat format, MTLTextureUsage usage,
 
 static BOOL path_build(void) {
     if (@available(macOS 26.0,*)) {
-        if (![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:mtl]) return NO;
-        MTLFXTemporalDenoisedScalerDescriptor *d = [MTLFXTemporalDenoisedScalerDescriptor new];
+        if (![metalfx_denoiser_class() supportsDevice:mtl]) return NO;
+        MTLFXTemporalDenoisedScalerDescriptor *d = [metalfx_denoiser_class() new];
         d.inputWidth = RT_PATH_WIDTH; d.inputHeight = RT_PATH_HEIGHT;
         d.outputWidth = 2*RT_PATH_WIDTH; d.outputHeight = 2*RT_PATH_HEIGHT;
         d.colorTextureFormat = d.outputTextureFormat = MTLPixelFormatRGBA16Float;

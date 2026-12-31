@@ -25,7 +25,7 @@
   "bindings": {
     "carbon_worldmap_art.c": {
       "source": "carbon_worldmap_art.h",
-      "sha256": "20c8c559f53ba13652ccc74ceb09ba26f0da4bd53e01535448f10bcb21f6b5e5",
+      "sha256": "d470e33a071eda2c309649965cf3a7cfb500650ea0223bc988447fd28e5c0336",
       "functions": {}
     }
   },

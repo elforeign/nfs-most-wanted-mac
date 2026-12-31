@@ -14,6 +14,7 @@
 // share is declared in render_internal.h. This file keeps the draw, pipeline, sampler and texture core.
 #include "post_cuts.h"
 #include "sign_diag.h"
+#include "old_kit.h"
 #include "render_internal.h"
 #include "rt_path.h"
 #include "hdr_output.h"
@@ -2542,7 +2543,7 @@ static void compile_metal(ShaderCompile job, NSString *primary_source) {
         NSError *err = job.bounce_rejected ? [NSError errorWithDomain:@"Diffuse probe shader" code:1
             userInfo:@{NSLocalizedDescriptionKey:@"unsupported diffuse probe shader signature"}] : nil;
         MTLCompileOptions *co = [MTLCompileOptions new];
-        co.mathMode = MTLMathModeRelaxed;
+        shader_relaxed_math(co);
         id<MTLLibrary> lib = nil;
         if (rep) {
             lib = shader_library(primary_source ?: shader_primary_source(job), co, &err, e->key);

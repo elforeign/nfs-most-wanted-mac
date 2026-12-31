@@ -1,5 +1,6 @@
 // Actual production lamp patch vs frozen native paint, zero/away/facing normals.
 #import <Foundation/Foundation.h>
+#include "old_kit.h"
 #import <Metal/Metal.h>
 #include <math.h>
 #include <stdint.h>
@@ -27,7 +28,7 @@ static int car_local_test(const char *material, const char *patched, int no_shad
         NSString *source=[NSString stringWithFormat:@"#define MAT_VARIANT 2\n#define MAT_SHADOW_HW 0\n#define MAT_CAR_HDR 1\n#define MAT_PAINT_NAN_TINT 0\n#define MAT_PAINT_FINITE_AB 0\n#define MAT_PAINT_POW_MUTANT %d\n%s%@",0,mutant?patched:material,vs];
         if(mutant)source=[source stringByReplacingOccurrencesOfString:@"o.texcoord6=float4(p,0,.5);" withString:@"o.texcoord6=float4(p,0,.5); o.texcoord7=float4(.3,.4,.5,0);"];
         if(mutant && no_shadow) source=[source stringByReplacingOccurrencesOfString:@"return o;}" withString:@"o.texcoord4=float4(0,0,1,0); o.texcoord5=float4(0,0,1,0); o.texcoord7=float4(p,0,1); return o;}"];
-        MTLCompileOptions *options=[MTLCompileOptions new];options.mathMode=MTLMathModeRelaxed;
+        MTLCompileOptions *options=[MTLCompileOptions new];shader_relaxed_math(options);
         NSError *error=nil;id<MTLLibrary> library=[device newLibraryWithSource:source options:options error:&error];
         if(!library){fprintf(stderr,"car_locallight_test: MSL %s\n",error.localizedDescription.UTF8String);return 1;}
         for(int fp=0;fp<2;fp++) {

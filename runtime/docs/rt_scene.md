@@ -618,7 +618,9 @@ road's per-pixel eye direction off.
 
 In Most Wanted a receiver that belongs to the vehicle scene (a vehicle triangle
 at the visible surface, or vehicle glass between the surface and the eye) takes
-the fixed light direction and the static casters only, with no contact term.
+fixed light directions and the static casters only, with no contact term. Five rays span the same disk the road's
+jittered ray covers over time, nine where the five disagree, so a leaf edge is soft on the paint without history (one ray shows the leaf card's texels).
+([before and after](../../run_shots/tree_shadow_grain.jpg), forest race 15.1.1 at noon).
 Most Wanted reprojects only static caster visibility. Moving casters use the
 current frame's directional and contact tests, which prevents a vehicle's
 previous poses from leaving shadows on the road. The directional vehicle ray
@@ -652,7 +654,9 @@ the lamp fade and uses the same horizon fade. With the clock off, the game
 controls shadow strength up to 0.72.
 Cloud (game value 0..1) softens it: a quarter is left under full overcast; night is unchanged.
 Both games reconstruct alpha-tested foliage visibility from nearby trace cells
-with matching receiver depth and normals. The foliage filter excludes opaque blockers and vehicle shadows. The filter runs at trace resolution
+with matching receiver depth and normals. A caster is foliage when its draw is alpha tested and its model is a tree (`XT_`) or, in
+Most Wanted, uses the tree effect: the redwoods draw their leaves with the plain world effect. The foliage filter excludes opaque
+blockers and vehicle shadows. The filter runs at trace resolution
 before the full-resolution composite. For diagnostics, `rtsunleafraw` uses the
 raw grid for a held redraw and `rtsunleafbase` uses it for the full run.
 The receiver normal is built from the clip-space step to each neighbouring

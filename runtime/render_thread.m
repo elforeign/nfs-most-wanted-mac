@@ -11,6 +11,7 @@
 #include <string.h>
 #include "d3d9_internal.h"
 #include "rt_native.h"
+#include "old_kit.h"
 
 int rt_on = -1;
 
@@ -728,7 +729,7 @@ static int replay_comparison(RTCmd *c, id<MTLCommandBuffer> real) {
 static void replay(RTCmd *c) {
     uint64_t t0 = host_ticks();
     id<MTLCommandBuffer> real = [queue commandBuffer];
-    if (@available(macOS 15.0, *)) for (id<MTLResidencySet> s in c->residency) [real useResidencySet:s];
+    if (@available(macOS 15.0, *)) for (id<MTLResidencySet> s in c->residency) [(id)real useResidencySet:s];
     if (!c->comparison_image || !replay_comparison(c, real)) replay_commands(c, real, 1);
     if (c->end_event) [real encodeSignalEvent:c->end_event value:c->end_value];
     for (MTLCommandBufferHandler h in c->handlers) [real addCompletedHandler:h];

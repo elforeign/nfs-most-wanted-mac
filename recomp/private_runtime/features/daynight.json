@@ -131,7 +131,7 @@
     },
     "carbon_daynight_sky.h": {
       "source": "carbon_daynight_sky.h",
-      "sha256": "0f1bc67031544b32ece7883457b785d815d84dcbc9ad6911e0e4b77ac0458172",
+      "sha256": "afc414b34232f3a32517112ca6e83f993c78d52a42ab46a7af189dd13a16e078",
       "functions": {
         "carbon_daynight_view": {
           "read": [
@@ -148,7 +148,7 @@
     },
     "carbon_daynight_grade.h": {
       "source": "carbon_daynight_grade.h",
-      "sha256": "b56683842ddfd3bf9af08c29c921a4cac831c1ffb78c542ed4a875f5ac257731",
+      "sha256": "c3e285ed316074fb30b41b009334135180728580d98e824b7a38a0c703b27627",
       "functions": {
         "carbon_dn_grade_weight": {
           "read": [

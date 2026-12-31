@@ -2,6 +2,7 @@
 #include "render_gbuffer.h"
 #include "render_internal.h"
 #include "rt_native.h"
+#include "old_kit.h"
 #include "rt_osgate.h"
 #include "rt_quality.h"
 #include "rt_scene.h"
@@ -454,7 +455,7 @@ static int sun_post(RenderTex *scene, RenderTex *depth, id<MTLTexture> surface, 
         if (@available(macOS 15.0, *)) {
             world_residency = rt_world_sun_residency();
             if (world_residency) {
-                [cmd useResidencySet:world_residency];
+                [(id)cmd useResidencySet:world_residency];
                 resources = [resources arrayByAddingObject:world_residency];
                 if (diag_on && world != previous_world)
                     diag_event("ray_sun: frame=%llu world_residency=1",(unsigned long long)frame_serial);

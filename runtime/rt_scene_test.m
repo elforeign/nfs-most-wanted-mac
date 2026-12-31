@@ -577,6 +577,11 @@ static int world_fixture(int recorded, BOOL broken, unsigned local_test) {
     }
     id<MTLBuffer> scratch;
     CHECK(rtw_finish_batch(c,batch,&scratch));
+    // With the tree effect alone the redwood reads 0 and its shadow keeps the one-ray grain.
+    int redwood=rtw_leaves("XT_RedwoodLBent_1a_JG_0",0,RTW_CUTOUT), trunk=rtw_leaves("XT_RedwoodLBent_1a_JG_0",0,RTW_OPAQUE);
+    int fence=rtw_leaves("XW_FenceCurveA8M_1a_LL_",0,RTW_CUTOUT);
+    printf("LEAVES redwood=%d trunk=%d fence=%d\n",redwood,trunk,fence);
+    CHECK(redwood && !trunk && !fence);
     RTWGeneration *g = rtw_generation(c,[NSData data],1);
     CHECK(g->tlas);
     if (!g->tlas) return 2;

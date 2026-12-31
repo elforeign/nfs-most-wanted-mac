@@ -8,6 +8,7 @@
 #include "hdrclip.h"
 #include "hdr_output.h"
 #include <math.h>
+#include "old_kit.h"
 int hdrclip_on;
 int float_scene_on;
 _Static_assert(HC_STAGES==25,"update MSL stage bound");
@@ -342,7 +343,7 @@ int float_scene_test(int mutant) {
     hdrclip_on=saved_hc;
     @try {
     NSError *error=nil;
-    MTLCompileOptions *opts=[MTLCompileOptions new];opts.mathMode=MTLMathModeRelaxed;
+    MTLCompileOptions *opts=[MTLCompileOptions new];shader_relaxed_math(opts);
     id<MTLLibrary> libs[2]={[mtl newLibraryWithSource:raw options:opts error:&error],[mtl newLibraryWithSource:safe options:opts error:&error]};
     if(!libs[0]||!libs[1]){fprintf(stderr,"float_scene_test: compile %s\n",error.localizedDescription.UTF8String);return 1;}
     id<MTLCommandQueue> q=[mtl newCommandQueue];

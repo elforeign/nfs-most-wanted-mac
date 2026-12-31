@@ -4,6 +4,7 @@
 #include "d3d9_internal.h"
 #include "rt_scene.h"
 #include "rt_world.h"
+#include "old_kit.h"
 #include "rt_bounce.h"
 #if NFS_GAME == NFS_GAME_MW
 #include "rt_raycost.h"
@@ -646,6 +647,13 @@ static BOOL rtw_billboard(const uint8_t *data, uint32_t count, uint32_t stride,
     return YES;
 }
 
+// Leaf shadows go through the foliage filter (rt_sun_msl.h). MW's redwoods and
+// some other tree models (XT_) draw their leaves with the plain world effect
+// and an alpha test, so the tree effect (6) alone misses them.
+static BOOL rtw_leaves(const char *model, unsigned effect, unsigned material) {
+    return material == RTW_CUTOUT && (!strncasecmp(model,"XT",2) || (!RTW_LATER && effect == 6));
+}
+
 static BOOL rtw_append_draw(RTWCatalog *c, RTWBatch *batch, RTWUnit *unit, RTWCaster caster, RTWTexture texture,
                             const float world[12], const uint8_t *vertices, uint32_t stride,
                             unsigned count, RTWSpan indices, unsigned first, unsigned size,
@@ -916,8 +924,9 @@ static BOOL rtw_decode_mesh(RTWCatalog *c, RTWBatch *batch, RTWUnit *unit,
             rtw_probe_rays(c,p,material,opacity,vertex,count,stride,indices,first,size,base,uv);
         if (rtw_omits(p,draw,omit)) { ++c->omitted; continue; }
         float centre[2];
-        BOOL foliage = RTW_LATER ? !strncasecmp(p.name,"XT",2) && material==RTW_CUTOUT : effect==6;
-        if (foliage && material == RTW_CUTOUT) opacity.state |= RT_OPACITY_FOLIAGE;
+        BOOL leaves = rtw_leaves(p.name,effect,material);
+        BOOL foliage = RTW_LATER ? leaves : effect==6;
+        if (leaves) opacity.state |= RT_OPACITY_FOLIAGE;
         BOOL billboard = foliage && draws == 1 && rtw_billboard(vertex,count,stride,centre);
         RTWCaster row = {p.section,p.ordinal,draw,material,key,0,rtw_u32(header.data+16)};
         unsigned path_class = 0;
@@ -1339,10 +1348,10 @@ static void rtw_admit(RTWGeneration *g, NSMutableData *desc, NSMutableData *map,
 id rt_world_make_residency(id<MTLDevice> device, NSArray<id<MTLAccelerationStructure>> *children) {
     if (!children.count) return nil;
     if (@available(macOS 15.0, *)) {
-        MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
+        MTLResidencySetDescriptor *d = [NSClassFromString(@"MTLResidencySetDescriptor") new];
         d.label = @"ray world BLAS";
         d.initialCapacity = children.count;
-        id<MTLResidencySet> set = [device newResidencySetWithDescriptor:d error:nil];
+        id<MTLResidencySet> set = [(id)device newResidencySetWithDescriptor:d error:nil];
         if (!set) return nil;
         id<MTLAllocation> __unsafe_unretained allocations[256];
         for (NSUInteger i = 0; i < children.count; i += 256) {

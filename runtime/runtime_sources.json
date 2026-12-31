@@ -2390,6 +2390,14 @@
       "generated_data": null,
       "required_providers": []
     },
+    "old_kit.h": {
+      "class": "mixed",
+      "kind": "include",
+      "targets": ["mw-private", "mw-public", "private"],
+      "constructors": "forbidden",
+      "generated_data": null,
+      "required_providers": []
+    },
     "rt_osgate.h": {
       "class": "mixed",
       "kind": "include",

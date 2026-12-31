@@ -655,6 +655,14 @@ def refresh_converter_pins(pc, x360, mw, prostreet, undercover, uc_x360=None):
     from setup_kit import car_selection
     rows = car_selection.load()
     refreshed = measured_converter_rows(rows, pc, x360, mw, dict(prostreet=prostreet, undercover=undercover), uc_x360)
+    renew_approvals(rows, refreshed)
+    generate_output_fixture(refreshed)
+    generate_prostreet_runtime_pins(ROOT, refreshed)
+    generate_undercover_runtime_pins(ROOT, refreshed)
+
+
+def renew_approvals(rows, refreshed):
+    from setup_kit import car_selection
     policy = verify_policy(ROOT)
     for before, after in zip(rows, refreshed):
         variants = policy['slots'][before['slot']]['variants']
@@ -663,14 +671,14 @@ def refresh_converter_pins(pc, x360, mw, prostreet, undercover, uc_x360=None):
         assert cc.slot_compatibility(before) == cc.slot_compatibility(after)
         replacement = dict(contract=cc.contract_hash(after), compatibility=cc.slot_compatibility(after))
         if replacement != variant:
-            variants[index] = dict(variant, legacy=33)
+            variants[index] = dict(variant, legacy=34)
             variants.append(replacement)
     for before, after in zip(car_selection.pc_audio_variants(rows), car_selection.pc_audio_variants(refreshed)):
         variants = policy['slots'][before['slot']]['variants']
         variant = dict(contract=cc.contract_hash(before), compatibility=cc.slot_compatibility(before))
         replacement = dict(contract=cc.contract_hash(after), compatibility=cc.slot_compatibility(after))
         if replacement != variant:
-            variants[variants.index(variant)] = dict(variant, legacy=33)
+            variants[variants.index(variant)] = dict(variant, legacy=34)
             variants.append(replacement)
     for row in x360_donor_rows(refreshed) + undercover_donor_rows(refreshed):
         variants = policy['slots'][row['slot']]['variants']
@@ -678,14 +686,11 @@ def refresh_converter_pins(pc, x360, mw, prostreet, undercover, uc_x360=None):
         if variant not in variants:
             variants.append(variant)
     refresh_pc_source_variants(policy, rows, refreshed)
-    policy['revision'] = max(policy['revision'], 38)
+    policy['revision'] = max(policy['revision'], 39)
     (ROOT / POLICY).write_bytes(cc.encoded(policy))
     generate(ROOT)
     cc.PACKAGED_POLICY_SHA256 = cc.digest(policy)
     generate_selections(refreshed)
-    generate_output_fixture(refreshed)
-    generate_prostreet_runtime_pins(ROOT, refreshed)
-    generate_undercover_runtime_pins(ROOT, refreshed)
 
 
 def verify_selections(root):
@@ -798,7 +803,7 @@ def later_pc_setup(mw, prostreet, undercover):
             first = binary.read(1)
             binary.seek(0)
             binary.write(bytes([first[0] ^ 1]))
-        for message in ('The selected MW donor or template files do not match the approved copies for this car.',
+        for message in (car_import._file_message({('Most Wanted', file.relative_to(copy).as_posix())}),
                         'The selected car and MW files exceed the conversion size limit.'):
             with mock.patch.object(ps_namespace, 'convert', side_effect=AssertionError('decoder reached')) as route:
                 status, events = run(prostreet, failed, copy)
@@ -1056,6 +1061,101 @@ def synthetic(root, install=True):
 
 
 class CarRelease(unittest.TestCase):
+    def test_shared_mw_files(self):
+        """Real MW file edits. Before: 0/3 imported, 0/2 native, 0/2 named refusals.
+        After: 3/3 imported and reused, 2/2 native, 2/2 named refusals.
+        """
+        keys = ('NFS_GAME', 'NFS_CARBON_PC', 'NFS_PROSTREET_PC')
+        if not all(os.environ.get(k) for k in keys):
+            self.skipTest('requires ' + ', '.join(keys))
+        if (ROOT / 'tools/publish/import.py').is_file():
+            with tempfile.TemporaryDirectory() as td:
+                result, public = export_payload(Path(td).resolve())
+                self.assertEqual(result.returncode, 0, result.stderr[-1000:])
+                command([sys.executable, '-I', str(public / 'tests/setup/test_car_release.py'),
+                         'CarRelease.test_shared_mw_files'])
+            return
+
+        import types
+        from setup_kit import car_convert as cv, car_import as ci, car_selection
+        mw, pc, ps = (Path(os.environ[k]).resolve() for k in keys)
+        python, numpy = locked_runtime(ROOT)
+        self.assertEqual(cv.np.__version__, numpy)
+        runtime = types.SimpleNamespace(version_info=tuple(python), implementation=sys.implementation)
+        rows = {r['origin']['folder']: r for r in car_selection.load() if r['origin']['platform'] == 'pc'}
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(ci, 'sys', runtime):
+            root = Path(td).resolve()
+            local = root / 'mw'
+            for folder in ('240SX', '300C', '997GT2'):
+                row = rows[folder]
+                for name in row['inputs']['donor'] | row['inputs']['dependencies']:
+                    target = local / name
+                    if not target.exists():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        command(['cp', '-c', ci._mw_asset(mw, name, row['origin']['game']), target])
+
+            def flip(name, offset):
+                with (local / name).open('r+b') as file:
+                    file.seek(offset)
+                    byte = file.read(1)[0]
+                    file.seek(offset)
+                    file.write(bytes([byte ^ 1]))
+
+            bun = 'GLOBAL/INGAMEB.BUN'
+            lzc = 'GLOBAL/GLOBALB.LZC'
+            flip(bun, 16)  # Padding in the first null chunk.
+            for source, folders, shared in ((pc, ['240SX', '300C'], bun), (ps, ['997GT2'], lzc)):
+                if source == ps:
+                    flip(lzc, 6)  # Reserved JDLZ header byte.
+                with self.subTest(folders=folders):
+                    store = root / folders[0]
+                    engine = ci.CarImporter(store, root / 'work')
+                    reviewed = [rows[f] for f in folders]
+                    specs = list(map(car_selection.spec, reviewed))
+                    self.assertEqual(engine.import_cars(source, mw_pc=local, cars=specs)['reused'], 0)
+                    self.assertEqual(list(cc.verify_current(store).selected), reviewed)
+                    for receipt in engine.work.glob('c-*/receipt.json'):
+                        doc = json.loads(receipt.read_bytes())
+                        real = cc.fingerprint(local / shared)
+                        self.assertEqual(doc['identity']['mw'][shared], real)
+                        self.assertNotEqual(doc['row']['inputs']['dependencies'][shared], real)
+                    self.assertEqual(engine.import_cars(source, mw_pc=local, cars=specs)['reused'], len(specs))
+            with self.subTest(reader='native'):
+                command([native_reader(ROOT, root), root / '240SX', '2'])
+
+            with self.subTest(preflight='ProStreet shared file still counts toward the limit'):
+                review = rows['997GT2']
+                inputs = review['inputs']
+                paths = {n: local / n for n in inputs['donor'] | inputs['dependencies']}
+                total = sum(p.stat().st_size for p in paths.values())
+                with self.assertRaisesRegex(ci.ImportError, 'size limit'):
+                    ci.CarImporter._later_mw_pins(paths, review, car_selection.spec(review),
+                                                  ci.LATER_PC_INPUT_LIMIT - total + 1)
+            flip(lzc, 6)
+            flip(bun, 16)
+            engine = ci.CarImporter(root / 'rejected', root / 'work')
+            donor = 'CARS/RX7/GEOMETRY.BIN'
+            with (local / donor).open('ab') as file:
+                file.write(cv.chunk(0, bytes(4)))
+            for folder, name in (('240SX', donor), ('300C', bun)):
+                with self.subTest(refused=folder):
+                    if name == bun:
+                        # Declaring a shared grill image changes 300C's streamed texture bindings.
+                        data = (local / bun).read_bytes()
+                        record = next(cv.texture_arrays(data, 5))[0]
+                        with (local / bun).open('r+b') as file:
+                            file.seek(data.index(record) + 36)
+                            file.write(struct.pack('<I', cv.name_hash('GRILL_05')))
+                    diagnostic = mock.Mock()
+                    with self.assertRaises(ci.ImportError) as failure:
+                        engine.import_cars(pc, mw_pc=local, cars=[car_selection.spec(rows[folder])],
+                                           diagnostic=diagnostic)
+                    changes = diagnostic.call_args.kwargs['differences']
+                    if name == bun:
+                        self.assertTrue(any(d['pin'] == 'output' for d in changes))
+                    self.assertIn(name + ' in your Most Wanted folder', str(failure.exception))
+                    self.assertFalse((engine.root / 'current.json').exists())
+
     def test_existing_inputs_and_selection_semantics_are_unchanged(self):
         from setup_kit import car_selection
         new_slots = {r[0] for r in ADDITIONS} | {i - cc.FIRST_ID for i in CARBON_PC_PROMOTIONS.values()}
@@ -1350,7 +1450,7 @@ class CarRelease(unittest.TestCase):
     def test_generated_trust_artifacts(self):
         doc = verify_policy(ROOT)
         self.assertEqual(len(doc['slots']), 90)
-        self.assertEqual(doc['revision'], 38)
+        self.assertEqual(doc['revision'], 39)
 
     def test_pre_failure_log_approvals_are_retained(self):
         doc = verify_policy(ROOT)
@@ -1387,6 +1487,13 @@ class CarRelease(unittest.TestCase):
                          for slot in doc['slots'] for variant in slot['variants'] if variant.get('legacy') == 33)
         self.assertEqual(len(entries), 142)
         self.assertEqual(cc.digest(entries), '51bef46ea9b5f6edaa6b5d50bf81a4a55a4a2a155b55552eb858ae619e7898ec')
+
+    def test_pre_shared_mw_approvals_are_retained(self):
+        doc = verify_policy(ROOT)
+        entries = sorted((slot['slot'], variant['contract'], variant['compatibility'])
+                         for slot in doc['slots'] for variant in slot['variants'] if variant.get('legacy') == 34)
+        self.assertEqual(len(entries), 114)
+        self.assertEqual(cc.digest(entries), 'eb9022dd954927ef6720c98a686aeb1c4a57ba5992a8fb9c683f1543f2140a90')
 
     def test_prostreet_player_audio_is_approved(self):
         from setup_kit import car_selection

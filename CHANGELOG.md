@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.16.1
+
+- **Setup:** builds again on Macs with Apple's macOS 15 developer tools, and with the macOS 14 ones. It stopped with build errors.
+- **macOS 14:** the game no longer calls a macOS 15 function when it prepares its shaders.
+- **Adding cars:** Carbon, ProStreet and Undercover cars are no longer refused just because a shared Most Wanted file (such as GLOBAL/INGAMEB.BUN) differs from ours, as long as the car still comes out the same. When a file is why a car is refused, Setup names the file and the folder.
+- **Shadows under trees:** no more grain on the road beside your car, and leaf shadows on the paint have soft edges. This applies to ray-traced shadows (macOS 26 or later).
+- **Combined world (Setup's World choice):** the world map now shows Rockport, and the arrow is where your car is. The crossing between Palmont and Rockport has pillars and one sea, shows both shores early and fades the light instead of switching it. The far building fronts no longer float over the sea at the bridge. Updating rebuilds your Combined world, so it takes longer than usual.
+
 ## 4.16.0
 
 This update is about light, rain and shadows. Most of it needs no setting.

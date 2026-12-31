@@ -94,7 +94,7 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(args[args.index('--layout')+1], 'shared')
             self.assertEqual(Path(args[args.index('--world')+1]), out / 'TRACKS')
             for p in c.REQUIRED:
-                if '/L5RA/' in p or p == 'calibration.json':
+                if '/L5RA/' in p or p == 'TRACKS/L2RA/TrackMaps.bin' or p == 'calibration.json':
                     write(out / p, b'atlas')
         else:
             write(out, b'gameplay')
@@ -230,6 +230,10 @@ class PreparationTests(unittest.TestCase):
 
     def test_incomplete_outputs_and_corrupt_cache(self):
         result = self.prepare()
+        for name in ('TRACKS/L5RA/TrackMaps.bin', 'TRACKS/L2RA/TrackMaps.bin'):
+            self.assertIn(name, c.REQUIRED)
+            (self.cache / result['key'] / name).unlink()
+            self.assertFalse(self.prepare()['reused'])
         write(self.cache / result['key'] / 'GLOBAL/gameplay.LZC', b'corrupt')
         self.calls.clear()
         self.assertFalse(self.prepare()['reused'])

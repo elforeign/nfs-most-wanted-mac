@@ -1,4 +1,5 @@
 #include "render_internal.h"
+#include "old_kit.h"
 #include "rt_osgate.h"
 #include "rt_scene.h"
 #include "rt_shadow.h"
@@ -85,7 +86,7 @@ int rt_shadow_prepare(void) {
         // is recorded or in flight. Hold the indirect resources through GPU use.
         id residency = world_residency(rt_world_blas());
         if (residency) {
-            if (@available(macOS 15.0, *)) [cmd useResidencySet:residency];
+            if (@available(macOS 15.0, *)) [(id)cmd useResidencySet:residency];
             world_set_cmd = cmd;
         }
         NSArray *resources = @[rt_world_tlas(),rt_world_blas(),rt_world_opacity_atlas(),
@@ -118,7 +119,7 @@ void rt_shadow_world_resources(id<MTLRenderCommandEncoder> encoder) {
     id set = world_residency(children);
     if (set) {
         if (changed || world_set_cmd != cmd) {
-            if (@available(macOS 15.0, *)) [cmd useResidencySet:set];
+            if (@available(macOS 15.0, *)) [(id)cmd useResidencySet:set];
             world_set_cmd = cmd;
         }
     } else use_blas(encoder, children);

@@ -21,6 +21,9 @@ import uuid
 SLOT_COUNT = 90
 ADDITION_COUNT = 76
 FIRST_ID = 84
+MW_SHARED = ('GLOBAL/GLOBALA.BUN', 'GLOBAL/GLOBALB.LZC', 'GLOBAL/INGAMEA.BUN',
+             'GLOBAL/INGAMEB.BUN', 'GLOBAL/DYNTEX.BIN', 'CARS/TEXTURES.BIN',
+             'CARS/WHEELS/TEXTURES.BIN')
 INPUT_GROUPS = ('source', 'dependencies', 'donor', 'converter')
 REQUIRED_OUTPUTS = frozenset(('GEOMETRY.BIN', 'TEXTURES.BIN', 'SOLIDMAP.BIN'))
 IMPORT_SOURCES = frozenset((('carbon', 'pc'), ('carbon', 'x360'), ('prostreet', 'pc'), ('undercover', 'pc')))
@@ -28,7 +31,8 @@ MAX_JSON = 4 << 20
 MAX_FILE = 2 << 30
 # Filled by the release's approval step, together with the runtime trust root.
 # A digest supplied in a local catalog or beside a policy is never a trust root.
-PACKAGED_POLICY_SHA256 = '5d7a3561f715ff830eb708ac81669696da31d42635d10cb61b3e8dffe597eaa6'
+PACKAGED_POLICY_SHA256 = 'a1da9faa7d53f2301a49521cedd68e35265160c5fa7c3977b93eb4faff1a2028'
+PRE_SHARED_MW_POLICY_SHA256 = '5d7a3561f715ff830eb708ac81669696da31d42635d10cb61b3e8dffe597eaa6'
 PRE_UC_BRAKE_POLICY_SHA256 = '60e2c4e98ddde754f406637816b056c1412a11273d2134c0869c04375add910b'
 PRE_UC_BRAKE_POLICY_REVISION = 26
 PRE_SOURCE_DIAGNOSTICS_POLICY_SHA256 = 'cda222e5d47ff08ddf77660684f73a9e04ffd09d0bddb9ec249ba33d65c4e8a5'
@@ -485,7 +489,7 @@ def _policy(policy):
         for variant in row['variants']:
             if type(variant) is dict and 'legacy' in variant:
                 _keys(variant, ('contract', 'compatibility', 'legacy'))
-                _integer(variant['legacy'], 1, 33)
+                _integer(variant['legacy'], 1, 34)
             else:
                 _keys(variant, ('contract', 'compatibility'))
             _hex(variant['contract'])
@@ -629,7 +633,7 @@ def _catalog(doc, policy):
                                      PRE_PROSTREET_UPGRADE_AUDIO_POLICY_SHA256,
                                      PRE_CARBON_X360_ROSTER_POLICY_SHA256,
                                      PRE_PROSTREET_F1_AUDIO_POLICY_SHA256, PRE_UC_COLLISION_POLICY_SHA256,
-                                     PRE_COMBINED_CAR_REFRESH_POLICY_SHA256),
+                                     PRE_COMBINED_CAR_REFRESH_POLICY_SHA256, PRE_SHARED_MW_POLICY_SHA256),
              'catalog policy or compatibility mismatch')
     _require(dict(doc, policy_sha256=policy.sha256) == make_catalog(doc['cars'], policy),
              'catalog policy or compatibility mismatch')
@@ -815,13 +819,30 @@ def _disjoint(root, paths):
                  not path.startswith(root.rstrip('/') + '/'), 'catalog overlaps source tree')
 
 
-def publish(root, rows, output_dirs, input_dirs, *, policy=None, selection=None, fault=None):
+def _cached_shared_pins(entry, row):
+    # The importer verified the cache. Bind the snapshot to that same
+    # content-addressed entry and approved row before rechecking its files.
+    with _directory(entry) as base:
+        doc = _decode(_read(base, 'receipt.json'))
+    _require(type(doc) is dict and doc.get('row') == row and type(doc.get('identity')) is dict
+             and entry.name == 'c-' + digest(doc['identity']),
+             'changed cache receipt')
+    mw = doc['identity']['mw']
+    _require(mw.keys() == row['inputs']['dependencies'].keys() | row['inputs']['donor'].keys(),
+             'changed MW inventory')
+    return {name: mw[name] for name in row['inputs']['dependencies'] if name in MW_SHARED}
+
+
+def publish(root, rows, output_dirs, input_dirs, *, policy=None, selection=None, fault=None,
+            from_cache=False):
     """Copy approved outputs into a durable generation, then atomically select.
 
     output_dirs maps ready slots to converter output directories. input_dirs maps
     those slots to the four INPUT_GROUPS' directory roots. File keys in each
     group's pins are relative to that root. All pins are rechecked under the
-    writer lock. fault(point) is a test/cancellation hook, before publication.
+    writer lock. For shared MW lookups, the cache can hold different bytes
+    from the reviewed row. Recheck those files against their snapshot pins.
+    fault(point) is a test/cancellation hook, before publication.
     No source, completed generation or save is changed or deleted.
     """
     policy = policy if policy is not None else packaged_policy()
@@ -832,6 +853,8 @@ def publish(root, rows, output_dirs, input_dirs, *, policy=None, selection=None,
     _require(set(output_dirs) == set(input_dirs) == ready, 'missing or extra source directories')
     for groups in input_dirs.values():
         _keys(groups, INPUT_GROUPS)
+    shared_pins = ({s: _cached_shared_pins(input_dirs[s]['dependencies'].parent, rows[s]) for s in ready}
+                   if from_cache else {})
     selection = sorted(ready) if selection is None else list(selection)
     _selection(selection, catalog)
     paths = list(output_dirs.values()) + [p for groups in input_dirs.values() for p in groups.values()]
@@ -860,6 +883,8 @@ def publish(root, rows, output_dirs, input_dirs, *, policy=None, selection=None,
                 for group, pins in row['inputs'].items():
                     with source_directory(input_dirs[s][group]) as source:
                         for name, pin in pins.items():
+                            if group == 'dependencies':
+                                pin = shared_pins.get(s, {}).get(name, pin)
                             with _file(source, name) as fd:
                                 _require(_record(fd) == pin, 'changed ' + group + ' input')
                 with source_directory(output_dirs[s]) as source:

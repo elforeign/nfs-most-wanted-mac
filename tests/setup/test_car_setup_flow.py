@@ -198,7 +198,7 @@ class CarSetupLifecycle(unittest.TestCase):
             with self.subTest(repair=bool(args)), mock.patch.object(car_selection, 'load', return_value=[expected]):
                 _, events = self.call(*self.import_args(), *args, success=False)
                 error = events[-1]
-                self.assertEqual(error['msg'], 'converted output is not approved by the packaged policy: Synthetic car')
+                self.assertIn(relative + ' in your Most Wanted folder', error['msg'])
                 log = Path(error['log']).read_text()
                 rows = [json.loads(line) for line in log.splitlines() if line.startswith('{"ev":"cars-unapproved"')]
                 self.assertEqual(len(rows), 1)

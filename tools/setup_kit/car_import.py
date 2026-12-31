@@ -51,9 +51,7 @@ from .x360 import Source
 
 REVISION = 1
 LATER_PC_INPUT_LIMIT = 64 << 20
-MW_SHARED = ('GLOBAL/GLOBALA.BUN', 'GLOBAL/GLOBALB.LZC', 'GLOBAL/INGAMEA.BUN',
-             'GLOBAL/INGAMEB.BUN', 'GLOBAL/DYNTEX.BIN', 'CARS/TEXTURES.BIN',
-             'CARS/WHEELS/TEXTURES.BIN')
+MW_SHARED = catalog.MW_SHARED
 SPEC_FIELDS = {'slot', 'folder', 'display', 'bindings', 'donors', 'parts'}
 _POLICY_PIN = re.compile('^PACKAGED_POLICY_SHA256 = .*$'.encode(), re.M)
 
@@ -129,24 +127,80 @@ def _approval_diagnostic(row, expected, name, reason):
         input_paths={group: sorted(pins) for group, pins in row['inputs'].items() if group != 'converter'})
 
 
-def _unapproved_message(preparations, policy, diagnostic):
-    rejected = [item for item in preparations if not item['approved']]
-    if not rejected:
-        return ''
+def _reviewed_rows(policy, *, audio_variants=False):
     from . import car_selection
 
     try:
         rows = car_selection.load(policy=policy)
-        rows = rows + car_selection.pc_audio_variants(rows)
+        return rows + car_selection.pc_audio_variants(rows) if audio_variants else rows
     except (OSError, ValueError, TypeError, KeyError, IndexError):
-        rows = []
+        return []
+
+
+def _shared_candidate(row, reviewed):
+    """Only substitute pins for shared files actually present on both sides."""
+    if not reviewed or reviewed['slot'] != row['slot'] or reviewed['origin'] != row['origin']:
+        return None
+    actual = row['inputs']['dependencies']
+    expected = reviewed['inputs']['dependencies']
+    if actual.keys() != expected.keys():
+        return None
+    pins = {name: expected[name] if name in MW_SHARED else pin for name, pin in actual.items()}
+    if pins == actual:
+        return None
+    return dict(row, inputs=dict(row['inputs'], dependencies=pins))
+
+
+def _approve(row, policy, reviews):
+    if policy is None:
+        return row, False, 'no packaged approvals'
+    rows = catalog.reservations()
+    slot = row['slot']
+    rows[slot] = row
+    try:
+        catalog.make_catalog(rows, policy)
+        return row, True, ''
+    except catalog.CatalogError as exc:
+        reason = str(exc)
+
+    # Later games already have reviews for preflight. Load Carbon reviews
+    # once per batch on the first miss, keeping the ordinary cache path cheap.
+    origin = row['origin']
+    if origin['game'] == 'carbon' and not reviews:
+        reviews.update({r['slot']: r for r in _reviewed_rows(policy)
+                        if r['origin']['game'] == 'carbon' and r['origin']['platform'] == origin['platform']})
+    candidate = _shared_candidate(row, reviews.get(slot))
+    if candidate is not None:
+        rows[slot] = candidate
+        try:
+            catalog.make_catalog(rows, policy)
+            return candidate, True, ''
+        except catalog.CatalogError:
+            pass  # Diagnose the original row, including the local MW pins.
+    return row, False, reason
+
+
+def _file_message(files):
+    paths = [name + ' in your ' + game + ' folder' for game, name in sorted(files)]
+    if len(paths) == 1:
+        return ('These cars could not be added because ' + paths[0] +
+                ' is not the original file. Restore the original file and try again.')
+    return ('These cars could not be added because these files differ from the originals. ' +
+            ', '.join(paths) + '. Restore the original files and try again.')
+
+
+def _unapproved_message(preparations, policy, diagnostic):
+    rejected = [item for item in preparations if not item['approved']]
+    if not rejected:
+        return ''
+    rows = _reviewed_rows(policy, audio_variants=True)
     by_origin = {}
     for row in rows:
         origin = row['origin']
         key = row['slot'], origin['game'], origin['platform'], origin['folder']
         by_origin.setdefault(key, []).append(row)
     approvals = catalog._policy(policy)['slots']
-    names = []
+    names, files, other = [], set(), set()
     for item in rejected:
         row = item['row']
         origin = row['origin']
@@ -154,14 +208,28 @@ def _unapproved_message(preparations, policy, diagnostic):
         candidates = by_origin.get(key, ())
         name = candidates[0]['display']['name'] if candidates else origin['folder']
         names.append(name)
+        contracts = {v['contract'] for v in approvals[row['slot']]['variants']}
+        expected = min((_approval_comparison(row, candidate, contracts) for candidate in candidates),
+                       key=lambda candidate: sum(candidate['inputs']['source'].get(path) != pin
+                                                 for path, pin in row['inputs']['source'].items()),
+                       default=None)
+        details = _approval_diagnostic(row, expected, name, item['reason'])
         if diagnostic is not None:
-            contracts = {v['contract'] for v in approvals[row['slot']]['variants']}
-            expected = min((_approval_comparison(row, candidate, contracts) for candidate in candidates),
-                           key=lambda candidate: sum(candidate['inputs']['source'].get(path) != pin
-                                                     for path, pin in row['inputs']['source'].items()),
-                           default=None)
-            diagnostic('cars-unapproved', **_approval_diagnostic(row, expected, name, item['reason']))
-    return 'converted output is not approved by the packaged policy: ' + ', '.join(names)
+            diagnostic('cars-unapproved', **details)
+        for difference in details['differences']:
+            group = difference['pin']
+            if group in ('dependencies', 'donor', 'source'):
+                game = sources.GAME_NAMES[origin['game']] if group == 'source' else 'Most Wanted'
+                files.add((game, difference['path']))
+            elif difference['path'] != 'policy':
+                location = 'converted car' if group == 'output' else 'Setup'
+                other.add(difference['path'] + ' in the ' + location + ' files')
+    if files:
+        return _file_message(files)
+    if other:
+        return ('These cars could not be added because the following files are not approved: ' +
+                ', '.join(sorted(other)) + '. Run Setup again using an original copy of the game.')
+    return 'Setup could not add these cars because their files are not approved: ' + ', '.join(names)
 
 
 def _path(value):
@@ -564,16 +632,14 @@ class CarImporter:
             if row is None or row['status'] == 'missing':
                 raise MissingAssets('selected source pair is missing: ' + car['folder'])
             _require(row['status'] == 'importable', 'selected source pair is not verified: ' + car['folder'])
-            for name in ('GEOMETRY.BIN', 'TEXTURES.BIN'):
-                if not (mw_pc / 'CARS' / car['donors']['model'] / name).is_file():
-                    raise MissingAssets('required MW PC donor pack is missing')
             names = _mw_names(game, car['donors']['model'], car['folder'])
-            if game != 'carbon' and any(not _mw_asset(mw_pc, name, game).is_file() for name in names):
-                raise MissingAssets('required MW PC material template or shared pack is missing')
-            if game == 'carbon' and 'GLOBAL/attributes.bin' in names and not (mw_pc / 'GLOBAL/attributes.bin').is_file():
-                raise MissingAssets('required MW PC stock performance data is missing')
+            for name in names:
+                if game == 'carbon' and name in MW_SHARED:
+                    continue
+                if not _mw_asset(mw_pc, name, game).is_file():
+                    raise MissingAssets(name + ' is missing from your Most Wanted folder.')
         if game == 'carbon' and not (mw_pc / 'GLOBAL/GLOBALB.LZC').is_file():
-            raise MissingAssets('required MW PC shared pack is missing')
+            raise MissingAssets('GLOBAL/GLOBALB.LZC is missing from your Most Wanted folder.')
         return carbon, mw_pc, optional, recognition
 
     def check(self, carbon, *, mw_pc, mw_x360=None, uc_x360=None, cars=()):
@@ -628,14 +694,17 @@ class CarImporter:
         expected = reviewed['inputs']['donor'] | reviewed['inputs']['dependencies']
         _require(paths.keys() == expected.keys(), mismatch)
         remaining = LATER_PC_INPUT_LIMIT - source_bytes
+        actual = {}
         for name, path in paths.items():
             with _asset(path) as fd:
                 size = os.fstat(fd).st_size
                 remaining -= size
                 _require(remaining >= 0, oversized)
-                _require(size == expected[name]['size'] and
-                         catalog._record(fd, limit=size) == expected[name], mismatch)
-        return expected
+                actual[name] = catalog._record(fd, limit=size)
+        changed = {('Most Wanted', n) for n in paths if n not in MW_SHARED and actual[n] != expected[n]}
+        if changed:
+            raise ImportError(_file_message(changed))
+        return actual
 
     def _prepare(self, source, mw, recognition, car, policy, receipt, cancel, progress,
                  *, later_rows, repair_cache=False, uc_x360=None):
@@ -848,15 +917,7 @@ class CarImporter:
                     converter=dict(revision=report['converter_revision'], policy=conversion_policy['sha256']),
                     inputs=input_pins, outputs=pins)
                 row['identity'] = catalog.source_identity(**row['origin'])
-                approved, reason = False, 'no packaged approvals'
-                if policy is not None:
-                    try:
-                        rows = catalog.reservations()
-                        rows[car['slot']] = row
-                        catalog.make_catalog(rows, policy)
-                        approved, reason = True, ''
-                    except catalog.CatalogError as exc:
-                        reason = str(exc)
+                row, approved, reason = _approve(row, policy, later_rows)
                 unchanged()
                 owned.write('receipt.json', catalog.encoded(dict(schema=REVISION, key=key, identity=identity, row=row)))
                 self._boundary('prepared', receipt, cancel, progress)
@@ -1008,6 +1069,7 @@ class CarImporter:
                 dict(sha256=catalog.PRE_PROSTREET_F1_AUDIO_POLICY_SHA256, revision=34),
                 dict(sha256=catalog.PRE_UC_COLLISION_POLICY_SHA256, revision=35),
                 dict(sha256=catalog.PRE_COMBINED_CAR_REFRESH_POLICY_SHA256, revision=37),
+                dict(sha256=catalog.PRE_SHARED_MW_POLICY_SHA256, revision=38),
             )
             _require(retained_policy or identity['approval'] == dict(sha256=policy.sha256,
                 revision=catalog._policy(policy)['revision']), 'cache approval revision is stale')
@@ -1028,17 +1090,20 @@ class CarImporter:
             source_names = _source_names(identity['platform'], car['folder'], identity['source'], game,
                                          row['inputs']['source'])
             prefix = 'CARS/' + car['donors']['model'] + '/'
-            _require(row['inputs'] == dict(
+            actual = dict(
                 source={source_names[n]: p for n, p in identity['source'].items()},
                 donor={n: p for n, p in identity['mw'].items() if n.startswith(prefix)},
                 dependencies={n: p for n, p in identity['mw'].items() if not n.startswith(prefix)},
-                converter=identity['converter']), 'cache dependency receipt mismatch')
+                converter=identity['converter'])
+            measured = dict(row, inputs=actual)
+            _require(measured == row or _shared_candidate(measured, row) == row,
+                     'cache dependency receipt mismatch')
             rows = catalog.reservations()
             rows[row['slot']] = row
             catalog.make_catalog(rows, policy)
             roots = self._dirs(entry)
             expected = {'receipt.json'}
-            for group, pins in row['inputs'].items():
+            for group, pins in actual.items():
                 for name, pin in pins.items():
                     path = roots[group] / name
                     _require(catalog.fingerprint(path) == pin, 'corrupt cache input')
@@ -1243,7 +1308,7 @@ class CarImporter:
 
             self._boundary('publishing', receipt, cancel, progress)
             pointer = catalog.publish(self.root, rows, outputs, inputs, policy=policy,
-                                      selection=sorted(selection), fault=before_publish)
+                                      selection=sorted(selection), fault=before_publish, from_cache=True)
             # No cancellation/progress callbacks or required disk writes after
             # commit. A completed pointer must be reported as a completed import.
             receipt.sample('committed')

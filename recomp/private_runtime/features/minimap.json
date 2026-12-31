@@ -17,7 +17,7 @@
         "track": "00A7A1A8: current world track; never use SkipFE request or TrackInfo +B0.",
         "hud": "005E50F0 entry ECX, centre +AC/+B0 after original; diagnostic only. Player reader returns render XYZ for independent projection.",
         "icons": "00A98294 icon manager: +2F8 allocation count (cap 256), +2FC active count, +300 pointer list; icon +1 visibility flags, +10 raw vault Position.x (>7000 separates the appended region); diagnostic reads only.",
-        "worldmap": "009CEE48/3C, 009CEDC4: scoped atlas X max, Y min and streamer high limit; other three limits untouched. 005825A0 entry ECX is streamer; current +80/+AC, desired +88/+B4, extent +DC..+E8; diagnostic only."
+        "worldmap": "009CEE40/48/3C/44, 009CEDBC/C4: scoped atlas pan and streamer bounds. 005825A0 entry ECX is streamer; current +80/+AC, desired +88/+B4, extent +DC..+E8; diagnostic only."
       }
     }
   },
@@ -27,7 +27,7 @@
   "bindings": {
     "carbon_minimap.c": {
       "source": "carbon_minimap.h",
-      "sha256": "8c8c1bfb3d003fc19abba9d7cbd08a1cc97901fabe466cf388b9cedebda1c5c0",
+      "sha256": "4181b685b079922277b7a8f907d38d35911901b87219454fab61c9cdbf5e65f3",
       "functions": {
         "carbon_minimap_scope": {
           "read": [
@@ -45,12 +45,18 @@
           "read": [
             10284616,
             10284604,
-            10284484
+            10284484,
+            10284608,
+            10284612,
+            10284476
           ],
           "write": [
             10284616,
             10284604,
-            10284484
+            10284484,
+            10284608,
+            10284612,
+            10284476
           ]
         }
       }

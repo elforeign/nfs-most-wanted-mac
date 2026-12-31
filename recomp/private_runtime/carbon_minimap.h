@@ -3,6 +3,7 @@
  * World-map TrackInfo fields use a different vertical-origin convention.
  */
 #include "host.h"
+#include "world_choice.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -139,23 +140,36 @@ static void carbon_worldmap_log(uint32_t streamer, int mode,
                xmax, ymin, hi);
 }
 
-/* Only the atlas overhang changes: the other three limits stay native.
+/* Expand input and streaming limits on the overhanging sides only.
+ * The HUD canvas already contains the shifted roads in shared coordinates.
  * Save entry bits on the stack so recursive calls and HUD scopes compose. */
 static void carbon_worldmap_scope(Cpu *c, void (*original)(Cpu *), int stream) {
     int mode = carbon_minimap_mode();
     if (mode != 2 && !(stream && diag_on)) { original(c); return; }
     uint32_t xmax = M32(0x009CEE48u), ymin = M32(0x009CEE3Cu);
     uint32_t hi = M32(0x009CEDC4u), streamer = c->ecx;
+    uint32_t xmin = M32(0x009CEE40u), ymax = M32(0x009CEE44u), lo = M32(0x009CEDBCu);
     if (mode == 2) {
-        M32(0x009CEE48u) = 0x4008B880u; /* 2.136261 */
-        M32(0x009CEE3Cu) = 0xBE08F430u; /* -0.133744 */
-        M32(0x009CEDC4u) = 0x4018E493u; /* 2.388951 */
+        CarbonMapRect r = world_choice_map_rect();
+        /* Keep the crossing's six-decimal pan limits bit-identical. */
+        r.right = round(r.right * 1e6) / 1e6;
+        r.top = round(r.top * 1e6) / 1e6;
+        if (r.left < 0) MF32(0x009CEE40u) = r.left + .047;
+        if (r.right > 1) MF32(0x009CEE48u) = r.right - .010;
+        if (r.top < 0) MF32(0x009CEE3Cu) = r.top + .012;
+        if (r.bottom > 1) MF32(0x009CEE44u) = r.bottom - .130;
+        double low = fmin(r.left, r.top), high = fmax(r.right, r.bottom);
+        if (low < -.266082) MF32(0x009CEDBCu) = low - .266082;
+        if (high > 1) MF32(0x009CEDC4u) = high + .24269;
     }
     original(c);
     if (stream && diag_on)
         carbon_worldmap_log(streamer, mode, M32(0x009CEE48u),
                            M32(0x009CEE3Cu), M32(0x009CEDC4u));
     if (mode == 2) {
+        M32(0x009CEE40u) = xmin;
+        M32(0x009CEE44u) = ymax;
+        M32(0x009CEDBCu) = lo;
         M32(0x009CEE48u) = xmax;
         M32(0x009CEE3Cu) = ymin;
         M32(0x009CEDC4u) = hi;

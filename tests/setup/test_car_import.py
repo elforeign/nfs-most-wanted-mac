@@ -454,7 +454,8 @@ class Lifecycle(unittest.TestCase):
                                (33, 'PRE_CARBON_X360_ROSTER_POLICY_SHA256'),
                                (34, 'PRE_PROSTREET_F1_AUDIO_POLICY_SHA256'),
                                (35, 'PRE_UC_COLLISION_POLICY_SHA256'),
-                               (37, 'PRE_COMBINED_CAR_REFRESH_POLICY_SHA256')):
+                               (37, 'PRE_COMBINED_CAR_REFRESH_POLICY_SHA256'),
+                               (38, 'PRE_SHARED_MW_POLICY_SHA256')):
             with self.subTest(revision=revision):
                 self.policy_doc['revision'] = revision
                 self.save_policy()
@@ -803,6 +804,68 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.pointer(), pointer)
         self.assertEqual(path.read_bytes(), original + converter.chunk(0x1234, b''))
 
+    def test_shared_receipt_verifies_the_local_copy(self):
+        """Old importer publishes 0/1. New publishes 1/1 and rejects both cache edits."""
+        from setup_kit import car_selection
+        self.run_import()
+        reviewed = self.ready().selected[0]
+        name = 'GLOBAL/GLOBALA.BUN'
+        original = (self.mw / name).read_bytes()
+        changed = original + converter.chunk(0x1234, b'')
+        (self.mw / name).write_bytes(changed)
+        with mock.patch.object(car_selection, 'load', return_value=[reviewed]):
+            self.assertEqual(self.run_import()['reused'], 0)
+        self.assertEqual(self.ready().selected[0], reviewed)
+        self.assertEqual(self.run_import()['reused'], 1)
+        cached = next(p for p in self.engine.work.glob('c-*/mw/' + name) if p.read_bytes() == changed)
+        cached.chmod(0o600)
+        pointer = self.pointer()
+
+        def replace(event):
+            if event['phase'] == 'before_publish':
+                cached.write_bytes(original)
+
+        with self.assertRaisesRegex(catalog.CatalogError, 'changed dependencies input'):
+            self.run_import(progress=replace)
+        with self.assertRaisesRegex(ci.CacheError, 'corrupt cache input'):
+            self.run_import()
+        self.assertEqual(self.pointer(), pointer)
+
+    def test_shared_candidate_preserves_every_other_pin(self):
+        """No matching approval on the old importer. One exact match and six refusals now."""
+        self.run_import()
+        reviewed = self.ready().selected[0]
+        reviews = {reviewed['slot']: reviewed}
+        row = copy.deepcopy(reviewed)
+        deps = row['inputs']['dependencies']
+        deps['GLOBAL/GLOBALA.BUN']['sha256'] = '0' * 64
+        self.assertEqual(ci._approve(row, self.policy, reviews), (reviewed, True, ''))
+        for group in ('donor', 'source', 'converter', 'output'):
+            changed = copy.deepcopy(row)
+            files = changed['outputs'] if group == 'output' else changed['inputs'][group]
+            next(iter(files.values()))['sha256'] = '1' * 64
+            with self.subTest(group=group):
+                self.assertEqual(ci._approve(changed, self.policy, reviews)[:2], (changed, False))
+        deps['GLOBAL/INGAMEB.BUN'] = deps['GLOBAL/GLOBALA.BUN']
+        self.assertFalse(ci._approve(row, self.policy, reviews)[1])
+        del deps['GLOBAL/INGAMEB.BUN'], deps['GLOBAL/GLOBALA.BUN']
+        self.assertFalse(ci._approve(row, self.policy, reviews)[1])
+
+    def test_refusal_names_both_game_folders_without_logging(self):
+        """Old message names 0/2 files. New names both, once per batch."""
+        from setup_kit import car_selection
+        self.run_import()
+        reviewed = self.ready().selected[0]
+        row = copy.deepcopy(reviewed)
+        source = next(iter(row['inputs']['source']))
+        row['inputs']['source'][source]['sha256'] = '0' * 64
+        row['inputs']['dependencies']['GLOBAL/GLOBALA.BUN']['sha256'] = '1' * 64
+        rejected = dict(approved=False, row=row, reason='conversion contract is not approved')
+        with mock.patch.object(car_selection, 'load', return_value=[reviewed]):
+            message = ci._unapproved_message([rejected, rejected], self.policy, None)
+        self.assertEqual(message.count(source + ' in your Carbon folder'), 1)
+        self.assertEqual(message.count('GLOBAL/GLOBALA.BUN in your Most Wanted folder'), 1)
+
     def test_issue24_rx7_donor_pin_is_logged(self):
         """An RX7 donor hash drift names its differing pin in 0/1 old and 1/1 new logs."""
         from setup_kit import car_selection
@@ -826,7 +889,7 @@ class Lifecycle(unittest.TestCase):
         with mock.patch.object(car_selection, 'load', return_value=[before]):
             with self.assertRaises(ci.ImportError) as error:
                 self.run_import(car=car, diagnostic=log)
-        self.assertIn('not approved by the packaged policy: Nissan 240SX', str(error.exception))
+        self.assertIn(relative + ' in your Most Wanted folder', str(error.exception))
         self.assertNotIn(str(self.root), str(error.exception))
         log.assert_called_once()
         event, = log.call_args.args

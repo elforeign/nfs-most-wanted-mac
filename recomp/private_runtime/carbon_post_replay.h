@@ -327,7 +327,7 @@ static id<MTLFunction> carbon_post_shader(const Obj *shader, const ShaderEntry *
         diag_event("Carbon post replay translate: %s", result.error);
     } else {
         MTLCompileOptions *options = [MTLCompileOptions new];
-        options.mathMode = MTLMathModeRelaxed;
+        shader_relaxed_math(options);
         NSError *error = nil;
         id<MTLLibrary> library = [mtl newLibraryWithSource:@(result.msl) options:options error:&error];
         function = [library newFunctionWithName:@"sm_main"];

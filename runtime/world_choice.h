@@ -17,6 +17,10 @@ int world_choice_check_profile(void);
 // NULL retains the standalone Carbon profile.
 const char *world_choice_profile(void);
 
+// Rockport bounds in the native Palmont world-map projection.
+typedef struct { double left, top, right, bottom; } CarbonMapRect;
+CarbonMapRect world_choice_map_rect(void);
+
 typedef struct {
     float haze[3], sky[3];
     float distance_scale, haze_scale, sky_scale, scatter, falloff;

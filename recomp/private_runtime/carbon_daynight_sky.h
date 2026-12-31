@@ -109,9 +109,18 @@ void carbon_daynight_fog(Cpu *c, void (*original)(Cpu *)) {
 }
 
 static int carbon_dn_imported_view;
+/* Palmont's share of the light on the coast link: 1 where the Rockport rows
+ * begin, 0 before landfall, so both cities keep their own daylight. */
+static float carbon_dn_crossing;
+
+static float carbon_dn_crossing_at(float x, float y) {
+    float t = fminf(1, hypotf(x-3000, y+1730)/520);
+    return 1 - t*t*(3-2*t);
+}
 
 void carbon_daynight_view(Cpu *c, void (*original)(Cpu *)) {
     carbon_dn_imported_view = 0;
+    carbon_dn_crossing = 0;
     const char *overlay = getenv("NFS_CARBON_TRACK_OVERLAY");
     uint32_t view = M32(c->esp + 4), mode = M32(c->esp + 8);
     if (carbon_dn_on() && overlay && *overlay && M32(0x00A99BBCu) == 6 &&
@@ -124,8 +133,14 @@ void carbon_daynight_view(Cpu *c, void (*original)(Cpu *)) {
             uint32_t position = camera + 0x40;
             uint32_t row = call_guest(&work, 0x007A3290u, 1, &position);
             unsigned count = row ? M16(row + 0x10) : 0;
-            for (unsigned i = 0; i < count && i < 384; ++i)
+            int link = 0; // 1900: the bridge deck
+            for (unsigned i = 0; i < count && i < 384; ++i) {
                 carbon_dn_imported_view |= M16(row + 0x12 + 2*i) == 2100;
+                link |= M16(row + 0x12 + 2*i) == 1900;
+            }
+            if (link && carbon_dn_imported_view)
+                carbon_dn_crossing = carbon_dn_crossing_at(carbon_dn_float(position),
+                                                           carbon_dn_float(position+4));
         }
     }
     original(c);

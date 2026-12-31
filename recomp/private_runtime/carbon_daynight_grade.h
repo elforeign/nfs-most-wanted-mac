@@ -34,13 +34,18 @@ static int carbon_daylight_enabled(void) {
     return enabled;
 }
 
+static float carbon_dn_palmont_share(void) {
+    return carbon_dn_imported_view ? carbon_dn_crossing : 1;
+}
+
 float carbon_daylight_weight(void) {
-    if (!carbon_daylight_enabled() || carbon_dn_imported_view) return 0;
+    float share = carbon_dn_palmont_share();
+    if (!carbon_daylight_enabled() || share <= 0) return 0;
     if (carbon_compat_day() <= 0) return 0;
     // The clock still mixes night colour after the sun has set. End at the horizon.
     double hour = carbon_dn_clock.hour;
     float x = (float)fmin(1, fmin(hour-6,18-hour));
-    return x > 0 ? x*x*(3-2*x) : 0;
+    return x > 0 ? share*x*x*(3-2*x) : 0;
 }
 
 static void carbon_daylight_ambient(float ambient[3]) {
@@ -97,7 +102,8 @@ static uint32_t *carbon_daylight_variant(const uint32_t *tokens, uint32_t count,
 }
 
 static void carbon_daylight_constants(float weight[4]) {
-    float daylight = carbon_daylight_weight();
+    float daylight = carbon_daylight_weight(), share = carbon_dn_palmont_share();
+    if (carbon_daylight_enabled()) weight[2] = weight[2]*(1-share) + daylight;
     if (daylight > 0) {
         weight[0] = 1;
         // Neutralise the lookup over the twilight hour, but bring up
@@ -105,8 +111,7 @@ static void carbon_daylight_constants(float weight[4]) {
         // hour causes a second, much steeper rise in frame brightness.
         float elevation = 6 - fabsf((float)carbon_dn_clock.hour-12);
         float lift = fminf(1, fmaxf(.05f, (elevation-.6f)/5));
-        weight[1] = 2.05f*lift;
-        weight[2] = daylight;
+        weight[1] = 2.05f*lift*share;
     }
     if (carbon_daylight_enabled()) weight[3] = 1 - .8f*daylight;
 }

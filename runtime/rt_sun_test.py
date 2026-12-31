@@ -178,7 +178,7 @@ int main(void) {
         output_text = result.stdout
         if result.returncode == 0:
             for key, value, checks in (
-                ('NFS_TEST_RT_SUN_OLD_EDGES', '1', ('change<=.01f', 'error<.1f', 'width[0]>=2', '!dark')),
+                ('NFS_TEST_RT_SUN_OLD_EDGES', '1', ('change<=.01f', 'error<.1f', 'width[0]>=2', '!dark', 'soft>=4')),
                 ('NFS_DUSK_GROUND', 'off', ('rival<.4f',)),
                 ('BOOT_DIAG_LOOK_AB', 'rollbaseline', ('dark[0]>dark[1]+50',)),
                 ('NFS_CAR_GROUND_SHADOW', 'off', ('partial[1]>', 'kerb[1]<', 'road[1]<', 'flight>landing', 'blocked_sky<')),

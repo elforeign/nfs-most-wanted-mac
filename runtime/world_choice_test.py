@@ -5,6 +5,7 @@ and enables 4/4 coast features (omitted hook 0/2 and 0/4). Carbon keeps 2/2
 profile files byte-identical (shared-profile mutation changes 1/2). Missing
 and mismatched halves and a cross-profile manifest return 2 (unchecked
 mutations return 0 and reach the boot fixture).
+Coast left edge -0.485379 versus crossing control 1.089224.
 The old Carbon export lacks the fog provider. A legacy prepared world still
 launches with 3/4 features. A damaged new fog record returns 2.
 """
@@ -67,6 +68,8 @@ int main(int argc, char **argv) {
     game_dir = roots_exported() ? roots_get("pc_root") : argv[1];
     if (!game_dir) return 13;
     private_track_overlay_init();
+    CarbonMapRect r = world_choice_map_rect();
+    printf("rect=%.6f,%.6f,%.6f,%.6f\n", r.left, r.top, r.right, r.bottom);
     char profile_file[PATH_MAX];
     snprintf(profile_file, sizeof profile_file, "%s/registry.txt", userdata_dir());
     FILE *profile = fopen(profile_file, "wb");
@@ -229,6 +232,13 @@ def main():
         (standalone / "registry.txt").write_bytes(b"standalone settings")
         snapshot = {p.name: p.read_bytes() for p in standalone.iterdir()}
         value = start(combined)
+        assert value["rect"] == "1.089224,-0.145744,2.146261,0.911293"
+        calibration = world / "calibration.json"
+        for shift, rect in (([5056, -1728], "-0.485379,0.656796,0.571658,1.713833"),
+                            ([0, 8192], value["rect"])):
+            calibration.write_text(json.dumps({"layout": "shared", "shift_physics_xz": shift}))
+            assert start(combined)["rect"] == rect
+        calibration.unlink()
         assert (value["redirects"], value["file0"], value["file1"]) == ("2", "combined-0", "combined-1"), value
         assert value["features"] == "1111" and value["pc"] == str(game) and value["userdata"] == str(profile), value
         assert (profile / "registry.txt").read_bytes() == b"fixture settings"

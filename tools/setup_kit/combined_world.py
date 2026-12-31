@@ -26,6 +26,7 @@ MARKER = ".setup-combined.json"
 REQUIRED = ("TRACKS/L5RA.BUN", "TRACKS/STREAML5RA.BUN",
             "TRACKS/L5RA/MINI_MAP_CASINOTOWN_LOCKED.bin",
             "TRACKS/L5RA/MINI_MAP_CASINOTOWN_UNLOCKED.bin",
+            "TRACKS/L5RA/TrackMaps.bin", "TRACKS/L2RA/TrackMaps.bin",
             "GLOBAL/ATTRIBUTES.BIN", "GLOBAL/gameplay.bin", "GLOBAL/gameplay.LZC",
             "proof.json", "calibration.json")
 # The world tools also reach these Setup modules through car_convert, x360_tex
@@ -68,6 +69,7 @@ try:
 except (FormatError, AssertionError) as error:
     sys.exit(str(error))
 assert minimap.check(out)['layout'] == 'shared'
+minimap.check_track_maps(out, mw, carbon)
 raw = path.read_bytes()
 assert path.with_suffix('.LZC').read_bytes() == gameplay.startup_companion(raw)
 source = gameplay.Pack((mw/'GLOBAL/gameplay.bin').read_bytes()).core(False)

@@ -53,6 +53,101 @@ def name_hash(name):
     return value
 
 
+TRACK_MAP = name_hash('TRACK_MAP')
+WORLD_PACKS = ('TRACKS/L5RA/TrackMaps.bin', 'TRACKS/L2RA/TrackMaps.bin')
+
+
+def behind_palmont(pixels, regions, shift):
+    """Punch out Carbon's territories in Rockport's DXT3 alpha, retaining the RGB blocks."""
+    # Native TrackInfo +AC/+B0/+B4. This plane differs from the HUD canvas.
+    dx, dz = shift
+    left = (ROCKPORT[0]+dz-105)/6300
+    top = (dx-ROCKPORT[1]-ROCKPORT[2]+4150)/6300
+    scale = ROCKPORT[2]/6300
+    if left >= 1 or top >= 1 or left+scale <= 0 or top+scale <= 0:
+        return pixels
+    require(len(regions) == 1024**2+148 and regions[-12:-8] == b'DXT3' and
+            struct.unpack_from('<HH', regions, len(regions)-108) == (1024, 1024),
+            'Carbon region mask format')
+    # The regions layer outlines closed territories. Flood only the exterior,
+    # so the entire interior (including roads) remains visible through the atlas.
+    alpha = xt.decode_preview('DXT3', 1024, 1024, regions[:-148])[:, :, 3]
+    mask = Image.fromarray((alpha > 0).astype(np.uint8)).copy()
+    ImageDraw.floodfill(mask, (0, 0), 2)
+    mapped = mask.transform(mask.size, Image.Transform.AFFINE,
+                            (scale, 0, left*1024, 0, scale, top*1024), fillcolor=2)
+    visible = np.asarray(mapped) == 2
+    # Four rows of four nibbles per block, low nibble first.
+    blocks = visible.reshape(256, 4, 256, 4).transpose(0, 2, 1, 3).reshape(-1, 16)
+    encoded = np.frombuffer(pixels, dtype=np.uint8).reshape(-1, 16).copy()
+    encoded[:, :8] &= (blocks[:, ::2]*15 + blocks[:, 1::2]*240).astype(np.uint8)
+    return encoded.tobytes()
+
+
+def track_maps(mw_root, carbon_root, shift):
+    """Add the player's Rockport image to Carbon's v8 pack without moving native blobs."""
+    cc = car_convert
+    mw = case_path(tracks_root(mw_root), 'L2RA', 'TrackMaps.bin').read_bytes()
+    carbon = case_path(tracks_root(carbon_root), 'L5RA', 'TrackMaps.bin').read_bytes()
+    source_rows = {e[0]: e for e in cc.index(mw, 0x33310003)}
+    rows = cc.index(carbon, 0x33310003)
+    native = {e[0]: e for e in rows}
+    donor = name_hash('TRACK_MAP_UNLOCK_1')
+    require(TRACK_MAP in source_rows and TRACK_MAP not in native and donor in native and
+            cc.u32(cc.payload(carbon, 0x33310001)) == 8, 'world-map source or target format')
+    source = cc.unpack_entry(mw, source_rows[TRACK_MAP])
+    pixels, record = source[:-156], source[-156:-24]
+    require(len(pixels) == 1024**2 and record[12:22] == b'TRACK_MAP\0' and
+            cc.u32(record, 36) == TRACK_MAP and cc.u32(record, 56) == len(pixels) and
+            struct.unpack_from('<HH', record, 68) == (1024, 1024) and
+            record[78] == 1 and source[-12:-8] == b'DXT3', 'Rockport map must be single-level 1024 DXT3')
+    # The native unlock layer has the same dimensions, sampler and platform record.
+    template = cc.unpack_entry(carbon, native[donor])
+    v = bytearray(template[-148:])
+    require(len(template) == len(pixels)+148 and v[40:51] == record[68:79] and
+            v[-12:-8] == b'DXT3', 'incompatible Carbon map layer')
+    # The logical texture offsets describe unpacked pixels, independent of stream offsets.
+    end = max(cc.u32(t, 20)+cc.u32(t, 28) for t in
+              (cc.unpack_entry(carbon, e)[-148:] for e in rows))
+    # MW stores its name before the hashes. Carbon moves it behind the sampler.
+    v[:12], v[12:20], v[24:48] = record[:12], record[36:44], record[52:76]
+    v[48:51], v[60:88] = record[76:79], record[88:116]
+    struct.pack_into('<I', v, 20, (end+127) & ~127)
+    v[88:124] = bytes([35]) + b'TRACK_MAP'.ljust(35, b'\0')
+    regions = cc.unpack_entry(carbon, native[name_hash('TRACK_MAP_UNLOCK_1_REGIONS')])
+    blob = behind_palmont(pixels, regions, shift) + v
+    row = (TRACK_MAP, len(carbon), len(blob), len(blob), 0, 0)
+    ho, hz = cc.find(carbon, 0xB3310000)
+    gap = ho+8+hz
+    padding = cc.u32(carbon, gap+4)
+    require(cc.u32(carbon, gap) == 0 and 32 <= padding <= len(carbon)-gap-8,
+            'world-map index needs 32 bytes of padding')
+    parts = []
+    for cid, off, size in cc.children(carbon, ho+8, gap):
+        payload = carbon[off+8:off+8+size]
+        if cid == 0x33310002:
+            hashes = list(struct.iter_unpack('<II', payload)) + [(TRACK_MAP, 0)]
+            payload = b''.join(struct.pack('<II', *h) for h in sorted(hashes))
+        elif cid == 0x33310003:
+            payload = b''.join(struct.pack('<6I', *e) for e in sorted(rows+[row]))
+        parts.append(cc.chunk(cid, payload))
+    out = bytearray(carbon)
+    out[ho:gap+8+padding] = cc.chunk(0xB3310000, b''.join(parts)) + cc.chunk(0, bytes(padding-32))
+    require(len(out) == len(carbon), 'world-map blob positions')
+    for off in (0, cc.find(carbon, 0xB3320000)[0], cc.find(carbon, 0x33320002)[0]):
+        require(off+8+cc.u32(carbon, off+4) == len(carbon), 'world-map data extent')
+        struct.pack_into('<I', out, off+4, cc.u32(carbon, off+4)+len(blob))
+    out += blob
+    require(cc.index(out, 0x33310003) == sorted(rows+[row]), 'world-map index round trip')
+    return bytes(out)
+
+
+def check_track_maps(out, mw, carbon):
+    expected = track_maps(mw, carbon, world_shift(out/'TRACKS'))
+    for name in WORLD_PACKS:
+        require((out/name).read_bytes() == expected, f'world-map pack differs: {name}')
+
+
 def tile_name(base, tile):
     return f'{base}_CHOP{tile}'
 
@@ -419,7 +514,14 @@ def convert(mw_root, carbon_root, out, layout='rockport', world=None):
     destination = out/'TRACKS'/REGION[layout]
     planned = [out/'calibration.json'] + [destination/(base+'.bin') for base in BASES] + [
         out/f'reference-{base}.png' for base in BASES]
+    if world and layout == 'shared':
+        planned.extend(out/name for name in WORLD_PACKS)
     require(all(path.resolve().is_relative_to(out) for path in planned), 'output child escapes export tree')
+    if world and layout == 'shared':
+        maps = track_maps(mw_root, carbon_root, shift)
+        for name in WORLD_PACKS:
+            (out/name).parent.mkdir(parents=True, exist_ok=True)
+            (out/name).write_bytes(maps)
     destination.mkdir(parents=True, exist_ok=True)
     for pack in packs:
         canvas = (rockport.resize((SIDE, SIDE), Image.Resampling.BILINEAR) if layout == 'rockport'

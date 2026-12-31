@@ -5,6 +5,7 @@
 // Observed GPU results and BGRA8 NaN/Inf bytes: runtime/README.md. No assets.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "old_kit.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,7 +28,7 @@ static int carpaint_nan_test(const char *material, int broken) {
         // Reference uses the original inline powr expressions, without a helper call.
         if(mutant)source=[source stringByReplacingOccurrencesOfString:@"car_spec_pow(rv," withString:@"powr(rv,"];
         if(broken == 2 && !mutant)source=[source stringByReplacingOccurrencesOfString:@"    return o;" withString:@"    o.c0.r += 1.0f/255.0f; return o;"];
-        MTLCompileOptions *options=[MTLCompileOptions new];options.mathMode=MTLMathModeRelaxed;
+        MTLCompileOptions *options=[MTLCompileOptions new];shader_relaxed_math(options);
         NSError *error=nil;id<MTLLibrary> library=[device newLibraryWithSource:source options:options error:&error];
         if(!library){fprintf(stderr,"carpaint_nan_test: MSL %s\n",error.localizedDescription.UTF8String);return 1;}
         for(int fp=0;fp<2;fp++) {
@@ -97,7 +98,7 @@ static int carpaint_nan_test(const char *material, int broken) {
     if(bad[0] || bad[1]!=2048 || changed || finite!=67584 || bytes!=1351680)return 1;
     // Decode today's Apple BGRA8 store. This is observation, not a portable NaN contract.
     NSString *store=@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs(uint id [[vertex_id]]){float2 p=float2((id<<1)&2,id&2);return float4(p*2-1,0,1);}\nfragment float4 fs(float4 p [[position]],constant uint *b [[buffer(0)]]){return float4(as_type<float>(b[uint(p.x)]),.25,.5,1);}";
-    NSError *error=nil;MTLCompileOptions *options=[MTLCompileOptions new];options.mathMode=MTLMathModeRelaxed;
+    NSError *error=nil;MTLCompileOptions *options=[MTLCompileOptions new];shader_relaxed_math(options);
     id<MTLLibrary> library=[device newLibraryWithSource:store options:options error:&error];
     MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=[library newFunctionWithName:@"vs"];pd.fragmentFunction=[library newFunctionWithName:@"fs"];pd.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
     id<MTLRenderPipelineState> pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];if(!pipeline)return 1;
